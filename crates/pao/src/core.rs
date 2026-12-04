@@ -67,3 +67,61 @@ pub fn render_summary(summary: &BTreeMap<String, MarkSummary>) -> String {
     }
     out
 }
+
+/// One trailing stop for the core to run: armed on the first mark of `symbol`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TrailingSpec {
+    pub id: String,
+    pub symbol: String,
+    pub config: crate::trailing::TrailConfig,
+}
+
+/// A trailing-stop step, in mark order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TimelineEntry {
+    pub id: String,
+    pub step: crate::trailing::Step,
+}
+
+/// Runs `specs` over the marks until the source ends. `to_ticks` converts a symbol's mark to
+/// ticks. Repeated frames (same slot and slot index) are skipped.
+pub async fn run_trailing(
+    events: &mut dyn EventSource<Event = MarkTick>,
+    specs: &[TrailingSpec],
+    to_ticks: impl Fn(&str, f64) -> Option<u64>,
+) -> Vec<TimelineEntry> {
+    use crate::trailing::TrailingStop;
+    let mut stops: Vec<Option<TrailingStop>> = vec![None; specs.len()];
+    let mut last: BTreeMap<String, (u64, u32)> = BTreeMap::new();
+    let mut timeline = Vec::new();
+    while let Some(tick) = events.next().await {
+        let at = (tick.slot, tick.slot_index);
+        if last.get(&tick.symbol).is_some_and(|prev| at <= *prev) {
+            continue;
+        }
+        last.insert(tick.symbol.clone(), at);
+        let Some(mark) = to_ticks(&tick.symbol, tick.mark_price) else {
+            continue;
+        };
+        for (spec, stop) in specs.iter().zip(stops.iter_mut()) {
+            if spec.symbol != tick.symbol {
+                continue;
+            }
+            let steps = match stop {
+                Some(s) => s.on_mark(tick.slot, mark),
+                None => match TrailingStop::arm(spec.config, tick.slot, mark) {
+                    Ok((s, step)) => {
+                        *stop = Some(s);
+                        vec![step]
+                    }
+                    Err(_) => continue,
+                },
+            };
+            timeline.extend(steps.into_iter().map(|step| TimelineEntry {
+                id: spec.id.clone(),
+                step,
+            }));
+        }
+    }
+    timeline
+}

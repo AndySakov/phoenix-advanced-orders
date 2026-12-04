@@ -10,6 +10,7 @@ pub mod feed;
 pub mod mark;
 pub mod recording;
 pub mod rpc;
+pub mod trailing;
 
 /// Picks rustls' crypto provider. det's archive pulls in aws-lc-rs and Phoenix's HTTP client
 /// pulls in ring, so rustls can't choose one itself. Call once at startup.

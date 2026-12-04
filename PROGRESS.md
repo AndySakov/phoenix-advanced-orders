@@ -140,6 +140,41 @@ Golden test (`tests/golden_ix.rs`, `data/golden/reduce_only_ioc.txt`):
 Recording: `data/marks/sol-btc-600s.det` (10 minutes, 2,711 distinct updates per market,
 SOL 56.32 to a high of 57.07 and back to 56.43). It replays to its live summary.
 
+## Step 3: TrailingStop state machine (done)
+
+Works (`crates/pao/src/trailing.rs`):
+- Pure, in integer ticks. Long and short. The trail is bps or ticks. Stops are rounded away
+  from the mark (long `floor(high * (10000 - bps) / 10000)`, short `ceil(...)`), so a stop
+  is never tighter than asked.
+- A ratchet happens only when the stop improves by at least `min_step` ticks, and at most
+  once per `min_interval_slots`. A rate-limited run is reported once, and the stop catches
+  up on the first allowed mark. Stops never loosen.
+- Once the mark reaches the live stop, it reports `Crossed` and does nothing more. Phoenix's
+  keeper fires the native stop.
+- Steps: `Armed`, `NewHigh`, `Ratcheted`, `RateLimited`, `Crossed`. `Armed` and
+  `Ratcheted` each need a transaction (step 4).
+- Slots are the clock for the rate limit: they're recorded in each mark, so replay is exact.
+- `core::run_trailing`: reads marks through det, skips the server's repeated frames,
+  converts marks to ticks with the SDK's `MarketCalculator::price_to_ticks` (Decimal,
+  round to nearest), and drives any number of trailing stops.
+
+Verified:
+- 10 unit tests on literal prices: arming and rounding for long and short (SOL 56.07 at
+  0.30%: 5590 and 5624; BTC 45,906 short: 46,044), exact trails, tick trails, ratchets up
+  and down, the minimum step, rate limiting and catch-up, crossing as terminal, and bad
+  configs.
+- Replay test over the 10-minute recording, through `det::Replay`, pins the whole
+  timeline for three stops: SOL long 0.30%, SOL long 0.80%, BTC short 0.30%. I checked the
+  key values by hand against `marks dump`:
+  - SOL 0.30%: high 56.58 at slot 477548704; floor(5658 × 0.997) = 5641; crossed at 56.41
+    on slot 477548724, 13 seconds after arming.
+  - BTC short 0.30%: low 45,734; ceil(45734 × 1.003) = 45,872; crossed at 45,879.
+  - SOL 0.80%: armed at 56.32, ratcheted 5 times to a stop of 56.36, **above its arming
+    mark**, and crossed at slot 477549686. A trailing stop that locks in a gain is the demo
+    story. It crossed before SOL's later run to 57.07.
+- Mark-to-ticks: SOL 56.07 → 5607 (in f64, 56.07 × 100 is 5606.999…), 57.07 → 5707, BTC
+  45,906 → 45,906.
+
 ## Open questions
 
 - **Full Flight pass in shadow.** With a placeholder builder, every Flight-wrapped

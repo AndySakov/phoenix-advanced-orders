@@ -1,0 +1,446 @@
+//! Trailing stop: a native Phoenix position stop that the engine ratchets behind the mark.
+//!
+//! Pure and in integer ticks. The high-water mark is the best mark since arming (highest for
+//! a long, lowest for a short). The stop sits `trail` behind it, rounded away from the mark so
+//! it is never tighter than asked. A new stop is placed only when it beats the live one by at
+//! least `min_step` ticks, and at most once per `min_interval_slots`. A stop never loosens.
+//! Once the mark crosses the live stop, Phoenix's keeper fires it; the trailing stop reports
+//! the crossing and does nothing more.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PositionSide {
+    Long,
+    Short,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Trail {
+    /// A fraction of the high-water mark, in basis points (1..10,000).
+    Bps(u32),
+    Ticks(u64),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TrailConfig {
+    pub side: PositionSide,
+    pub trail: Trail,
+    /// The least improvement, in ticks, worth a ratchet transaction. At least 1.
+    pub min_step: u64,
+    /// The fewest slots between two ratchets.
+    pub min_interval_slots: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    Armed,
+    /// The mark crossed the live stop. Terminal.
+    Crossed,
+}
+
+/// What a mark did to the trailing stop. `Armed` and `Ratcheted` each need a transaction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Step {
+    /// The first mark: place the native stop at `stop`.
+    Armed { slot: u64, mark: u64, stop: u64 },
+    /// A better high-water mark.
+    NewHigh { slot: u64, high: u64 },
+    /// Replace the native stop at `from` with one at `to` (cancel + place).
+    Ratcheted { slot: u64, from: u64, to: u64 },
+    /// The stop would improve by `wanted`, but the last ratchet was too recent.
+    RateLimited { slot: u64, wanted: u64 },
+    /// The mark reached the live stop: Phoenix's keeper fires it.
+    Crossed { slot: u64, mark: u64, stop: u64 },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrailingStop {
+    config: TrailConfig,
+    phase: Phase,
+    high: u64,
+    stop: u64,
+    last_ratchet_slot: u64,
+    /// Whether the last mark was rate limited, so a run of limited marks reports once.
+    limited: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConfigError {
+    TrailOutOfRange,
+    ZeroMinStep,
+    /// The first stop would be at or past zero.
+    StopUnderflow,
+}
+
+impl TrailingStop {
+    /// Arms at the first mark, `mark` ticks at `slot`, and returns the stop to place.
+    pub fn arm(config: TrailConfig, slot: u64, mark: u64) -> Result<(Self, Step), ConfigError> {
+        match config.trail {
+            Trail::Bps(bps) if bps == 0 || bps >= 10_000 => {
+                return Err(ConfigError::TrailOutOfRange);
+            }
+            Trail::Ticks(0) => return Err(ConfigError::TrailOutOfRange),
+            _ => {}
+        }
+        if config.min_step == 0 {
+            return Err(ConfigError::ZeroMinStep);
+        }
+        let stop = stop_for(config, mark).ok_or(ConfigError::StopUnderflow)?;
+        let trailing = Self {
+            config,
+            phase: Phase::Armed,
+            high: mark,
+            stop,
+            last_ratchet_slot: slot,
+            limited: false,
+        };
+        Ok((trailing, Step::Armed { slot, mark, stop }))
+    }
+
+    pub fn phase(&self) -> Phase {
+        self.phase
+    }
+
+    pub fn high(&self) -> u64 {
+        self.high
+    }
+
+    /// The live native stop's trigger, in ticks.
+    pub fn stop(&self) -> u64 {
+        self.stop
+    }
+
+    /// Takes the mark at `slot` and returns what changed, in order.
+    pub fn on_mark(&mut self, slot: u64, mark: u64) -> Vec<Step> {
+        let mut steps = Vec::new();
+        if self.phase == Phase::Crossed {
+            return steps;
+        }
+        let long = self.config.side == PositionSide::Long;
+        if (long && mark <= self.stop) || (!long && mark >= self.stop) {
+            self.phase = Phase::Crossed;
+            steps.push(Step::Crossed {
+                slot,
+                mark,
+                stop: self.stop,
+            });
+            return steps;
+        }
+        if (long && mark > self.high) || (!long && mark < self.high) {
+            self.high = mark;
+            steps.push(Step::NewHigh { slot, high: mark });
+        }
+        let Some(wanted) = stop_for(self.config, self.high) else {
+            return steps;
+        };
+        let gain = if long {
+            wanted.saturating_sub(self.stop)
+        } else {
+            self.stop.saturating_sub(wanted)
+        };
+        if gain < self.config.min_step {
+            self.limited = false;
+            return steps;
+        }
+        if slot.saturating_sub(self.last_ratchet_slot) < self.config.min_interval_slots {
+            if !self.limited {
+                steps.push(Step::RateLimited { slot, wanted });
+            }
+            self.limited = true;
+            return steps;
+        }
+        steps.push(Step::Ratcheted {
+            slot,
+            from: self.stop,
+            to: wanted,
+        });
+        self.stop = wanted;
+        self.last_ratchet_slot = slot;
+        self.limited = false;
+        steps
+    }
+}
+
+/// The stop `trail` behind `high`, rounded away from the mark. `None` if it would be zero or
+/// below, or overflow.
+fn stop_for(config: TrailConfig, high: u64) -> Option<u64> {
+    let stop = match (config.side, config.trail) {
+        (PositionSide::Long, Trail::Ticks(t)) => high.checked_sub(t)?,
+        (PositionSide::Short, Trail::Ticks(t)) => high.checked_add(t)?,
+        // floor(high * (10,000 - bps) / 10,000)
+        (PositionSide::Long, Trail::Bps(bps)) => {
+            u64::try_from(u128::from(high) * u128::from(10_000 - bps) / 10_000).ok()?
+        }
+        // ceil(high * (10,000 + bps) / 10,000)
+        (PositionSide::Short, Trail::Bps(bps)) => {
+            u64::try_from((u128::from(high) * u128::from(10_000 + bps)).div_ceil(10_000)).ok()?
+        }
+    };
+    (stop > 0).then_some(stop)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn long(trail: Trail) -> TrailConfig {
+        TrailConfig {
+            side: PositionSide::Long,
+            trail,
+            min_step: 1,
+            min_interval_slots: 0,
+        }
+    }
+
+    fn short(trail: Trail) -> TrailConfig {
+        TrailConfig {
+            side: PositionSide::Short,
+            ..long(trail)
+        }
+    }
+
+    #[test]
+    fn a_long_arms_below_the_mark_rounded_down() {
+        // 56.07 at 0.30%: 5607 * 0.997 = 5590.179, so 5590 (55.90).
+        let (t, step) = TrailingStop::arm(long(Trail::Bps(30)), 100, 5607).unwrap();
+        assert_eq!(
+            step,
+            Step::Armed {
+                slot: 100,
+                mark: 5607,
+                stop: 5590
+            }
+        );
+        assert_eq!((t.high(), t.stop(), t.phase()), (5607, 5590, Phase::Armed));
+    }
+
+    #[test]
+    fn a_short_arms_above_the_mark_rounded_up() {
+        // 56.07 at 0.30%: 5607 * 1.003 = 5623.821, so 5624.
+        let (_, step) = TrailingStop::arm(short(Trail::Bps(30)), 100, 5607).unwrap();
+        assert_eq!(
+            step,
+            Step::Armed {
+                slot: 100,
+                mark: 5607,
+                stop: 5624
+            }
+        );
+        // BTC 45906 at 0.30%: 45906 * 1.003 = 46043.718, so 46044.
+        let (t, _) = TrailingStop::arm(short(Trail::Bps(30)), 1, 45906).unwrap();
+        assert_eq!(t.stop(), 46044);
+    }
+
+    #[test]
+    fn an_exact_trail_is_not_rounded() {
+        // 10,000 * 0.995 = 9,950 exactly; 10,000 * 1.005 = 10,050 exactly.
+        assert_eq!(
+            TrailingStop::arm(long(Trail::Bps(50)), 0, 10_000)
+                .unwrap()
+                .0
+                .stop(),
+            9_950
+        );
+        assert_eq!(
+            TrailingStop::arm(short(Trail::Bps(50)), 0, 10_000)
+                .unwrap()
+                .0
+                .stop(),
+            10_050
+        );
+    }
+
+    #[test]
+    fn a_tick_trail_is_a_fixed_distance() {
+        assert_eq!(
+            TrailingStop::arm(long(Trail::Ticks(25)), 0, 5607)
+                .unwrap()
+                .0
+                .stop(),
+            5582
+        );
+        assert_eq!(
+            TrailingStop::arm(short(Trail::Ticks(25)), 0, 5607)
+                .unwrap()
+                .0
+                .stop(),
+            5632
+        );
+    }
+
+    #[test]
+    fn a_long_ratchets_up_with_new_highs_and_never_down() {
+        let (mut t, _) = TrailingStop::arm(long(Trail::Ticks(20)), 0, 5600).unwrap();
+        assert_eq!(
+            t.on_mark(1, 5610),
+            vec![
+                Step::NewHigh {
+                    slot: 1,
+                    high: 5610
+                },
+                Step::Ratcheted {
+                    slot: 1,
+                    from: 5580,
+                    to: 5590
+                }
+            ]
+        );
+        // A pullback that doesn't reach the stop changes nothing.
+        assert_eq!(t.on_mark(2, 5595), vec![]);
+        assert_eq!(t.stop(), 5590);
+        assert_eq!(
+            t.on_mark(3, 5625),
+            vec![
+                Step::NewHigh {
+                    slot: 3,
+                    high: 5625
+                },
+                Step::Ratcheted {
+                    slot: 3,
+                    from: 5590,
+                    to: 5605
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn a_short_ratchets_down_with_new_lows() {
+        let (mut t, _) = TrailingStop::arm(short(Trail::Ticks(20)), 0, 5600).unwrap();
+        assert_eq!(t.stop(), 5620);
+        assert_eq!(
+            t.on_mark(1, 5590),
+            vec![
+                Step::NewHigh {
+                    slot: 1,
+                    high: 5590
+                },
+                Step::Ratcheted {
+                    slot: 1,
+                    from: 5620,
+                    to: 5610
+                }
+            ]
+        );
+        assert_eq!(t.on_mark(2, 5605), vec![]);
+        assert_eq!(t.stop(), 5610);
+    }
+
+    #[test]
+    fn a_ratchet_smaller_than_the_min_step_waits() {
+        let config = TrailConfig {
+            min_step: 5,
+            ..long(Trail::Ticks(20))
+        };
+        let (mut t, _) = TrailingStop::arm(config, 0, 5600).unwrap();
+        // 4 ticks better: under the step.
+        assert_eq!(
+            t.on_mark(1, 5604),
+            vec![Step::NewHigh {
+                slot: 1,
+                high: 5604
+            }]
+        );
+        assert_eq!(t.stop(), 5580);
+        // 5 ticks better than the live stop: ratchet.
+        assert_eq!(
+            t.on_mark(2, 5605),
+            vec![
+                Step::NewHigh {
+                    slot: 2,
+                    high: 5605
+                },
+                Step::Ratcheted {
+                    slot: 2,
+                    from: 5580,
+                    to: 5585
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn ratchets_are_rate_limited_and_catch_up_when_allowed() {
+        let config = TrailConfig {
+            min_interval_slots: 10,
+            ..long(Trail::Ticks(20))
+        };
+        let (mut t, _) = TrailingStop::arm(config, 100, 5600).unwrap();
+        assert_eq!(
+            t.on_mark(105, 5610),
+            vec![
+                Step::NewHigh {
+                    slot: 105,
+                    high: 5610
+                },
+                Step::RateLimited {
+                    slot: 105,
+                    wanted: 5590
+                }
+            ]
+        );
+        // Still limited: reported once per run.
+        assert_eq!(
+            t.on_mark(108, 5615),
+            vec![Step::NewHigh {
+                slot: 108,
+                high: 5615
+            }]
+        );
+        // 10 slots after arming, on a flat mark: it catches up to the high-water mark.
+        assert_eq!(
+            t.on_mark(110, 5612),
+            vec![Step::Ratcheted {
+                slot: 110,
+                from: 5580,
+                to: 5595
+            }]
+        );
+    }
+
+    #[test]
+    fn crossing_the_stop_is_reported_once_and_ends_it() {
+        let (mut t, _) = TrailingStop::arm(long(Trail::Ticks(20)), 0, 5600).unwrap();
+        assert_eq!(
+            t.on_mark(1, 5580),
+            vec![Step::Crossed {
+                slot: 1,
+                mark: 5580,
+                stop: 5580
+            }]
+        );
+        assert_eq!(t.phase(), Phase::Crossed);
+        assert_eq!(t.on_mark(2, 5700), vec![]);
+        assert_eq!(t.on_mark(3, 5500), vec![]);
+        let (mut s, _) = TrailingStop::arm(short(Trail::Ticks(20)), 0, 5600).unwrap();
+        assert_eq!(
+            s.on_mark(1, 5650),
+            vec![Step::Crossed {
+                slot: 1,
+                mark: 5650,
+                stop: 5620
+            }]
+        );
+    }
+
+    #[test]
+    fn bad_configs_are_refused() {
+        for trail in [Trail::Bps(0), Trail::Bps(10_000), Trail::Ticks(0)] {
+            assert_eq!(
+                TrailingStop::arm(long(trail), 0, 5600).unwrap_err(),
+                ConfigError::TrailOutOfRange
+            );
+        }
+        let zero_step = TrailConfig {
+            min_step: 0,
+            ..long(Trail::Bps(30))
+        };
+        assert_eq!(
+            TrailingStop::arm(zero_step, 0, 5600).unwrap_err(),
+            ConfigError::ZeroMinStep
+        );
+        assert_eq!(
+            TrailingStop::arm(long(Trail::Ticks(5600)), 0, 5600).unwrap_err(),
+            ConfigError::StopUnderflow
+        );
+    }
+}
