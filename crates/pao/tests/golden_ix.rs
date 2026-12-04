@@ -43,7 +43,7 @@ async fn build() -> (Instruction, Instruction) {
     let store =
         store_from_json(&std::fs::read(format!("{ROOT}/data/exchange/snapshot.json")).unwrap())
             .unwrap();
-    let executor = Executor::new(&metadata, store);
+    let executor = Executor::new(&metadata, store, placeholder_builder());
     let ix = executor.reduce_only_ioc(who(), &order()).await.unwrap();
     let wrapped = executor.wrap(ix.clone(), who()).unwrap();
     (ix, wrapped)
@@ -129,4 +129,18 @@ async fn the_instructions_match_their_golden_bytes() {
         std::fs::write(&path, &rendered).unwrap();
     }
     assert_eq!(rendered, std::fs::read_to_string(&path).unwrap());
+}
+
+#[test]
+fn the_stand_in_builder_is_the_registered_one_scouted_on_chain() {
+    let stand_in = pao::executor::stand_in_builder();
+    assert_eq!(
+        phoenix_rise::ix::flight::get_flight_builder_state_address(&stand_in).unwrap(),
+        "yqxoCAMbm2QtRdXYweAFheSumzN87ERNEKFQWY3K1BC".parse().unwrap()
+    );
+    assert_eq!(
+        phoenix_rise::ix::prelude::get_trader_address(&stand_in, 0, 0),
+        "8yg2JR7UxPgyjkLrT35pCAtvJ5HfwsBMVLUzbqdsAvoM".parse().unwrap()
+    );
+    assert_ne!(stand_in, placeholder_builder());
 }

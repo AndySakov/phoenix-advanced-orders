@@ -41,8 +41,8 @@ mainnet reads on 2026-12-05:
 - **SOL needed** (none stated in the docs; from mainnet):
   - `builder_state`: 216 bytes. Rent-exempt minimum `getMinimumBalanceForRentExemption(216)`
     = 1,747,520 lamports (0.00175 SOL). Of 184 accounts of that size under Flight, 124 hold
-    2,394,240 and 56 hold 1,747,520. That they are builder states is inferred from size and
-    count, not decoded.
+    2,394,240 and 56 hold 1,747,520. Decoded since (`scout builders`): they are builder
+    states.
   - Phoenix trader account: 320 bytes (checked on `8VSZQ8VW...`). Rent-exempt minimum
     2,275,840 lamports (0.00228 SOL); that account holds 2,837,184.
   - Plus signature fees (5,000 lamports each) and any priority fee.
@@ -231,11 +231,50 @@ rounding literals: long 5460 at 2% → 5350; short 5563 → 5675.
 
 Tests: 32 pass (`cargo test`), clippy clean.
 
+## Stand-in builder for full Flight simulations (done)
+
+Shadow runs use the unregistered placeholder by default. `--stand-in-builder` swaps in a
+registered builder's **public** authority, in simulation only:
+
+- **Stand-in:** authority `E32qxm1PAH47vF3adQZR387PcSLseEYvuE9nPEy59pfJ` (not ours),
+  `builder_state` `yqxoCAMbm2QtRdXYweAFheSumzN87ERNEKFQWY3K1BC`, fee 5 bps, builder trader
+  account `8yg2JR7UxPgyjkLrT35pCAtvJ5HfwsBMVLUzbqdsAvoM` (pda 0, sub 0, exists, owned by
+  Phoenix). Picked as the first of the 40 builders charging 5 bps, matching our plan.
+- It appears only in `executor::stand_in_builder()` and the shadow flag. Nothing signs
+  for it; the builder is a read-only account in every instruction. A test pins the
+  stand-in's builder_state and trader PDAs as literals.
+- **`builder_state` layout** (216 bytes, decoded by `scout builders` from 178 accounts):
+  discriminant, authority at 8, the builder's trader account at 40, a u64 at 72 (1 in every
+  account seen), fee bps (u64) at 80. Every builder's trader account is its own trader PDA,
+  177 at pda 0/sub 0 and one at sub 1. Fees seen: 10 bps (69), 5 (40), 1 (23), 0 (15), 2
+  (14), others below 10. Six accounts with the builder_state discriminant aren't derived
+  from the key at 8 (another layout); skipped.
+
+Verified with the stand-in (mainnet simulation, 2026-12-05):
+
+| Run | Result |
+|---|---|
+| `EZZecoTQ…` close 1,811 lots, Flight-wrapped, position authority signs | **success**, 204,282 CU: Proxy, Place Market Order, Authorized Transfer Collateral. Builder fee **521,041 quote lots** (0.521041 USDC) to `8yg2JR7U…` |
+| `EZZecoTQ…` ratchet 55.80 → 57.04, Flight-wrapped | **success**, 47,299 CU; post-state stop at 57.04. No fee transfer in the transaction (conditional fees are pending, T+1) |
+| `EZZecoTQ…` replay at 0.80%, all Flight-wrapped | armed, 5 ratchets each OK at about 47.3k CU, crossed; exit IOC fills 1,811 lots, builder fee 521,427 quote lots |
+| `GaGxr2Bp…` replay | 3 wrapped ratchets OK; exit IOC limited at 57.25 doesn't fill with SOL at ~57.5 (correct) |
+| any replay with the default placeholder | `InvalidAccountData` from Flight, as before |
+
+- **The builder fee is 5 bps of proceeds after Phoenix's fee:** floor(0.0005 × (1,042,411,600
+  − 328,360)) = 521,041. It is not charged on gross notional.
+- `shadow replay` now builds what production would send: every ratchet and exit is
+  Flight-wrapped. The earlier `replay-*.txt` runs (without the `-stand-in` suffix) used
+  unwrapped transactions.
+- Saved: `data/shadow/{close-long-EZZeco,ratchet-long-EZZeco,replay-long-EZZeco,replay-short-GaGxr2}-stand-in.txt`.
+
+Not verified: how Flight accrues the pending fee on a conditional order, or that it pays
+when the keeper fires the stop. That needs a real fill on chain.
+
 ## Not verified
 
-- Anything Flight does after `builder_state` validation: fee collection, the
-  position-authority tail (`AuthorizedTransferCollateral`), and the Flight-wrapped
-  placement's compute. That needs a registered builder (see open questions).
+- Flight's pending-fee path for conditional orders (see the stand-in section). Fee
+  collection on market orders and the position-authority tail are now verified with the
+  stand-in.
 - Whether a native stop placed by a position authority is fired by Phoenix's keeper like
   one placed by the owner. The simulations prove placement, not execution.
 - Fills simulate against the book at simulation time, not the recorded moment.
@@ -246,15 +285,9 @@ Tests: 32 pass (`cargo test`), clippy clean.
 
 ## Open questions
 
-- **Full Flight pass in shadow.** With a placeholder builder, every Flight-wrapped
-  simulation stops at `InvalidAccountData` before Phoenix runs. To show the whole path
-  (Flight fee plus Phoenix fill) in shadow, the builder has to be a registered one. Option:
-  use a real registered builder's *public* authority in simulation only. That's read-only,
-  needs no key, sends nothing and registers nothing, but it isn't the placeholder you asked
-  for. Your call.
-- `TradeSummary.base_lot_position` read 200 after `M5dSGm…` sold all 1,159 lots. Probably
-  another trader's summary (see step 4). Confirm on the next long close before the
-  explainer relies on the field.
+- ~~`TradeSummary.base_lot_position` read 200 after `M5dSGm…` sold all 1,159 lots.~~
+  Resolved: filtered to the trader's own summary, the `EZZecoTQ…` long close (1,811 lots)
+  reads position after 0, unwrapped and Flight-wrapped. The 200 was another trader's.
 - Should `Crossed` also trigger an engine-side reduce-only IOC as a backstop if the keeper
   hasn't filled the native stop within N slots? Today the engine trusts the keeper.
 - Whether `register_builder` really needs a pre-existing trader account, and whether the

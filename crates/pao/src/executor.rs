@@ -23,10 +23,17 @@ use crate::rpc::SolanaRpc;
 /// Compute for one Flight-wrapped Phoenix placement (simulation reports what it used).
 pub const COMPUTE_UNIT_LIMIT: u32 = 1_000_000;
 
-/// Stands in for a registered Flight builder's authority. Not registered anywhere, so no
-/// builder state exists for it on chain.
+/// The default builder authority. Not registered anywhere, so no builder state exists for
+/// it on chain and Flight refuses it.
 pub fn placeholder_builder() -> Pubkey {
     Pubkey::new_from_array(Sha256::digest(b"phoenix-advanced-orders:placeholder-builder").into())
+}
+
+/// Someone else's registered Flight builder (5 bps, trader account at pda 0 sub 0), used
+/// only as a public key so simulations get past Flight's builder check. Never ours to
+/// sign for or send with.
+pub fn stand_in_builder() -> Pubkey {
+    solana_pubkey::pubkey!("E32qxm1PAH47vF3adQZR387PcSLseEYvuE9nPEy59pfJ")
 }
 
 /// Exchange metadata from a saved `/v1/exchange` response.
@@ -72,10 +79,15 @@ pub struct Executor<'a> {
 }
 
 impl<'a> Executor<'a> {
-    pub fn new(metadata: &'a PhoenixMetadata, store: SharedExchangeCacheStore) -> Self {
+    /// `builder` is the Flight builder authority; its trader account is at pda 0, sub 0.
+    pub fn new(
+        metadata: &'a PhoenixMetadata,
+        store: SharedExchangeCacheStore,
+        builder: Pubkey,
+    ) -> Self {
         Self {
             builder: PhoenixTxBuilder::new(metadata),
-            flight: PhoenixFlightClient::from_exchange_store(placeholder_builder(), 0, 0, store),
+            flight: PhoenixFlightClient::from_exchange_store(builder, 0, 0, store),
         }
     }
 

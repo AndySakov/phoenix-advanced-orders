@@ -32,7 +32,7 @@ fn ratchet() -> Vec<Instruction> {
     let store =
         store_from_json(&std::fs::read(format!("{ROOT}/data/exchange/snapshot.json")).unwrap())
             .unwrap();
-    let executor = Executor::new(&metadata, store);
+    let executor = Executor::new(&metadata, store, placeholder_builder());
     // 55.05 trailed 0.80% is 54.60; IOC 2% past it is 53.50.
     let stop = NativeStop::with_slippage(PositionSide::Long, 5460, 200);
     executor.ratchet(who(), &metadata, "SOL", 1, stop).unwrap()

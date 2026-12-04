@@ -3,6 +3,9 @@
 //! `scout exchange <dir>`: save `/v1/exchange` and the exchange snapshot as JSON fixtures.
 //! `scout traders <SYMBOL> [max]`: find trader accounts whose position authority is a
 //! delegate (not the owner wallet) and that hold a position in SYMBOL.
+//! `scout stops <SYMBOL> [max]`: those traders' active native conditional orders.
+//! `scout builders`: registered Flight builders, with the authority each `builder_state`
+//! PDA is derived from.
 
 use std::collections::BTreeMap;
 
@@ -49,7 +52,11 @@ async fn main() -> anyhow::Result<()> {
             let max: usize = args.get(2).map(|s| s.parse()).transpose()?.unwrap_or(10);
             stops(symbol, max).await?;
         }
-        _ => anyhow::bail!("usage: scout exchange [dir] | scout traders <SYMBOL> [max]"),
+        Some("builders") => builders().await?,
+        _ => anyhow::bail!(
+            "usage: scout exchange [dir] | scout traders <SYMBOL> [max] | \
+             scout stops <SYMBOL> [max] | scout builders"
+        ),
     }
     Ok(())
 }
@@ -192,6 +199,62 @@ async fn stops(symbol: &str, max: usize) -> anyhow::Result<()> {
                 }
             }
         }
+    }
+    Ok(())
+}
+
+/// Every `builder_state` account on Flight. The account doesn't name its authority at a
+/// documented offset, so each 32-byte window is tried as the PDA seed.
+async fn builders() -> anyhow::Result<()> {
+    use phoenix_rise::ix::flight::{
+        FLIGHT_PROGRAM_ID, flight_builder_state_account_discriminant,
+        get_flight_builder_state_address,
+    };
+    use solana_pubkey::Pubkey;
+    let rpc = SolanaRpc::from_env();
+    let accounts = rpc
+        .call(
+            "getProgramAccounts",
+            json!([FLIGHT_PROGRAM_ID.to_string(), {
+                "encoding": "base64",
+                "filters": [{"memcmp": {
+                    "offset": 0,
+                    "bytes": bs58::encode(flight_builder_state_account_discriminant()).into_string(),
+                }}],
+            }]),
+        )
+        .await?;
+    let accounts = accounts.as_array().cloned().unwrap_or_default();
+    println!("{} builder_state accounts", accounts.len());
+    for a in &accounts {
+        let address: Pubkey = a["pubkey"].as_str().unwrap_or_default().parse()?;
+        let data = B64.decode(a["account"]["data"][0].as_str().unwrap_or_default())?;
+        let key = |at: usize| Pubkey::new_from_array(data[at..at + 32].try_into().unwrap());
+        let word = |at: usize| u64::from_le_bytes(data[at..at + 8].try_into().unwrap());
+        if data.len() != 216 {
+            println!("{address} skipped: {} bytes", data.len());
+            continue;
+        }
+        let (authority, trader) = (key(8), key(40));
+        if get_flight_builder_state_address(&authority)? != address {
+            println!("{address} skipped: not derived from the key at offset 8");
+            continue;
+        }
+        let pda = (0..=255u8).find_map(|pda| {
+            (0..=100u8).find_map(|sub| {
+                (phoenix_rise::ix::prelude::get_trader_address(&authority, pda, sub) == trader)
+                    .then_some((pda, sub))
+            })
+        });
+        println!(
+            "{address} authority {authority} trader {trader} {} word72 {} fee_bps {}",
+            pda.map_or(
+                "not a trader PDA of the authority".into(),
+                |(p, s)| format!("pda {p} sub {s}")
+            ),
+            word(72),
+            word(80),
+        );
     }
     Ok(())
 }

@@ -1,14 +1,28 @@
-//! `shadow close <trader_account> <SYMBOL> <mark|live> [percent]`: build the reduce-only IOC that
-//! closes `percent` (default 100) of a real trader's position, and simulate it against
-//! mainnet four ways: unwrapped and Flight-wrapped, signed by the trader's real position
-//! authority and by our local delegate (which the trader never delegated to).
+//! Shadow runs against real Phoenix traders on mainnet. Nothing is signed or sent.
+//!
+//! `shadow close <trader_account> <SYMBOL> <mark|live> [percent]`: build the reduce-only IOC
+//! that closes `percent` (default 100) of a real trader's position, and simulate it four
+//! ways: unwrapped and Flight-wrapped, signed by the trader's real position authority and by
+//! our local delegate (which the trader never delegated to).
+//!
+//! `shadow ratchet <trader_account> <SYMBOL> <trail_bps> <mark|live>`: arm a trailing stop at
+//! the mark and replace the trader's live native stop with it (cancel + place, the placement
+//! Flight-wrapped), then decode the conditional-orders account as the simulation left it.
+//!
+//! `shadow replay <trader_account> <SYMBOL> <recording.det> <trail_bps>`: run a trailing stop
+//! for the trader's side over recorded marks, and simulate the transaction for each step
+//! against the trader's account as it is now.
+//!
+//! Flight transactions name our unregistered placeholder builder, which Flight refuses. With
+//! `--stand-in-builder` they name someone else's registered builder instead, by public key
+//! only, so the simulation runs the whole Flight path.
 
 use std::path::Path;
 
 use pao::chain;
 use pao::executor::{
     Delegation, Executor, ReduceOnlyIoc, metadata_from_json, placeholder_builder, simulate,
-    store_from_json, unsigned_transaction,
+    stand_in_builder, store_from_json, unsigned_transaction,
 };
 use pao::rpc::SolanaRpc;
 use phoenix_rise::ix::types::Side;
@@ -19,16 +33,37 @@ const SLIPPAGE: f64 = 0.01;
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> anyhow::Result<()> {
     pao::init_tls();
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let builder = if let Some(i) = args.iter().position(|a| a == "--stand-in-builder") {
+        args.remove(i);
+        println!(
+            "builder: stand-in {} (someone else's, public key only)",
+            stand_in_builder()
+        );
+        stand_in_builder()
+    } else {
+        println!(
+            "builder: placeholder {} (unregistered)",
+            placeholder_builder()
+        );
+        placeholder_builder()
+    };
     match (args.first().map(String::as_str), args.len()) {
         (Some("close"), 4..) => {
             let mark = mark(&args[2], &args[3]).await?;
             let percent = args.get(4).map(|s| s.parse()).transpose()?.unwrap_or(100);
-            close(args[1].parse()?, args[2].clone(), mark, percent).await
+            close(args[1].parse()?, args[2].clone(), mark, percent, builder).await
         }
         (Some("ratchet"), 5) => {
             let mark = mark(&args[2], &args[4]).await?;
-            ratchet(args[1].parse()?, args[2].clone(), args[3].parse()?, mark).await
+            ratchet(
+                args[1].parse()?,
+                args[2].clone(),
+                args[3].parse()?,
+                mark,
+                builder,
+            )
+            .await
         }
         (Some("replay"), 5) => {
             replay(
@@ -36,13 +71,15 @@ async fn main() -> anyhow::Result<()> {
                 args[2].clone(),
                 args[3].clone(),
                 args[4].parse()?,
+                builder,
             )
             .await
         }
         _ => anyhow::bail!(
             "usage: shadow close <trader> <SYMBOL> <mark|live> [percent] | \
              shadow ratchet <trader> <SYMBOL> <trail_bps> <mark|live> | \
-             shadow replay <trader> <SYMBOL> <recording.det> <trail_bps>"
+             shadow replay <trader> <SYMBOL> <recording.det> <trail_bps>; \
+             add --stand-in-builder to simulate Flight with a registered builder"
         ),
     }
 }
@@ -66,6 +103,7 @@ async fn close(
     symbol: String,
     mark: f64,
     percent: u64,
+    builder: Pubkey,
 ) -> anyhow::Result<()> {
     let metadata = metadata_from_json(&std::fs::read("data/exchange/exchange.json")?)?;
     let store = store_from_json(&std::fs::read("data/exchange/snapshot.json")?)?;
@@ -75,7 +113,7 @@ async fn close(
             .ok_or_else(|| anyhow::anyhow!("unknown {symbol}"))?
             .asset_id,
     );
-    let executor = Executor::new(&metadata, store);
+    let executor = Executor::new(&metadata, store, builder);
     let rpc = SolanaRpc::from_env();
 
     let t = chain::trader(&rpc, trader_account).await?;
@@ -106,7 +144,6 @@ async fn close(
         t.subaccount_index
     );
     println!("order {order:?}");
-    println!("builder (placeholder) {}", placeholder_builder());
 
     let ours = pao::delegate::delegate_pubkey(Path::new("keys"))?;
     let pa_lamports = chain::lamports(&rpc, t.position_authority).await?;
@@ -119,8 +156,7 @@ async fn close(
     };
     println!("fee payer {fee_payer} (position authority holds {pa_lamports} lamports)");
 
-    let builder_state =
-        phoenix_rise::ix::flight::get_flight_builder_state_address(&placeholder_builder())?;
+    let builder_state = phoenix_rise::ix::flight::get_flight_builder_state_address(&builder)?;
     let exists = rpc
         .call(
             "getAccountInfo",
@@ -128,7 +164,7 @@ async fn close(
         )
         .await?["value"]
         .is_object();
-    println!("placeholder builder_state {builder_state} exists on chain: {exists}");
+    println!("builder_state {builder_state} exists on chain: {exists}");
 
     // Owner-signed wrap: no position-authority tail, so a Flight failure here is the builder.
     {
@@ -190,6 +226,9 @@ async fn close(
                     );
                 }
             }
+            if let Some(fee) = builder_fee(&sim.events) {
+                println!("  {fee}");
+            }
             println!("  {} Phoenix events", sim.events.len());
         }
     }
@@ -201,6 +240,7 @@ async fn ratchet(
     symbol: String,
     trail_bps: u32,
     mark: f64,
+    builder: Pubkey,
 ) -> anyhow::Result<()> {
     use pao::executor::{NativeStop, simulate_reading};
     use pao::trailing::{PositionSide, Step, Trail, TrailConfig, TrailingStop};
@@ -216,7 +256,7 @@ async fn ratchet(
     let calc = metadata
         .get_market_calculator(&symbol)
         .expect("known market");
-    let executor = Executor::new(&metadata, store);
+    let executor = Executor::new(&metadata, store, builder);
     let rpc = SolanaRpc::from_env();
 
     let t = chain::trader(&rpc, trader_account).await?;
@@ -380,6 +420,7 @@ async fn replay(
     symbol: String,
     recording: String,
     trail_bps: u32,
+    builder: Pubkey,
 ) -> anyhow::Result<()> {
     use pao::core::{TrailingSpec, run_trailing};
     use pao::executor::{NativeStop, simulate_reading};
@@ -398,7 +439,7 @@ async fn replay(
         .get_market_calculator(&symbol)
         .expect("known market");
     let price = |t: u64| calc.ticks_to_price(Ticks::new(t));
-    let executor = Executor::new(&metadata, store);
+    let executor = Executor::new(&metadata, store, builder);
     let rpc = SolanaRpc::from_env();
 
     let t = chain::trader(&rpc, trader_account).await?;
@@ -515,10 +556,7 @@ async fn replay(
             Some(stop) => {
                 let stop = NativeStop::with_slippage(side, stop, 200);
                 (
-                    vec![
-                        executor.cancel_stop(who, &metadata, &symbol, index)?,
-                        executor.place_stop(who, &metadata, &symbol, stop)?,
-                    ],
+                    executor.ratchet(who, &metadata, &symbol, index, stop)?,
                     vec![co_address],
                 )
             }
@@ -538,7 +576,8 @@ async fn replay(
                     limit_price: limit,
                     client_order_id: u128::from(slot),
                 };
-                (vec![executor.reduce_only_ioc(who, &order).await?], vec![])
+                let ioc = executor.reduce_only_ioc(who, &order).await?;
+                (vec![executor.wrap(ioc, who)?], vec![])
             }
         };
         let sim = simulate_reading(&rpc, &unsigned_transaction(&ixs, fee_payer), &read).await?;
@@ -566,8 +605,9 @@ async fn replay(
                     }
                     _ => None,
                 });
+                let fee = builder_fee(&sim.events).map_or(String::new(), |f| format!(", {f}"));
                 format!(
-                    "ok, {:?} CU, {}",
+                    "ok, {:?} CU, {}{fee}",
                     sim.units_consumed,
                     fill.unwrap_or("no fill".into())
                 )
@@ -579,4 +619,17 @@ async fn replay(
         );
     }
     Ok(())
+}
+
+/// Flight's builder fee: the collateral transfer from the trader to the builder's account.
+fn builder_fee(events: &[phoenix_rise::events::MarketEvent]) -> Option<String> {
+    events.iter().find_map(|e| match e {
+        phoenix_rise::events::MarketEvent::TraderCollateralTransferred(t) => Some(format!(
+            "builder fee {} quote lots from {} to {}",
+            t.amount.as_inner(),
+            Pubkey::new_from_array(t.src_trader),
+            Pubkey::new_from_array(t.dst_trader),
+        )),
+        _ => None,
+    })
 }

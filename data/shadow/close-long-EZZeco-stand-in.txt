@@ -1,0 +1,36 @@
+builder: stand-in E32qxm1PAH47vF3adQZR387PcSLseEYvuE9nPEy59pfJ (someone else's, public key only)
+live mark 57.58 at slot 477566120
+trader EZZecoTQipPxYw6Ub2dN2G74oa6pgkNAzYZK75isqhCq at slot 477566123
+  owner 72CWSXA8NjN6dgDp7uMQ6gikbEvcUvfVanQZWxuFaYEv
+  position authority H1wegM169kg23qu8XJAHJfcX2NHwSBibKkBgsZw7tmnL
+  subaccount 0 SOL base lots 1811
+order ReduceOnlyIoc { symbol: "SOL", side: Ask, base_lots: 1811, limit_price: 57.0042, client_order_id: 1 }
+fee payer 72CWSXA8NjN6dgDp7uMQ6gikbEvcUvfVanQZWxuFaYEv (position authority holds 0 lamports)
+builder_state yqxoCAMbm2QtRdXYweAFheSumzN87ERNEKFQWY3K1BC exists on chain: true
+
+== owner wallet, flight without the position-authority tail: err none
+
+== real position authority, unwrapped: 636 bytes, slot 477566127, units Some(142518), err none
+  Program log: Phoenix Eternal: Place Market Order
+  trade by EZZecoTQipPxYw6Ub2dN2G74oa6pgkNAzYZK75isqhCq: Ask 1811 base lots for 1042411600 quote lots, fee 328360 quote lots, position after 0
+  9 Phoenix events
+
+== real position authority, flight: 876 bytes, slot 477566128, units Some(204282), err none
+  Program log: Phoenix Flight: Proxy
+  Program log: Phoenix Eternal: Place Market Order
+  Program log: Phoenix Eternal: Authorized Transfer Collateral
+  trade by EZZecoTQipPxYw6Ub2dN2G74oa6pgkNAzYZK75isqhCq: Ask 1811 base lots for 1042411600 quote lots, fee 328360 quote lots, position after 0
+  builder fee 521041 quote lots from EZZecoTQipPxYw6Ub2dN2G74oa6pgkNAzYZK75isqhCq to 8yg2JR7UxPgyjkLrT35pCAtvJ5HfwsBMVLUzbqdsAvoM
+  11 Phoenix events
+
+== our local delegate, unwrapped: 636 bytes, slot 477566129, units Some(7965), err {"InstructionError":[1,"IncorrectAuthority"]}
+  Program log: Phoenix Eternal: Place Market Order
+  Program EtrnLzgbS7nMMy5fbD42kXiUzGg8XQzJ972Xtk1cjWih failed: Incorrect authority provided
+  1 Phoenix events
+
+== our local delegate, flight: 876 bytes, slot 477566130, units Some(35252), err {"InstructionError":[1,"IncorrectAuthority"]}
+  Program log: Phoenix Flight: Proxy
+  Program log: Phoenix Eternal: Place Market Order
+  Program EtrnLzgbS7nMMy5fbD42kXiUzGg8XQzJ972Xtk1cjWih failed: Incorrect authority provided
+  Program F1ightu9cujFYo34k9CabifLrJT8qzfDVM2Q7BqhJn2W failed: Incorrect authority provided
+  1 Phoenix events

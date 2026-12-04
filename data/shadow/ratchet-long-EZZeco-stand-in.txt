@@ -1,0 +1,24 @@
+builder: stand-in E32qxm1PAH47vF3adQZR387PcSLseEYvuE9nPEy59pfJ (someone else's, public key only)
+live mark 57.5 at slot 477566174
+trader EZZecoTQipPxYw6Ub2dN2G74oa6pgkNAzYZK75isqhCq at slot 477566178: SOL Long 1811 base lots
+  position authority H1wegM169kg23qu8XJAHJfcX2NHwSBibKkBgsZw7tmnL
+  live native stops on SOL: [(1, 5580)]
+ratchet #1: trigger 5580 -> 5704 ticks (55.8 -> 57.04), IOC at 55.89
+fee payer 72CWSXA8NjN6dgDp7uMQ6gikbEvcUvfVanQZWxuFaYEv (position authority holds 0 lamports)
+
+== real position authority, unwrapped: 695 bytes, slot 477566180, units Some(22149), err none
+  Program log: Phoenix Eternal: CancelConditionalOrder
+  Program log: Phoenix Eternal: Place Position Conditional Order
+  Program log: Phoenix Eternal: PlacePositionConditionalOrder
+  live native stops after: [(1, 5704)]
+
+== real position authority, flight: 935 bytes, slot 477566181, units Some(47299), err none
+  Program log: Phoenix Eternal: CancelConditionalOrder
+  Program log: Phoenix Flight: Proxy
+  Program log: Phoenix Eternal: Place Position Conditional Order
+  Program log: Phoenix Eternal: PlacePositionConditionalOrder
+  live native stops after: [(1, 5704)]
+
+== our local delegate, unwrapped: 695 bytes, slot 477566182, units Some(6779), err {"InstructionError":[1,"IncorrectAuthority"]}
+  Program log: Phoenix Eternal: CancelConditionalOrder
+  Program EtrnLzgbS7nMMy5fbD42kXiUzGg8XQzJ972Xtk1cjWih failed: Incorrect authority provided

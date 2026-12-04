@@ -1,0 +1,23 @@
+builder: stand-in E32qxm1PAH47vF3adQZR387PcSLseEYvuE9nPEy59pfJ (someone else's, public key only)
+trader EZZecoTQipPxYw6Ub2dN2G74oa6pgkNAzYZK75isqhCq: SOL Long 1811 base lots, live stop #1 at 55.8
+  position authority H1wegM169kg23qu8XJAHJfcX2NHwSBibKkBgsZw7tmnL (signs; simulated, never sent)
+recording data/marks/sol-btc-600s.det at 80 bps; prices are the recording's, simulations run against the account and book as they are now
+
+slot 477548661  armed at mark 56.32
+    sim at slot 477566260: ok, Some(47298) CU, stops after [(1, 5586)]
+slot 477548665  rate limited (wanted 55.92)
+slot 477548686  ratchet 55.86 -> 55.95
+    sim at slot 477566261: ok, Some(47298) CU, stops after [(1, 5595)]
+slot 477548692  rate limited (wanted 56.01)
+slot 477548711  ratchet 55.95 -> 56.12
+    sim at slot 477566262: ok, Some(47298) CU, stops after [(1, 5612)]
+slot 477549440  ratchet 56.12 -> 56.18
+    sim at slot 477566263: ok, Some(47298) CU, stops after [(1, 5618)]
+slot 477549452  rate limited (wanted 56.25)
+slot 477549465  ratchet 56.18 -> 56.26
+    sim at slot 477566263: ok, Some(47298) CU, stops after [(1, 5626)]
+slot 477549475  rate limited (wanted 56.32)
+slot 477549490  ratchet 56.26 -> 56.36
+    sim at slot 477566264: ok, Some(47298) CU, stops after [(1, 5636)]
+slot 477549686  crossed: mark 56.36 reached stop 56.36; Phoenix's keeper fires the native stop (fill approximated by a reduce-only IOC now)
+    sim at slot 477566266: ok, Some(209501) CU, filled 1811 lots for 1043183500 quote lots, fee 328603, builder fee 521427 quote lots from EZZecoTQipPxYw6Ub2dN2G74oa6pgkNAzYZK75isqhCq to 8yg2JR7UxPgyjkLrT35pCAtvJ5HfwsBMVLUzbqdsAvoM
