@@ -1,0 +1,54 @@
+//! Read-only chain lookups for shadow runs.
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as B64;
+use phoenix_rise::accounts::trader::Trader;
+use serde_json::json;
+use solana_pubkey::Pubkey;
+
+use crate::rpc::SolanaRpc;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TraderView {
+    pub trader_account: Pubkey,
+    pub authority: Pubkey,
+    pub position_authority: Pubkey,
+    pub pda_index: u8,
+    pub subaccount_index: u8,
+    /// Signed base lots by asset id.
+    pub positions: Vec<(u64, i64)>,
+    pub slot: u64,
+}
+
+pub async fn trader(rpc: &SolanaRpc, trader_account: Pubkey) -> anyhow::Result<TraderView> {
+    let r = rpc
+        .call(
+            "getAccountInfo",
+            json!([trader_account.to_string(), {"encoding": "base64", "commitment": "confirmed"}]),
+        )
+        .await?;
+    let data = B64.decode(
+        r["value"]["data"][0]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("no account {trader_account}"))?,
+    )?;
+    let t = Trader::try_from_account_bytes(&data)?;
+    let h = t.header();
+    Ok(TraderView {
+        trader_account,
+        authority: Pubkey::new_from_array(*h.authority()),
+        position_authority: Pubkey::new_from_array(*h.position_authority()),
+        pda_index: h.trader_pda_index,
+        subaccount_index: h.trader_subaccount_index,
+        positions: t
+            .positions()
+            .map(|(id, p)| (id, p.to_position().base_lot_position.as_inner()))
+            .collect(),
+        slot: r["context"]["slot"].as_u64().unwrap_or(0),
+    })
+}
+
+pub async fn lamports(rpc: &SolanaRpc, key: Pubkey) -> anyhow::Result<u64> {
+    let r = rpc.call("getBalance", json!([key.to_string()])).await?;
+    Ok(r["value"].as_u64().unwrap_or(0))
+}

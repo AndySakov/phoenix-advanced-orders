@@ -1,0 +1,31 @@
+live mark 56.17 at slot 477551646
+trader M5dSGmLauQHWJvZ9h6jtB4PLt1ajZptNNEjvKPFfbaq at slot 477551645
+  owner Ee3QXWYMBK7YcYskAMBbpyCbi3UhiQw5XMLEFCkdaUQJ
+  position authority 4AfGJyRFPTFWcpYSfM8TRpNfU5Te8swY6wBXbLMoxd4z
+  subaccount 0 SOL base lots 1159
+order ReduceOnlyIoc { symbol: "SOL", side: Ask, base_lots: 1159, limit_price: 55.6083, client_order_id: 1 }
+builder (placeholder) DHpcEp8wdEiLGgoXwt7H23cKBgqe5kktCYRqzEs3VQaB
+fee payer Ee3QXWYMBK7YcYskAMBbpyCbi3UhiQw5XMLEFCkdaUQJ (position authority holds 0 lamports)
+placeholder builder_state 64JGpJAmCgqSaCFcSCep8ZqmQb7XyE9QdCxn3U6xf6xQ exists on chain: false
+
+== owner wallet, flight without the position-authority tail: err {"InstructionError":[1,"InvalidAccountData"]}
+
+== real position authority, unwrapped: 636 bytes, slot 477551648, units Some(231690), err none
+  Program log: Phoenix Eternal: Place Market Order
+  trade: Ask 1159 base lots for 651821600 quote lots, fee 205324 quote lots, position after 200
+  25 Phoenix events
+
+== real position authority, flight: 876 bytes, slot 477551649, units Some(11230), err {"InstructionError":[1,"InvalidAccountData"]}
+  Program log: Phoenix Flight: Proxy
+  Program F1ightu9cujFYo34k9CabifLrJT8qzfDVM2Q7BqhJn2W failed: invalid account data for instruction
+  0 Phoenix events
+
+== our local delegate, unwrapped: 636 bytes, slot 477551651, units Some(7928), err {"InstructionError":[1,"IncorrectAuthority"]}
+  Program log: Phoenix Eternal: Place Market Order
+  Program EtrnLzgbS7nMMy5fbD42kXiUzGg8XQzJ972Xtk1cjWih failed: Incorrect authority provided
+  1 Phoenix events
+
+== our local delegate, flight: 876 bytes, slot 477551651, units Some(11230), err {"InstructionError":[1,"InvalidAccountData"]}
+  Program log: Phoenix Flight: Proxy
+  Program F1ightu9cujFYo34k9CabifLrJT8qzfDVM2Q7BqhJn2W failed: invalid account data for instruction
+  0 Phoenix events

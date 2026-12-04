@@ -83,8 +83,74 @@ Findings:
   rustls can't pick a provider. `pao::init_tls()` installs aws-lc-rs at startup.
 - No auth was needed for the mark-price WS channel.
 
+## Step 2: shadow executor (done)
+
+Works:
+- `scout exchange`: saves `/v1/exchange` and the exchange snapshot as fixtures
+  (`data/exchange/`). The executor builds offline from them.
+- `scout traders SOL`: finds real trader accounts with a delegated position authority and an
+  open position. On 2026-12-05: 74,439 trader accounts, of which 15,202 have a position
+  authority that isn't the owner wallet (Phoenix app embedded wallets, presumably). Uses
+  `getProgramAccounts` with a memcmp on the trader discriminant and a 224-byte header slice,
+  then `getMultipleAccounts`. Public RPC answered it.
+- `executor`: a reduce-only IOC built with `PhoenixTxBuilder::place_market_order`
+  (`OrderFlags::ReduceOnly`), signed by the position authority, with the owner's trader PDA.
+  It is wrapped with `PhoenixFlightClient::try_wrap_order_instruction(ix, signer, true)`,
+  built from the snapshot's exchange store for the root authority, with a placeholder
+  builder (`sha256("phoenix-advanced-orders:placeholder-builder")` =
+  `DHpcEp8wdEiLGgoXwt7H23cKBgqe5kktCYRqzEs3VQaB`). The transaction is legacy with zeroed
+  signatures and a 1M CU limit, simulated with `sigVerify: false`,
+  `replaceRecentBlockhash: true` and `innerInstructions: true`. Phoenix events are decoded
+  with the spike's decoder (`events.rs`).
+- The local delegate is a fresh keypair at `keys/delegate.json` (git-ignored, holds
+  nothing, never signs). It differs per machine.
+- `shadow close <trader> SOL live [percent]`: reads the trader account from chain and the
+  live mark from the WS. It simulates the close five ways. Runs saved in `data/shadow/`.
+
+Verified (simulations against mainnet, 2026-12-05, slots 477551646-477551667):
+
+| Trader | Signer | Wrapped | Result |
+|---|---|---|---|
+| `M5dSGm…` long 1,159 lots (11.59 SOL) | its real position authority `4AfGJy…` | no | **success**, 231,690 CU. Sold 1,159 lots for 651.8216 USDC (avg 56.24, mark 56.17), fee 0.205324 |
+| same | same | Flight | `InvalidAccountData` in Flight, 11,230 CU, Phoenix never invoked |
+| same | our local delegate | no | `IncorrectAuthority` from Phoenix |
+| same | our local delegate | Flight | `InvalidAccountData` in Flight |
+| same | owner wallet, no position-authority tail | Flight | `InvalidAccountData` in Flight |
+| `nf6FHe…` short 100 lots (1 SOL) | its real position authority | no | **success**, 147,927 CU. Bought 100 lots for 56.31 USDC (mark 56.25), fee 0.017738, position after 0 |
+
+So:
+- **A position authority can place a reduce-only market order on chain** (a plan item that
+  was unverified).
+- **Phoenix rejects a key the trader didn't delegate to** (`IncorrectAuthority`).
+- **The Flight failure is the unregistered builder**, not the position-authority path: the
+  owner-signed wrap fails the same way, and the placeholder's `builder_state`
+  (`64JGpJAm…`) doesn't exist on chain.
+- An IOC limited at mark ±1% didn't fill when I fed a stale mark (56.0 against a market of
+  about 56.6). The limit works; shadow runs now take the live mark.
+
+Golden test (`tests/golden_ix.rs`, `data/golden/reduce_only_ioc.txt`):
+- Literal checks: Phoenix `place_market_order` and Flight `proxy_instruction`
+  discriminants, computed in Python as `sha256("global:<name>")[..8]`; the position
+  authority is the only signer; the trader PDA is writable; 1,159 lots and client order ID
+  1 are in the data; Flight's data is its discriminant followed by the inner data verbatim;
+  the wrap adds two tail accounts (`Hy4AQX…`, `J1sGrE…`).
+- Then the full rendering (program, accounts with flags, data hex) is compared against the
+  golden file.
+
+Recording: `data/marks/sol-btc-600s.det` (10 minutes, 2,711 distinct updates per market,
+SOL 56.32 to a high of 57.07 and back to 56.43). It replays to its live summary.
+
 ## Open questions
 
+- **Full Flight pass in shadow.** With a placeholder builder, every Flight-wrapped
+  simulation stops at `InvalidAccountData` before Phoenix runs. To show the whole path
+  (Flight fee plus Phoenix fill) in shadow, the builder has to be a registered one. Option:
+  use a real registered builder's *public* authority in simulation only. That's read-only,
+  needs no key, sends nothing and registers nothing, but it isn't the placeholder you asked
+  for. Your call.
+- `TradeSummary.base_lot_position` reads 200 after `M5dSGm…` sells all 1,159 lots
+  (expected 0; the short case gives 0). Not yet explained. Possibly the field isn't
+  "position after"; check before the explainer uses it.
 - Whether `register_builder` really needs a pre-existing trader account, and whether the
   no-referral registration path is open (ask Phoenix).
 
