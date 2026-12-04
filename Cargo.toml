@@ -11,7 +11,7 @@ triggers = { path = "crates/triggers" }
 # OmniMarket's det runtime, path-depended (not vendored). Its own workspace resolves its deps.
 det = { path = "../../go/projectz/omnimarket/crates/det" }
 types = { path = "../../go/projectz/omnimarket/crates/types" }
-phoenix-rise = { version = "=0.17.0", default-features = false, features = ["api", "ws", "tx-builder", "events"] }
+phoenix-rise = { version = "=0.17.0", default-features = false, features = ["api", "ws", "tx-builder", "events", "math"] }
 sha2 = "0.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

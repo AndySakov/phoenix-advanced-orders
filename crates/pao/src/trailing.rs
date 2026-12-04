@@ -33,7 +33,7 @@ pub struct TrailConfig {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase {
     Armed,
-    /// The mark crossed the live stop. Terminal.
+    /// The mark crossed the live stop, or the trail was breached. Terminal.
     Crossed,
 }
 
@@ -50,6 +50,9 @@ pub enum Step {
     RateLimited { slot: u64, wanted: u64 },
     /// The mark reached the live stop: Phoenix's keeper fires it.
     Crossed { slot: u64, mark: u64, stop: u64 },
+    /// The stop the trail wants is already at or through the mark, so placing it would fire
+    /// at once: the engine exits with a reduce-only IOC instead.
+    Breached { slot: u64, mark: u64, stop: u64 },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -146,6 +149,15 @@ impl TrailingStop {
                 steps.push(Step::RateLimited { slot, wanted });
             }
             self.limited = true;
+            return steps;
+        }
+        if (long && mark <= wanted) || (!long && mark >= wanted) {
+            self.phase = Phase::Crossed;
+            steps.push(Step::Breached {
+                slot,
+                mark,
+                stop: wanted,
+            });
             return steps;
         }
         steps.push(Step::Ratcheted {
@@ -393,6 +405,44 @@ mod tests {
                 slot: 110,
                 from: 5580,
                 to: 5595
+            }]
+        );
+    }
+
+    #[test]
+    fn a_catch_up_ratchet_through_the_mark_is_a_breach_not_a_stop() {
+        // Phoenix accepts a long stop above the mark (shadow run, 2026-12-05) and its keeper
+        // would fire it at once. After a rate-limited rise to 5615 the wanted stop is 5595,
+        // but the mark has fallen to 5590: exit now instead of placing that stop.
+        let config = TrailConfig {
+            min_interval_slots: 10,
+            ..long(Trail::Ticks(20))
+        };
+        let (mut t, _) = TrailingStop::arm(config, 100, 5600).unwrap();
+        t.on_mark(105, 5615);
+        assert_eq!(
+            t.on_mark(110, 5590),
+            vec![Step::Breached {
+                slot: 110,
+                mark: 5590,
+                stop: 5595
+            }]
+        );
+        assert_eq!((t.phase(), t.stop()), (Phase::Crossed, 5580));
+        assert_eq!(t.on_mark(111, 5700), vec![]);
+        // Short: low 5585 wants 5605; the mark is back at 5605.
+        let config = TrailConfig {
+            min_interval_slots: 10,
+            ..short(Trail::Ticks(20))
+        };
+        let (mut s, _) = TrailingStop::arm(config, 100, 5600).unwrap();
+        s.on_mark(105, 5585);
+        assert_eq!(
+            s.on_mark(110, 5605),
+            vec![Step::Breached {
+                slot: 110,
+                mark: 5605,
+                stop: 5605
             }]
         );
     }

@@ -40,14 +40,23 @@ async fn main() -> anyhow::Result<()> {
         Some("traders") => {
             let symbol = args.get(1).map(String::as_str).unwrap_or("SOL");
             let max: usize = args.get(2).map(|s| s.parse()).transpose()?.unwrap_or(20);
-            traders(symbol, max).await?;
+            for t in traders(symbol, max).await? {
+                println!("{t}");
+            }
+        }
+        Some("stops") => {
+            let symbol = args.get(1).map(String::as_str).unwrap_or("SOL");
+            let max: usize = args.get(2).map(|s| s.parse()).transpose()?.unwrap_or(10);
+            stops(symbol, max).await?;
         }
         _ => anyhow::bail!("usage: scout exchange [dir] | scout traders <SYMBOL> [max]"),
     }
     Ok(())
 }
 
-async fn traders(symbol: &str, max: usize) -> anyhow::Result<()> {
+/// Delegated traders with a position in `symbol`, as printable lines starting with the
+/// trader account.
+async fn traders(symbol: &str, max: usize) -> anyhow::Result<Vec<String>> {
     let http = PhoenixHttpClient::new_public("https://perp-api.phoenix.trade")?;
     let market = http.get_market(symbol).await?;
     let asset_id = u64::from(market.asset_id);
@@ -80,7 +89,7 @@ async fn traders(symbol: &str, max: usize) -> anyhow::Result<()> {
         headers.len(),
         delegated.len()
     );
-    let mut found = 0;
+    let mut found = Vec::new();
     for chunk in delegated.chunks(100) {
         let accounts = rpc
             .call(
@@ -104,16 +113,83 @@ async fn traders(symbol: &str, max: usize) -> anyhow::Result<()> {
                 continue;
             };
             let h = trader.header();
-            println!(
+            found.push(format!(
                 "{pubkey} authority {} position_authority {} pda {} sub {} {symbol} base_lots {base_lots}",
                 bs58::encode(h.authority()).into_string(),
                 bs58::encode(h.position_authority()).into_string(),
                 h.trader_pda_index,
                 h.trader_subaccount_index,
-            );
-            found += 1;
-            if found >= max {
-                return Ok(());
+            ));
+            if found.len() >= max {
+                return Ok(found);
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// Delegated traders with a `symbol` position and an active native conditional order on it.
+async fn stops(symbol: &str, max: usize) -> anyhow::Result<()> {
+    use phoenix_rise::accounts::conditional_orders::ConditionalOrders;
+    use phoenix_rise::ix::prelude::get_conditional_orders_address;
+    let http = PhoenixHttpClient::new_public("https://perp-api.phoenix.trade")?;
+    let asset_id = http.get_market(symbol).await?.asset_id;
+    let rpc = SolanaRpc::from_env();
+    let candidates = traders(symbol, 5_000).await?;
+    eprintln!(
+        "{} delegated traders with a {symbol} position",
+        candidates.len()
+    );
+    let mut found = 0;
+    for chunk in candidates.chunks(100) {
+        let addrs: Vec<String> = chunk
+            .iter()
+            .map(|line| {
+                let trader: solana_pubkey::Pubkey =
+                    line.split(' ').next().unwrap().parse().unwrap();
+                get_conditional_orders_address(&trader).unwrap().to_string()
+            })
+            .collect();
+        let accounts = rpc
+            .call(
+                "getMultipleAccounts",
+                json!([addrs, {"encoding": "base64"}]),
+            )
+            .await?;
+        for (line, a) in chunk
+            .iter()
+            .zip(accounts["value"].as_array().into_iter().flatten())
+        {
+            let Some(data) = a["data"][0].as_str() else {
+                continue;
+            };
+            let data = B64.decode(data)?;
+            let Ok(orders) = ConditionalOrders::try_from_account_bytes(&data) else {
+                continue;
+            };
+            let mut active = Vec::new();
+            for (i, o) in orders.iter().enumerate() {
+                let Ok(o) = o else { continue };
+                if o.is_active() && o.asset_id() == asset_id {
+                    active.push(format!(
+                        "#{i} less {} greater {} pct {} max {}",
+                        o.less_trigger_order().trigger_price().as_inner(),
+                        o.greater_trigger_order().trigger_price().as_inner(),
+                        o.percent(),
+                        o.max_size().as_inner()
+                    ));
+                }
+            }
+            if !active.is_empty() {
+                println!(
+                    "{line} capacity {} {}",
+                    orders.order_capacity(),
+                    active.join("; ")
+                );
+                found += 1;
+                if found >= max {
+                    return Ok(());
+                }
             }
         }
     }

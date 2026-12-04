@@ -1,0 +1,21 @@
+live mark 55.39 at slot 477554541
+trader EZZecoTQipPxYw6Ub2dN2G74oa6pgkNAzYZK75isqhCq at slot 477554545: SOL Long 1260 base lots
+  position authority H1wegM169kg23qu8XJAHJfcX2NHwSBibKkBgsZw7tmnL
+  live native stops on SOL: [(1, 5480)]
+ratchet #1: trigger 5480 -> 5494 ticks (54.8 -> 54.94), IOC at 53.84
+fee payer 72CWSXA8NjN6dgDp7uMQ6gikbEvcUvfVanQZWxuFaYEv (position authority holds 0 lamports)
+
+== real position authority, unwrapped: 695 bytes, slot 477554547, units Some(24452), err none
+  Program log: Phoenix Eternal: CancelConditionalOrder
+  Program log: Phoenix Eternal: Place Position Conditional Order
+  Program log: Phoenix Eternal: PlacePositionConditionalOrder
+  live native stops after: [(1, 5494)]
+
+== real position authority, flight: 935 bytes, slot 477554548, units Some(18504), err {"InstructionError":[2,"InvalidAccountData"]}
+  Program log: Phoenix Eternal: CancelConditionalOrder
+  Program log: Phoenix Flight: Proxy
+  Program F1ightu9cujFYo34k9CabifLrJT8qzfDVM2Q7BqhJn2W failed: invalid account data for instruction
+
+== our local delegate, unwrapped: 695 bytes, slot 477554545, units Some(6779), err {"InstructionError":[1,"IncorrectAuthority"]}
+  Program log: Phoenix Eternal: CancelConditionalOrder
+  Program EtrnLzgbS7nMMy5fbD42kXiUzGg8XQzJ972Xtk1cjWih failed: Incorrect authority provided

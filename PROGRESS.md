@@ -175,6 +175,75 @@ Verified:
 - Mark-to-ticks: SOL 56.07 → 5607 (in f64, 56.07 × 100 is 5606.999…), 57.07 → 5707, BTC
   45,906 → 45,906.
 
+## Step 4: ratchet transaction in shadow (done)
+
+Works:
+- `executor::place_stop`: `PlacePositionConditionalOrder` with one stop leg (less-than for
+  a long, greater-than for a short), IOC, `size_percent = 100`, signed by the position
+  authority, which is also the rent payer. `NativeStop::with_slippage` sets the IOC price
+  past the trigger, rounded away from it.
+- `executor::cancel_stop`: `CancelConditionalOrder` at an index, both legs.
+- `executor::ratchet`: `[cancel #i, Flight-wrapped place]` in one transaction. Flight
+  doesn't route cancels; `try_wrap` leaves them unwrapped.
+- `scout stops SOL`: finds delegated traders with a SOL position and an active native stop.
+  123 delegated traders held SOL; 10 listed with live stops.
+- `shadow ratchet <trader> SOL <bps> live`: arms a trailing stop at the live mark and
+  replaces the trader's real stop. It asks `simulateTransaction` for the conditional-orders
+  account's post-state and decodes the stop as it would sit on chain.
+- `shadow replay <trader> SOL <recording> <bps>`: the recorded marks drive the trailing
+  stop. Each `Armed`/`Ratcheted` step is simulated as the real cancel + place against the
+  trader's live stop. `Crossed` (Phoenix's keeper fires) and `Breached` (the engine exits)
+  are simulated as a reduce-only IOC. Runs are saved in `data/shadow/`.
+
+Verified (simulations against mainnet, 2026-12-05):
+
+| Run | Result |
+|---|---|
+| `EZZecoTQ…` SOL long, real stop #1 at 52.20, ratchet at 0.80% from mark 55.05, signed by its position authority | **success**, 22,149 CU; post-state stop #1 at **54.60** (floor(5505 × 0.992)) |
+| `GaGxr2Bp…` SOL isolated short (46.46 SOL), stop #1 at 62.92, ratchet from mark 55.18 | **success**, 22,135 CU; post-state #1 at **55.63** (ceil(5518 × 1.008)) |
+| same two, Flight-wrapped ratchet | cancel runs, then `InvalidAccountData` in Flight (instruction 2): the placeholder builder |
+| same two, signed by our local delegate | `IncorrectAuthority` on the cancel |
+| `GaGxr2Bp…` replay over the 10-minute recording at 0.80% | armed 56.78, ratchets to 56.72 and 56.67 (each simulated OK, post-state matches), crossed at 56.68; the exit IOC fills all 4,646 lots for 2,595.19 USDC, fee 0.908317 |
+| `EZZecoTQ…` replay at 0.80% | armed, 5 ratchets 55.86 → 56.36 all simulated OK; crossed; the exit IOC limited at 55.80 doesn't fill against today's ~55.6 book (correct) |
+
+So:
+- **A position authority can cancel and re-place conditional orders on chain** (a plan
+  item that was unverified). That holds for cross and isolated subaccounts.
+- **Phoenix accepts a stop that is already through the mark.** A long stop at 56.54 with
+  the mark at 55.05 simulated fine, and the keeper would fire it at once. That exposed a
+  bug: after a rate-limited stretch, the catch-up ratchet could place a stop through the
+  mark. Fixed. `Step::Breached` is terminal, and the engine exits with a reduce-only IOC
+  instead of placing the stop. The regression test failed before the fix and passes after.
+- A transaction can carry other traders' `TradeSummary` events. The first one isn't
+  necessarily ours. Shadow output now counts only summaries whose `trader` is the trader
+  account. That probably explains the `M5dSGm…` "position after 200" reading;
+  `data/shadow/close-long-M5dSGm.txt` predates the filter, and that position has since
+  closed, so I couldn't recheck it.
+- Real traders move: within 20 minutes `EZZecoTQ…` raised its stop to 54.80 and grew to
+  1,260 lots, and `M5dSGm…` closed. Saved runs are snapshots.
+
+Golden test (`tests/golden_ratchet.rs`, `data/golden/ratchet.txt`): cancel data is
+literally `52681933f83642b8 01 01 01` (index 1, both legs). The placement is Flight
+`proxy_instruction` wrapping `place_position_conditional_order` (both discriminants
+computed in Python), with trigger 5460 and execution 5350 in the data. The position
+authority is the only signing key. The full rendering matches the golden file. Slippage
+rounding literals: long 5460 at 2% → 5350; short 5563 → 5675.
+
+Tests: 32 pass (`cargo test`), clippy clean.
+
+## Not verified
+
+- Anything Flight does after `builder_state` validation: fee collection, the
+  position-authority tail (`AuthorizedTransferCollateral`), and the Flight-wrapped
+  placement's compute. That needs a registered builder (see open questions).
+- Whether a native stop placed by a position authority is fired by Phoenix's keeper like
+  one placed by the owner. The simulations prove placement, not execution.
+- Fills simulate against the book at simulation time, not the recorded moment.
+- Phoenix's limit on active conditional orders per market. One cancel + place keeps the
+  count flat.
+- The legacy-transaction size headroom: 935 bytes for the Flight-wrapped ratchet, under
+  the 1,232 limit, before any priority-fee instruction.
+
 ## Open questions
 
 - **Full Flight pass in shadow.** With a placeholder builder, every Flight-wrapped
@@ -183,9 +252,11 @@ Verified:
   use a real registered builder's *public* authority in simulation only. That's read-only,
   needs no key, sends nothing and registers nothing, but it isn't the placeholder you asked
   for. Your call.
-- `TradeSummary.base_lot_position` reads 200 after `M5dSGm…` sells all 1,159 lots
-  (expected 0; the short case gives 0). Not yet explained. Possibly the field isn't
-  "position after"; check before the explainer uses it.
+- `TradeSummary.base_lot_position` read 200 after `M5dSGm…` sold all 1,159 lots. Probably
+  another trader's summary (see step 4). Confirm on the next long close before the
+  explainer relies on the field.
+- Should `Crossed` also trigger an engine-side reduce-only IOC as a backstop if the keeper
+  hasn't filled the native stop within N slots? Today the engine trusts the keeper.
 - Whether `register_builder` really needs a pre-existing trader account, and whether the
   no-referral registration path is open (ask Phoenix).
 

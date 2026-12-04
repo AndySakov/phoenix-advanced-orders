@@ -1,0 +1,13 @@
+trader GaGxr2Bp6J8RMsZJzVicbk1pwUSQz44HpHSCttn7GqiP: SOL Short -4646 base lots, live stop #1 at 62.92
+  position authority ErwVU38HifDS24mrywRZ22Ln7nUguBmzUyQ7RAHYXoWV (signs; simulated, never sent)
+recording data/marks/sol-btc-600s.det at 80 bps; prices are the recording's, simulations run against the account and book as they are now
+
+slot 477548661  armed at mark 56.32
+    sim at slot 477554847: ok, Some(22135) CU, stops after [(1, 5678)]
+slot 477548889  ratchet 56.78 -> 56.72
+    sim at slot 477554843: ok, Some(22135) CU, stops after [(1, 5672)]
+slot 477548892  rate limited (wanted 56.67)
+slot 477548914  ratchet 56.72 -> 56.67
+    sim at slot 477554849: ok, Some(22135) CU, stops after [(1, 5667)]
+slot 477549442  crossed: mark 56.68 reached stop 56.67; Phoenix's keeper fires the native stop (fill approximated by a reduce-only IOC now)
+    sim at slot 477554850: ok, Some(155756) CU, filled 4646 lots for 2595190200 quote lots, fee 908317

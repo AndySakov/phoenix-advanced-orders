@@ -52,3 +52,17 @@ pub async fn lamports(rpc: &SolanaRpc, key: Pubkey) -> anyhow::Result<u64> {
     let r = rpc.call("getBalance", json!([key.to_string()])).await?;
     Ok(r["value"].as_u64().unwrap_or(0))
 }
+
+/// An account's data, or `None` if it doesn't exist.
+pub async fn account_data(rpc: &SolanaRpc, key: Pubkey) -> anyhow::Result<Option<Vec<u8>>> {
+    let r = rpc
+        .call(
+            "getAccountInfo",
+            json!([key.to_string(), {"encoding": "base64", "commitment": "confirmed"}]),
+        )
+        .await?;
+    r["value"]["data"][0]
+        .as_str()
+        .map(|d| B64.decode(d).map_err(Into::into))
+        .transpose()
+}

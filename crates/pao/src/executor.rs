@@ -115,7 +115,141 @@ impl<'a> Executor<'a> {
     }
 }
 
+/// A native position stop for the trailing stop to place: reduce-only by construction,
+/// sized at 100% of the position, executed as an IOC at `execution_ticks` or better.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NativeStop {
+    pub side: crate::trailing::PositionSide,
+    pub trigger_ticks: u64,
+    pub execution_ticks: u64,
+}
+
+impl NativeStop {
+    /// `trigger_ticks` with an IOC execution price `slippage_bps` past it, rounded away
+    /// from the trigger so a fill is never refused for rounding.
+    pub fn with_slippage(
+        side: crate::trailing::PositionSide,
+        trigger_ticks: u64,
+        slippage_bps: u32,
+    ) -> Self {
+        let t = u128::from(trigger_ticks);
+        let execution_ticks = match side {
+            crate::trailing::PositionSide::Long => t * u128::from(10_000 - slippage_bps) / 10_000,
+            crate::trailing::PositionSide::Short => {
+                (t * u128::from(10_000 + slippage_bps)).div_ceil(10_000)
+            }
+        };
+        Self {
+            side,
+            trigger_ticks,
+            execution_ticks: u64::try_from(execution_ticks).expect("fits"),
+        }
+    }
+}
+
 impl Executor<'_> {
+    /// `PlacePositionConditionalOrder` for a trailing stop, signed by the position authority,
+    /// which also pays any rent. Unwrapped: pass it to [`Executor::wrap`].
+    pub fn place_stop(
+        &self,
+        who: Delegation,
+        metadata: &PhoenixMetadata,
+        symbol: &str,
+        stop: NativeStop,
+    ) -> anyhow::Result<Instruction> {
+        use phoenix_rise::ix::prelude::{
+            Direction, PlacePositionConditionalOrderParams, StopLossOrderKind, TriggerOrderParams,
+            create_place_position_conditional_order_ix, get_conditional_orders_address,
+        };
+        let market = metadata
+            .get_market(symbol)
+            .ok_or_else(|| anyhow::anyhow!("unknown {symbol}"))?;
+        let keys = metadata.keys();
+        let parse = |s: &str| -> anyhow::Result<Pubkey> { Ok(s.parse()?) };
+        let (direction, trade_side) = match stop.side {
+            crate::trailing::PositionSide::Long => (Direction::LessThan, Side::Ask),
+            crate::trailing::PositionSide::Short => (Direction::GreaterThan, Side::Bid),
+        };
+        let trigger = TriggerOrderParams::new(
+            direction,
+            trade_side,
+            StopLossOrderKind::IOC,
+            stop.trigger_ticks,
+            stop.execution_ticks,
+        );
+        let mut params = PlacePositionConditionalOrderParams::builder()
+            .payer(who.signer)
+            .position_authority(who.signer)
+            .trader_account(who.trader_account)
+            .perp_asset_map(parse(&keys.perp_asset_map)?)
+            .orderbook(parse(&market.market_pubkey)?)
+            .spline_collection(parse(&market.spline_pubkey)?)
+            .global_trader_index(
+                keys.global_trader_index
+                    .iter()
+                    .map(|k| parse(k))
+                    .collect::<anyhow::Result<_>>()?,
+            )
+            .active_trader_buffer(
+                keys.active_trader_buffer
+                    .iter()
+                    .map(|k| parse(k))
+                    .collect::<anyhow::Result<_>>()?,
+            )
+            .trader_conditional_orders(get_conditional_orders_address(&who.trader_account)?)
+            .asset_id(market.asset_id)
+            .size_percent(100);
+        params = match stop.side {
+            crate::trailing::PositionSide::Long => params.less_trigger_order(trigger),
+            crate::trailing::PositionSide::Short => params.greater_trigger_order(trigger),
+        };
+        Ok(create_place_position_conditional_order_ix(params.build()?)?.into())
+    }
+
+    /// `CancelConditionalOrder` for the order at `index` (both legs), signed by the position
+    /// authority. Flight doesn't route cancels.
+    pub fn cancel_stop(
+        &self,
+        who: Delegation,
+        metadata: &PhoenixMetadata,
+        symbol: &str,
+        index: u8,
+    ) -> anyhow::Result<Instruction> {
+        use phoenix_rise::ix::prelude::{
+            CancelConditionalOrderParams, create_cancel_conditional_order_ix,
+            get_conditional_orders_address,
+        };
+        let market = metadata
+            .get_market(symbol)
+            .ok_or_else(|| anyhow::anyhow!("unknown {symbol}"))?;
+        let params = CancelConditionalOrderParams::builder()
+            .trader_account(who.trader_account)
+            .position_authority(who.signer)
+            .orderbook(market.market_pubkey.parse()?)
+            .trader_conditional_orders(get_conditional_orders_address(&who.trader_account)?)
+            .conditional_order_index(index)
+            .disable_first(true)
+            .disable_second(true)
+            .build()?;
+        Ok(create_cancel_conditional_order_ix(params)?.into())
+    }
+
+    /// The ratchet: cancel the live stop at `index` and place `stop`, Flight-wrapped, in one
+    /// transaction so the position is never without a stop for longer than the transaction.
+    pub fn ratchet(
+        &self,
+        who: Delegation,
+        metadata: &PhoenixMetadata,
+        symbol: &str,
+        index: u8,
+        stop: NativeStop,
+    ) -> anyhow::Result<Vec<Instruction>> {
+        Ok(vec![
+            self.cancel_stop(who, metadata, symbol, index)?,
+            self.wrap(self.place_stop(who, metadata, symbol, stop)?, who)?,
+        ])
+    }
+
     /// Owner-signed wrap, for isolating Flight failures in shadow runs.
     pub fn wrap_owner_signed(
         &self,
@@ -132,6 +266,7 @@ impl Executor<'_> {
 /// with `sigVerify: false` and `replaceRecentBlockhash: true`. A compute-limit instruction
 /// comes first.
 pub fn unsigned_transaction(ixs: &[Instruction], fee_payer: Pubkey) -> Vec<u8> {
+    assert!(!ixs.is_empty());
     let mut all = vec![ComputeBudgetInstruction::set_compute_unit_limit(
         COMPUTE_UNIT_LIMIT,
     )];
@@ -148,6 +283,8 @@ pub fn unsigned_transaction(ixs: &[Instruction], fee_payer: Pubkey) -> Vec<u8> {
 #[derive(Clone, Debug)]
 pub struct Simulation {
     pub slot: u64,
+    /// Post-simulation data of the accounts asked for, in order (`None`: no account).
+    pub accounts: Vec<Option<Vec<u8>>>,
     pub events: Vec<phoenix_rise::events::MarketEvent>,
     pub err: Option<Value>,
     pub units_consumed: Option<u64>,
@@ -156,7 +293,17 @@ pub struct Simulation {
 
 /// Simulates `tx` (from [`unsigned_transaction`]) against mainnet, decoding Phoenix events.
 pub async fn simulate(rpc: &SolanaRpc, tx: &[u8]) -> anyhow::Result<Simulation> {
+    simulate_reading(rpc, tx, &[]).await
+}
+
+/// [`simulate`], also returning `read`'s account data as the simulation left it.
+pub async fn simulate_reading(
+    rpc: &SolanaRpc,
+    tx: &[u8],
+    read: &[Pubkey],
+) -> anyhow::Result<Simulation> {
     let keys = account_keys(tx)?;
+    let addresses: Vec<String> = read.iter().map(Pubkey::to_string).collect();
     let r = rpc
         .call(
             "simulateTransaction",
@@ -166,6 +313,7 @@ pub async fn simulate(rpc: &SolanaRpc, tx: &[u8]) -> anyhow::Result<Simulation> 
                 "replaceRecentBlockhash": true,
                 "commitment": "confirmed",
                 "innerInstructions": true,
+                "accounts": {"addresses": addresses, "encoding": "base64"},
             }]),
         )
         .await?;
@@ -177,6 +325,12 @@ pub async fn simulate(rpc: &SolanaRpc, tx: &[u8]) -> anyhow::Result<Simulation> 
     Ok(Simulation {
         slot: r["context"]["slot"].as_u64().unwrap_or(0),
         events: crate::events::phoenix_events(&keys, &v["innerInstructions"]),
+        accounts: v["accounts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|a| a["data"][0].as_str().and_then(|d| B64.decode(d).ok()))
+            .collect(),
         err: (!v["err"].is_null()).then(|| v["err"].clone()),
         units_consumed: v["unitsConsumed"].as_u64(),
         logs: v["logs"]
