@@ -31,7 +31,7 @@ a minimum step and a rate limit per ratchet, never loosens. A stop that would al
 through the mark (after a rate-limited stretch) is not placed: the engine exits with a
 reduce-only IOC instead (`Breached`).
 
-**Keeper backstop.** After the stop crosses, the engine waits 20 slots (about 8s,
+**Keeper backstop.** After the stop crosses, the engine waits 20 slots (about 4-5 s,
 `--backstop-slots`), re-reads the position and closes whatever the keeper left with a
 reduce-only IOC sized to that read. A keeper fill that lands first makes the close smaller
 or refused, so it can't double up.
