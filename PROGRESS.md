@@ -73,7 +73,8 @@ Other notes:
 
 Works:
 - Workspace with `phoenix-rise = "=0.17.0"` (features `api`, `ws`, `tx-builder`, `events`)
-  and OmniMarket's `det` and `types` path-depended. They build together.
+  and OmniMarket's `det` and `types`. They were path-depended at first; they are now vendored
+  (see "CI").
 - `crates/triggers`: vendored from OmniMarket `bab8805` with the key swap. `Address` becomes
   `AssetId = u32`, keccak becomes sha256, `block_number`/`block_time_ms` become
   `slot`/`time_ms`. Added `Kind::StopLossShort` (fires at or above).
@@ -319,6 +320,20 @@ Not verified: real keeper timing on mainnet. 20 slots is a guess at "comfortably
 than the keeper usually takes". Measure it from real stop fills before choosing a final
 value. The recording doesn't include the keeper's fill, so shadow uses today's position as
 the read at the due slot.
+
+## CI (done)
+
+`.github/workflows/ci.yml` runs `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`
+and `cargo test` on Rust 1.98.1, on every PR and on pushes to `main`. No secrets, no network:
+every test reads fixtures from `data/`.
+
+- `det` and `types` were path dependencies into the private OmniMarket checkout, which CI
+  can't fetch without a secret. Both are now vendored under `crates/` from OmniMarket
+  `bab8805`, as `triggers` was. `det` drops the Kafka, object-store and chain-type modules
+  (and with them rdkafka, object_store and protox). The one protobuf message it needs,
+  `InputRecord`, is derived by hand with prost on the same field numbers, so existing `.det`
+  recordings decode unchanged: `marks_replay` and `trailing_replay` read them.
+- Any future test that needs mainnet must be `#[ignore]` or gated behind an env flag.
 
 ## Not verified
 
