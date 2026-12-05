@@ -520,8 +520,6 @@ the demo) wrote a failing probe for each suspected bug.
   mark-independent half of `arm`) now runs in `Engine::new`, which returns a
   `core::ConfigError` naming the spec; `run_trailing` returns it too.
 
-Queued (each its own PR):
-
 Follow-ups, not planned: a failed `PlaceStop` in the demo isn't retried; the Backstop
 resends without an in-flight guard (Phoenix's reduce-only clamp makes it safe); an
 at-or-above order id sorting after `"\u{10FFFF}"` misses a fire at exactly its level.
