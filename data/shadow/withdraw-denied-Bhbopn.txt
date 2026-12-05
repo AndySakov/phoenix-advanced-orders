@@ -1,0 +1,14 @@
+trader BhbopnGM1SYweDZhrqvfAxvmvAjmDm8ih8g1PuKtjx1r at slot 477598113
+  owner wallet       94L1X4kg71p7d5ueu9zRcPT3K1f5gvDhB5kSBAz9YYcM
+  position authority 7jcxZhiXT6nNFGYUswKkASw3vj9YtBYNDvMYYGNXWMpT
+  fee payer          FzHyfGH8cRVD8kEosWeRaJftNX2W4cCT8iJwTQCWfbBJ (public, funded; signs nothing else)
+withdraw 1 USDC (1000000 base units), simulated, never sent
+
+== position authority signs, into its own token account
+   sim at slot 477598115: FAILED at instruction 2: {"InstructionError":[2,"IncorrectAuthority"]}
+   Program EtrnLzgbS7nMMy5fbD42kXiUzGg8XQzJ972Xtk1cjWih failed: Incorrect authority provided
+== position authority signs, into the owner's token account
+   sim at slot 477598115: FAILED at instruction 2: {"InstructionError":[2,"IncorrectAuthority"]}
+   Program EtrnLzgbS7nMMy5fbD42kXiUzGg8XQzJ972Xtk1cjWih failed: Incorrect authority provided
+== control: the owner signs, into the owner's token account
+   sim at slot 477598116: ok, Some(38460) CU

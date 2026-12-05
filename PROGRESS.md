@@ -288,8 +288,8 @@ when the keeper fires the stop. That needs a real fill on chain.
 
 After `Crossed` (the keeper should fire our native stop) or `Breached` (the engine exits at
 once), `trailing::Backstop` watches the position. On each fresh read at or after the due slot
-(default `DEFAULT_BACKSTOP_SLOTS` = 20, about 4.3 s at the measured 215 ms slots;
-`--backstop-slots N` in shadow) it returns
+(default `DEFAULT_BACKSTOP_SLOTS` = 20, about 4.3 s at the measured 215 ms slots, not the
+8 s first written; `--backstop-slots N` in shadow) it returns
 `Step::Backstop { base_lots }` sized to what is left. It then re-arms for another threshold
 in case that close doesn't fill. A flat read returns `Step::Closed`, and so does a read on
 the other side, because a long's backstop never buys. Every close is a reduce-only IOC.
@@ -432,8 +432,8 @@ Verified (mainnet simulation, `--stand-in-builder`, 2026-12-05):
 Findings:
 - **Slots are about 215 ms, not 400.** `sol-btc-600s.det` spans 2,786 slots in 598.5 s. So
   `DEFAULT_BACKSTOP_SLOTS` = 20 is about 4.3 s, not "about 8 s", and the trail's 25-slot rate
-  limit is about 5.4 s. Live, 20 slots took about 5 s. The comment, README and the
-  backstop section now say 4.3 s; the value is unchanged until keeper timing is measured.
+  limit is about 5.4 s. Live, 20 slots took about 5 s. See the backstop section and Open
+  questions.
 - A replay simulates against today's book, so once the market moves away from the
   recording, closes don't fill (the 10-minute recording at 56.3-57.1 against a 55.6 book
   showed "no fill" on every close). Record fresh marks just before a demo.
@@ -453,6 +453,29 @@ cargo build --release
 
 Follow-ups (not in this change):
 - `shadow replay` still prices its backstop close at the crossing mark.
+
+## A position authority can't withdraw (verified by simulation)
+
+`withdraw <trader_account> [usdc]` simulates `WithdrawFunds` from a real delegated trader
+three ways. A public funded wallet (`FUNDED`, as in `register`) pays the fees and creates
+the destination token accounts, so the owner and the position authority sign nothing but
+the withdraw itself. Nothing is signed or sent.
+
+| Trader | Position authority signs, to its own account | Position authority signs, to the owner's account | Control: owner signs |
+|---|---|---|---|
+| `BhbopnGM…` (cross), 1 USDC | `IncorrectAuthority` | `IncorrectAuthority` | **ok**, 38,460 CU |
+| `GaGxr2Bp…` (isolated sub), 1 USDC | `IncorrectAuthority` | `IncorrectAuthority` | **ok**, 44,087 CU |
+| `56Hy5dUC…` (isolated sub 7), `78uctjAo…`, 0.01 USDC | `IncorrectAuthority` | `IncorrectAuthority` | ok |
+| `EqnDH7Vg…`, 1 USDC | `IncorrectAuthority` | `IncorrectAuthority` | `MarginInsufficientCollateral`: past the authority check, no free collateral |
+
+So **Phoenix refuses a withdraw signed by the position authority** (the plan's open
+"(verify)"), into any destination, while the same request signed by the owner goes through.
+The delegate model holds on chain: it can trade, it can't withdraw.
+
+Saved: `data/shadow/withdraw-denied-{Bhbopn,GaGxr2-isolated,EqnDH7-no-free-collateral}.txt`.
+
+Not verified: other ways collateral could move, such as `TransferCollateral` between
+subaccounts signed by a position authority (the plan's other "(verify)").
 
 ## CI (done)
 
@@ -493,7 +516,9 @@ every test reads fixtures from `data/`.
 - ~~Should `Crossed` trigger an engine-side backstop?~~ Yes (Temi); added, see "Keeper
   backstop".
 - How long Phoenix's keeper takes to fire a native stop on mainnet, to tune
-  `DEFAULT_BACKSTOP_SLOTS`. 20 slots is about 4.3 s; 8 s would be about 37.
+  `DEFAULT_BACKSTOP_SLOTS`. Slots are about 215 ms (`sol-btc-600s.det`: 2,786 slots in
+  598.5 s), so the default 20 is about 4.3 s. If the intent was 8 s, that's about 37 slots.
+  Unchanged until keeper timing is measured.
 - Why some unfillable reduce-only IOCs on `EqnDH7Vg…` fail with `MarginInsufficient` or
   `MarginInvalidStateChange` instead of returning no fill (see "Demo CLI").
 - ~~Whether `register_builder` needs a pre-existing trader account, and whether the
