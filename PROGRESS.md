@@ -482,6 +482,12 @@ subaccounts signed by a position authority (the plan's other "(verify)"), and na
 by a position authority (the account preference `DisablePositionAuthoritySwap` exists to
 turn those off).
 
+## Submission doc (done)
+
+`docs/submission.md`: a pitch-video script (about 3 minutes, about 430 words of narration,
+timed sections with what is on screen) and a demo-video shot list (about 2 minutes: prep
+within 10 minutes of filming, nine shots with the exact commands, fallbacks, and what not
+to claim). Every claim in it is backed by a run in this file.
 ## CI (done)
 
 `.github/workflows/ci.yml` runs `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`
