@@ -399,6 +399,10 @@ every test reads fixtures from `data/`.
   recordings decode unchanged: `marks_replay` and `trailing_replay` read them.
 - Any future test that needs mainnet must be `#[ignore]` or gated behind an env flag.
 
+## README (draft)
+
+`README.md` for judges: the problem, what it does, the delegation model, the Flight fee model, the Privy production design against the local demo key, how to run, and a verified / not verified list drawn from this file. Its Demo CLI section is a placeholder.
+
 ## Not verified
 
 - Flight's pending-fee path for conditional orders (see the stand-in section). Fee
