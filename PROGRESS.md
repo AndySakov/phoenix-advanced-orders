@@ -514,9 +514,13 @@ the demo) wrote a failing probe for each suspected bug.
   moves a fired order to firing, so it never fires again, and the demo printed "no mark yet"
   and dropped it. `Engine` now holds such a firing and hands it out on the target's first
   mark; `CrossFiring.target_mark` is a `u64`, so a firing without one can't be represented.
+- **`Engine` ignored a trail that could never arm** (fixed). `Engine::new` checked cross
+  orders but not trailing specs, and `on_tick` skipped an `arm` error on every mark, so
+  `pao demo --trail 0` printed the armed order and then nothing. `TrailConfig::check` (the
+  mark-independent half of `arm`) now runs in `Engine::new`, which returns a
+  `core::ConfigError` naming the spec; `run_trailing` returns it too.
 
 Queued (each its own PR):
-- `Engine::new` doesn't validate trailing configs; `--trail 0` arms nothing, silently.
 
 Follow-ups, not planned: a failed `PlaceStop` in the demo isn't retried; the Backstop
 resends without an in-flight guard (Phoenix's reduce-only clamp makes it safe); an

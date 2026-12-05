@@ -31,6 +31,19 @@ pub struct TrailConfig {
     pub min_interval_slots: u64,
 }
 
+impl TrailConfig {
+    /// What [`TrailingStop::arm`] checks before it sees a mark: a trail between 1 and 9,999
+    /// bps or at least 1 tick, and a minimum step of at least 1.
+    pub fn check(self) -> Result<(), ConfigError> {
+        match self.trail {
+            Trail::Bps(bps) if bps == 0 || bps >= 10_000 => Err(ConfigError::TrailOutOfRange),
+            Trail::Ticks(0) => Err(ConfigError::TrailOutOfRange),
+            _ if self.min_step == 0 => Err(ConfigError::ZeroMinStep),
+            _ => Ok(()),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase {
     Armed,
@@ -143,16 +156,7 @@ impl TrailingStop {
         if mark == 0 {
             return Err(ConfigError::ZeroMark);
         }
-        match config.trail {
-            Trail::Bps(bps) if bps == 0 || bps >= 10_000 => {
-                return Err(ConfigError::TrailOutOfRange);
-            }
-            Trail::Ticks(0) => return Err(ConfigError::TrailOutOfRange),
-            _ => {}
-        }
-        if config.min_step == 0 {
-            return Err(ConfigError::ZeroMinStep);
-        }
+        config.check()?;
         let stop = stop_for(config, mark).ok_or(ConfigError::StopUnderflow)?;
         let trailing = Self {
             config,

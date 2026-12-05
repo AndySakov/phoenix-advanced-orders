@@ -68,6 +68,7 @@ fn replay_specs(specs: &[TrailingSpec]) -> Vec<TimelineEntry> {
     replay
         .clone()
         .run(async { run_trailing(&mut events, specs, to_ticks).await })
+        .unwrap()
 }
 
 fn render(t: &[TimelineEntry]) -> Vec<String> {
