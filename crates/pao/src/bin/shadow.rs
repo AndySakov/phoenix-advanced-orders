@@ -11,7 +11,9 @@
 //!
 //! `shadow replay <trader_account> <SYMBOL> <recording.det> <trail_bps>`: run a trailing stop
 //! for the trader's side over recorded marks, and simulate the transaction for each step
-//! against the trader's account as it is now.
+//! against the trader's account as it is now. After a crossing it arms the keeper backstop
+//! (`--backstop-slots`, default 20): at the due slot it re-reads the position and simulates
+//! the engine's own reduce-only close, plus a race where the keeper's fill lands first.
 //!
 //! Flight transactions name our unregistered placeholder builder, which Flight refuses. With
 //! `--stand-in-builder` they name someone else's registered builder instead, by public key
@@ -48,6 +50,17 @@ async fn main() -> anyhow::Result<()> {
         );
         placeholder_builder()
     };
+    let backstop_slots = match args.iter().position(|a| a == "--backstop-slots") {
+        Some(i) => {
+            let n = args
+                .get(i + 1)
+                .ok_or_else(|| anyhow::anyhow!("--backstop-slots needs a number"))?
+                .parse()?;
+            args.drain(i..i + 2);
+            n
+        }
+        None => pao::trailing::DEFAULT_BACKSTOP_SLOTS,
+    };
     match (args.first().map(String::as_str), args.len()) {
         (Some("close"), 4..) => {
             let mark = mark(&args[2], &args[3]).await?;
@@ -72,6 +85,7 @@ async fn main() -> anyhow::Result<()> {
                 args[3].clone(),
                 args[4].parse()?,
                 builder,
+                backstop_slots,
             )
             .await
         }
@@ -421,10 +435,11 @@ async fn replay(
     recording: String,
     trail_bps: u32,
     builder: Pubkey,
+    backstop_slots: u64,
 ) -> anyhow::Result<()> {
     use pao::core::{TrailingSpec, run_trailing};
     use pao::executor::{NativeStop, simulate_reading};
-    use pao::trailing::{PositionSide, Step, Trail, TrailConfig};
+    use pao::trailing::{Backstop, PositionSide, Step, Trail, TrailConfig};
     use phoenix_rise::accounts::conditional_orders::ConditionalOrders;
     use phoenix_rise::ix::prelude::get_conditional_orders_address;
     use phoenix_rise::math::quantities::Ticks;
@@ -518,6 +533,20 @@ async fn replay(
         subaccount_index: t.subaccount_index,
     };
     let fee_payer = t.authority;
+    let close = |base_lots: u64, mark_price: f64, client_order_id: u128| {
+        let (order_side, limit) = match side {
+            PositionSide::Long => (Side::Ask, mark_price * (1.0 - SLIPPAGE)),
+            PositionSide::Short => (Side::Bid, mark_price * (1.0 + SLIPPAGE)),
+        };
+        ReduceOnlyIoc {
+            symbol: symbol.clone(),
+            side: order_side,
+            base_lots,
+            limit_price: limit,
+            client_order_id,
+        }
+    };
+    let mut backstop = None;
     for entry in &timeline {
         let (slot, label, stop) = match entry.step {
             Step::Armed { slot, mark, stop } => {
@@ -528,24 +557,29 @@ async fn replay(
                 format!("ratchet {} -> {}", price(from), price(to)),
                 Some(to),
             ),
-            Step::Crossed { slot, mark, stop } => (
-                slot,
-                format!(
-                    "crossed: mark {} reached stop {}; Phoenix's keeper fires the native stop (fill approximated by a reduce-only IOC now)",
+            Step::Crossed { slot, mark, stop } => {
+                backstop = Some((Backstop::new(side, slot, backstop_slots), mark));
+                println!(
+                    "slot {slot}  crossed: mark {} reached stop {}; Phoenix's keeper should fire native stop #{index}. Backstop due at slot {}",
                     price(mark),
-                    price(stop)
-                ),
-                None,
-            ),
-            Step::Breached { slot, mark, stop } => (
-                slot,
-                format!(
-                    "breached: mark {} is through the trail at {}; the engine exits with a reduce-only IOC",
-                    price(mark),
-                    price(stop)
-                ),
-                None,
-            ),
+                    price(stop),
+                    slot + backstop_slots
+                );
+                continue;
+            }
+            Step::Breached { slot, mark, stop } => {
+                backstop = Some((Backstop::new(side, slot, backstop_slots), mark));
+                (
+                    slot,
+                    format!(
+                        "breached: mark {} is through the trail at {}; the engine exits with a reduce-only IOC",
+                        price(mark),
+                        price(stop)
+                    ),
+                    None,
+                )
+            }
+            Step::Backstop { .. } | Step::Closed { .. } => unreachable!("not a trailing step"),
             Step::RateLimited { slot, wanted } => {
                 println!("slot {slot}  rate limited (wanted {})", price(wanted));
                 continue;
@@ -565,17 +599,7 @@ async fn replay(
                     Step::Crossed { mark, .. } | Step::Breached { mark, .. } => mark,
                     _ => unreachable!(),
                 };
-                let (order_side, limit) = match side {
-                    PositionSide::Long => (Side::Ask, price(mark) * (1.0 - SLIPPAGE)),
-                    PositionSide::Short => (Side::Bid, price(mark) * (1.0 + SLIPPAGE)),
-                };
-                let order = ReduceOnlyIoc {
-                    symbol: symbol.clone(),
-                    side: order_side,
-                    base_lots: base.unsigned_abs(),
-                    limit_price: limit,
-                    client_order_id: u128::from(slot),
-                };
+                let order = close(base.unsigned_abs(), price(mark), u128::from(slot));
                 let ioc = executor.reduce_only_ioc(who, &order).await?;
                 (vec![executor.wrap(ioc, who)?], vec![])
             }
@@ -618,7 +642,143 @@ async fn replay(
             sim.slot
         );
     }
+
+    let Some((mut backstop, mark)) = backstop else {
+        return Ok(());
+    };
+    // The recording ended without the keeper's fill reaching us, so the position read now
+    // stands in for the one at the due slot.
+    let due = timeline
+        .iter()
+        .find_map(|e| match e.step {
+            Step::Crossed { slot, .. } | Step::Breached { slot, .. } => Some(slot),
+            _ => None,
+        })
+        .expect("armed by a crossing")
+        + backstop_slots;
+    let now = chain::trader(&rpc, trader_account).await?;
+    let open = now
+        .positions
+        .iter()
+        .find(|(id, _)| *id == u64::from(asset_id))
+        .map_or(0, |(_, b)| *b);
+    match backstop.on_position(due, open) {
+        Some(Step::Closed { slot }) => {
+            println!(
+                "slot {slot}  backstop: position re-read is flat; the keeper filled, nothing to do"
+            );
+        }
+        Some(Step::Backstop { slot, base_lots }) => {
+            let order = close(base_lots, price(mark), u128::from(slot));
+            let ioc = executor.wrap(executor.reduce_only_ioc(who, &order).await?, who)?;
+            let sim = simulate_reading(
+                &rpc,
+                &unsigned_transaction(&[ioc], fee_payer),
+                &[trader_account],
+            )
+            .await?;
+            println!(
+                "slot {slot}  backstop: position re-read at {open} base lots, keeper hasn't filled; the engine closes {base_lots} lots reduce-only at mark {}\n    sim at slot {}: {}",
+                price(mark),
+                sim.slot,
+                fill_report(&sim, trader_account, asset_id)?
+            );
+
+            // The race: the keeper's fill lands just before the backstop's close, both sized
+            // from the same read. The keeper's fill is stood in for by the trader's own
+            // reduce-only IOC, and both are priced at today's live mark so the first fills.
+            // One transaction runs them in order; in production the backstop's would be its
+            // own transaction, failing alone.
+            let live = mark_now(&symbol).await?;
+            for (label, keeper_lots) in [("the whole position", base_lots), ("half", base_lots / 2)]
+            {
+                let keeper = executor
+                    .reduce_only_ioc(who, &close(keeper_lots, live, 1))
+                    .await?;
+                let ours = executor.wrap(
+                    executor
+                        .reduce_only_ioc(who, &close(base_lots, live, 2))
+                        .await?,
+                    who,
+                )?;
+                let sim = simulate_reading(
+                    &rpc,
+                    &unsigned_transaction(&[keeper, ours], fee_payer),
+                    &[trader_account],
+                )
+                .await?;
+                println!(
+                    "    race at live mark {live}: the keeper fills {label} ({keeper_lots} lots), then the backstop's {base_lots} lots\n    sim at slot {}: {}",
+                    sim.slot,
+                    fill_report(&sim, trader_account, asset_id)?
+                );
+            }
+        }
+        other => println!("backstop: {other:?} at slot {due}"),
+    }
     Ok(())
+}
+
+async fn mark_now(symbol: &str) -> anyhow::Result<f64> {
+    mark(symbol, "live").await
+}
+
+/// Each of our trader's fills in `sim`, and the position the simulation left.
+fn fill_report(
+    sim: &pao::executor::Simulation,
+    trader_account: Pubkey,
+    asset_id: u32,
+) -> anyhow::Result<String> {
+    if let Some(e) = &sim.err {
+        let name = e["InstructionError"][1]["Custom"]
+            .as_u64()
+            .and_then(|c| {
+                let phoenix: Pubkey = "EtrnLzgbS7nMMy5fbD42kXiUzGg8XQzJ972Xtk1cjWih"
+                    .parse()
+                    .ok()?;
+                phoenix_rise::ix::diagnostics::decode_program_error(
+                    &phoenix,
+                    u32::try_from(c).ok()?,
+                )
+            })
+            .map_or(String::new(), |i| format!(" {}", i.name));
+        let detail = sim
+            .logs
+            .iter()
+            .find(|l| l.contains("Reduce-only") || l.contains("reduce only"))
+            .map_or(String::new(), |l| format!(" ({l})"));
+        return Ok(format!(
+            "FAILED at instruction {}{name}{detail}",
+            e["InstructionError"][0]
+        ));
+    }
+    let fills: Vec<String> = sim
+        .events
+        .iter()
+        .filter_map(|e| match e {
+            phoenix_rise::events::MarketEvent::TradeSummary(t)
+                if t.trader == trader_account.to_bytes() =>
+            {
+                Some(format!(
+                    "filled {} lots for {} quote lots",
+                    t.base_lots_filled.as_inner(),
+                    t.quote_lots_filled.as_inner()
+                ))
+            }
+            _ => None,
+        })
+        .collect();
+    let after = match sim.accounts.first() {
+        Some(Some(data)) => pao::chain::base_lots(data, u64::from(asset_id))?.to_string(),
+        _ => "unknown".into(),
+    };
+    let fee = builder_fee(&sim.events).map_or(String::new(), |f| format!(", {f}"));
+    Ok(format!(
+        "ok, {:?} CU, {} fill(s): [{}], position after {after}{fee}",
+        sim.units_consumed,
+        fills.len(),
+        fills.join("; ")
+    ))
 }
 
 /// Flight's builder fee: the collateral transfer from the trader to the builder's account.

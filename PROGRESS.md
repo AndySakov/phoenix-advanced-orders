@@ -283,6 +283,43 @@ Verified with the stand-in (mainnet simulation, 2026-12-05):
 Not verified: how Flight accrues the pending fee on a conditional order, or that it pays
 when the keeper fires the stop. That needs a real fill on chain.
 
+## Keeper backstop (done)
+
+After `Crossed` (the keeper should fire our native stop) or `Breached` (the engine exits at
+once), `trailing::Backstop` watches the position. On each fresh read at or after the due slot
+(default `DEFAULT_BACKSTOP_SLOTS` = 20, about 8s; `--backstop-slots N` in shadow) it returns
+`Step::Backstop { base_lots }` sized to what is left. It then re-arms for another threshold
+in case that close doesn't fill. A flat read returns `Step::Closed`, and so does a read on
+the other side, because a long's backstop never buys. Every close is a reduce-only IOC.
+
+Tests: `the_backstop_closes_what_the_keeper_left_after_the_threshold` and
+`the_backstop_stands_down_when_the_keeper_fills_first` use literal slots and lots. Both failed
+against a no-op stub of `on_position` before the implementation, and both pass now.
+
+Shadow (`shadow replay … --stand-in-builder`, 2026-12-05). At the due slot it re-reads the
+real position and simulates the Flight-wrapped close, then two races. In each race, the
+keeper's fill (stood in for by the trader's own reduce-only IOC) lands just before the
+backstop's close, and both are sized from the same read:
+
+| Run | Result |
+|---|---|
+| `EZZecoTQ…` long, backstop at crossing + 20 slots | re-read 1,811 lots; reduce-only close fills all 1,811, position after 0, builder fee 514,077 quote lots |
+| race, keeper fills everything first | backstop **refused**: `OrderReduceOnlyIncreaseExposure (position: 0 base lots, order: 1811 base lots, order side: Ask)` |
+| race, keeper fills half first (905) | backstop's 1,811-lot order **clamped** to the 906 left; position after 0, not flipped |
+| `GaGxr2Bp…` short | same: closes 6,879; full race refused (`order side: Bid`); half race clamped to 3,440, position after 0 |
+
+So a close can't double up. Re-reading the position limits the backstop to what is left.
+Phoenix's reduce-only check is the second guard: it refuses the order once the position is
+flat and clamps it when the position is smaller. In production the backstop is its own
+transaction, so a refused one costs only the signature fee and the keeper's fill stands.
+(In the simulated race both share one transaction, so the refusal reverts both. That's why
+it reads FAILED.)
+
+Not verified: real keeper timing on mainnet. 20 slots is a guess at "comfortably longer
+than the keeper usually takes". Measure it from real stop fills before choosing a final
+value. The recording doesn't include the keeper's fill, so shadow uses today's position as
+the read at the due slot.
+
 ## Not verified
 
 - Flight's pending-fee path for conditional orders (see the stand-in section). Fee
@@ -301,8 +338,10 @@ when the keeper fires the stop. That needs a real fill on chain.
 - ~~`TradeSummary.base_lot_position` read 200 after `M5dSGm…` sold all 1,159 lots.~~
   Resolved: filtered to the trader's own summary, the `EZZecoTQ…` long close (1,811 lots)
   reads position after 0, unwrapped and Flight-wrapped. The 200 was another trader's.
-- Should `Crossed` also trigger an engine-side reduce-only IOC as a backstop if the keeper
-  hasn't filled the native stop within N slots? Today the engine trusts the keeper.
+- ~~Should `Crossed` trigger an engine-side backstop?~~ Yes (Temi); added, see "Keeper
+  backstop".
+- How long Phoenix's keeper takes to fire a native stop on mainnet, to tune
+  `DEFAULT_BACKSTOP_SLOTS`.
 - ~~Whether `register_builder` needs a pre-existing trader account, and whether the
   no-referral path is open.~~ Resolved by simulation: it needs one, and registering one
   needs no referral (see "What registering a Flight builder needs").

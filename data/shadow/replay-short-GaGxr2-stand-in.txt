@@ -4,11 +4,17 @@ trader GaGxr2Bp6J8RMsZJzVicbk1pwUSQz44HpHSCttn7GqiP: SOL Short -6879 base lots, 
 recording data/marks/sol-btc-600s.det at 80 bps; prices are the recording's, simulations run against the account and book as they are now
 
 slot 477548661  armed at mark 56.32
-    sim at slot 477566187: ok, Some(47261) CU, stops after [(1, 5678)]
+    sim at slot 477568960: ok, Some(47261) CU, stops after [(1, 5678)]
 slot 477548889  ratchet 56.78 -> 56.72
-    sim at slot 477566188: ok, Some(47261) CU, stops after [(1, 5672)]
+    sim at slot 477568961: ok, Some(47261) CU, stops after [(1, 5672)]
 slot 477548892  rate limited (wanted 56.67)
 slot 477548914  ratchet 56.72 -> 56.67
-    sim at slot 477566189: ok, Some(47261) CU, stops after [(1, 5667)]
-slot 477549442  crossed: mark 56.68 reached stop 56.67; Phoenix's keeper fires the native stop (fill approximated by a reduce-only IOC now)
-    sim at slot 477566190: ok, Some(161450) CU, no fill
+    sim at slot 477568962: ok, Some(47261) CU, stops after [(1, 5667)]
+slot 477549442  crossed: mark 56.68 reached stop 56.67; Phoenix's keeper should fire native stop #1. Backstop due at slot 477549462
+slot 477549462  backstop: position re-read at -6879 base lots, keeper hasn't filled; the engine closes 6879 lots reduce-only at mark 56.68
+    sim at slot 477568963: ok, Some(188385) CU, 1 fill(s): [filled 6879 lots for 3900935900 quote lots], position after 0, builder fee 1951150 quote lots from GaGxr2Bp6J8RMsZJzVicbk1pwUSQz44HpHSCttn7GqiP to 8yg2JR7UxPgyjkLrT35pCAtvJ5HfwsBMVLUzbqdsAvoM
+live mark 56.7 at slot 477568967
+    race at live mark 56.7: the keeper fills the whole position (6879 lots), then the backstop's 6879 lots
+    sim at slot 477568968: FAILED at instruction 2 OrderReduceOnlyIncreaseExposure (Program log: OrderReduceOnlyIncreaseExposure: Reduce-only order would increase exposure (position: 0 base lots, order: 6879 base lots, order side: Bid))
+    race at live mark 56.7: the keeper fills half (3439 lots), then the backstop's 6879 lots
+    sim at slot 477568969: ok, Some(305721) CU, 2 fill(s): [filled 3439 lots for 1949569100 quote lots; filled 3440 lots for 1950136000 quote lots], position after 0, builder fee 975409 quote lots from GaGxr2Bp6J8RMsZJzVicbk1pwUSQz44HpHSCttn7GqiP to 8yg2JR7UxPgyjkLrT35pCAtvJ5HfwsBMVLUzbqdsAvoM

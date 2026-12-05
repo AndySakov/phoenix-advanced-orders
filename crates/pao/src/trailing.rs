@@ -5,7 +5,8 @@
 //! it is never tighter than asked. A new stop is placed only when it beats the live one by at
 //! least `min_step` ticks, and at most once per `min_interval_slots`. A stop never loosens.
 //! Once the mark crosses the live stop, Phoenix's keeper fires it; the trailing stop reports
-//! the crossing and does nothing more.
+//! the crossing and does nothing more. [`Backstop`] then watches the position and closes what
+//! the keeper left.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PositionSide {
@@ -53,6 +54,62 @@ pub enum Step {
     /// The stop the trail wants is already at or through the mark, so placing it would fire
     /// at once: the engine exits with a reduce-only IOC instead.
     Breached { slot: u64, mark: u64, stop: u64 },
+    /// The position is still open past the backstop threshold: close `base_lots` with a
+    /// reduce-only IOC.
+    Backstop { slot: u64, base_lots: u64 },
+    /// The position is flat (or on the other side, which isn't ours to close). Terminal.
+    Closed { slot: u64 },
+}
+
+/// Slots to wait after a crossing for Phoenix's keeper before the engine closes the
+/// position itself: about 8 seconds.
+pub const DEFAULT_BACKSTOP_SLOTS: u64 = 20;
+
+/// Closes what the keeper hasn't, once a stop has crossed or been breached. Fed fresh
+/// position reads, it sizes each close to what is left, so a keeper fill that lands first
+/// shrinks or cancels it; the close is reduce-only, so one landing at the same time can't
+/// flip the position. A close that doesn't fill is retried every `after_slots`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Backstop {
+    side: PositionSide,
+    after_slots: u64,
+    due: u64,
+    closed: bool,
+}
+
+impl Backstop {
+    /// Armed by the `Crossed` or `Breached` step at `slot`.
+    pub fn new(side: PositionSide, slot: u64, after_slots: u64) -> Self {
+        Self {
+            side,
+            after_slots,
+            due: slot.saturating_add(after_slots),
+            closed: false,
+        }
+    }
+
+    /// Takes the position read at `slot`, in signed base lots.
+    pub fn on_position(&mut self, slot: u64, base_lots: i64) -> Option<Step> {
+        if self.closed {
+            return None;
+        }
+        let open = match self.side {
+            PositionSide::Long => base_lots.max(0).unsigned_abs(),
+            PositionSide::Short => base_lots.min(0).unsigned_abs(),
+        };
+        if open == 0 {
+            self.closed = true;
+            return Some(Step::Closed { slot });
+        }
+        if slot < self.due {
+            return None;
+        }
+        self.due = slot.saturating_add(self.after_slots);
+        Some(Step::Backstop {
+            slot,
+            base_lots: open,
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -445,6 +502,52 @@ mod tests {
                 stop: 5605
             }]
         );
+    }
+
+    #[test]
+    fn the_backstop_closes_what_the_keeper_left_after_the_threshold() {
+        let mut b = Backstop::new(PositionSide::Long, 110, DEFAULT_BACKSTOP_SLOTS);
+        assert_eq!(b.on_position(129, 594), None);
+        assert_eq!(
+            b.on_position(130, 594),
+            Some(Step::Backstop {
+                slot: 130,
+                base_lots: 594
+            })
+        );
+        // Not again until the close has had its own 20 slots.
+        assert_eq!(b.on_position(149, 594), None);
+        // A partial fill: size to what is left.
+        assert_eq!(
+            b.on_position(150, 200),
+            Some(Step::Backstop {
+                slot: 150,
+                base_lots: 200
+            })
+        );
+        assert_eq!(b.on_position(151, 0), Some(Step::Closed { slot: 151 }));
+        assert_eq!(b.on_position(200, 0), None);
+        assert_eq!(b.on_position(300, 594), None);
+    }
+
+    #[test]
+    fn the_backstop_stands_down_when_the_keeper_fills_first() {
+        let mut b = Backstop::new(PositionSide::Short, 110, 20);
+        assert_eq!(b.on_position(115, -46), None);
+        assert_eq!(b.on_position(118, 0), Some(Step::Closed { slot: 118 }));
+        assert_eq!(b.on_position(130, -46), None);
+        // A short is closed by its absolute size.
+        let mut b = Backstop::new(PositionSide::Short, 110, 20);
+        assert_eq!(
+            b.on_position(130, -46),
+            Some(Step::Backstop {
+                slot: 130,
+                base_lots: 46
+            })
+        );
+        // A long backstop never buys back a short it finds.
+        let mut b = Backstop::new(PositionSide::Long, 110, 20);
+        assert_eq!(b.on_position(130, -5), Some(Step::Closed { slot: 130 }));
     }
 
     #[test]

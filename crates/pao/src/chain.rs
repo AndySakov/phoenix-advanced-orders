@@ -40,10 +40,7 @@ pub async fn trader(rpc: &SolanaRpc, trader_account: Pubkey) -> anyhow::Result<T
         position_authority: Pubkey::new_from_array(*h.position_authority()),
         pda_index: h.trader_pda_index,
         subaccount_index: h.trader_subaccount_index,
-        positions: t
-            .positions()
-            .map(|(id, p)| (id, p.to_position().base_lot_position.as_inner()))
-            .collect(),
+        positions: positions(&t),
         slot: r["context"]["slot"].as_u64().unwrap_or(0),
     })
 }
@@ -65,4 +62,19 @@ pub async fn account_data(rpc: &SolanaRpc, key: Pubkey) -> anyhow::Result<Option
         .as_str()
         .map(|d| B64.decode(d).map_err(Into::into))
         .transpose()
+}
+
+/// A trader account's signed base-lot position in `asset_id` (0 if none).
+pub fn base_lots(trader_account_data: &[u8], asset_id: u64) -> anyhow::Result<i64> {
+    let t = Trader::try_from_account_bytes(trader_account_data)?;
+    Ok(positions(&t)
+        .into_iter()
+        .find(|(id, _)| *id == asset_id)
+        .map_or(0, |(_, b)| b))
+}
+
+fn positions(t: &Trader<'_>) -> Vec<(u64, i64)> {
+    t.positions()
+        .map(|(id, p)| (id, p.to_position().base_lot_position.as_inner()))
+        .collect()
 }

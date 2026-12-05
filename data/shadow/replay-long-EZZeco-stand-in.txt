@@ -4,20 +4,26 @@ trader EZZecoTQipPxYw6Ub2dN2G74oa6pgkNAzYZK75isqhCq: SOL Long 1811 base lots, li
 recording data/marks/sol-btc-600s.det at 80 bps; prices are the recording's, simulations run against the account and book as they are now
 
 slot 477548661  armed at mark 56.32
-    sim at slot 477566260: ok, Some(47298) CU, stops after [(1, 5586)]
+    sim at slot 477568940: ok, Some(47298) CU, stops after [(1, 5586)]
 slot 477548665  rate limited (wanted 55.92)
 slot 477548686  ratchet 55.86 -> 55.95
-    sim at slot 477566261: ok, Some(47298) CU, stops after [(1, 5595)]
+    sim at slot 477568941: ok, Some(47298) CU, stops after [(1, 5595)]
 slot 477548692  rate limited (wanted 56.01)
 slot 477548711  ratchet 55.95 -> 56.12
-    sim at slot 477566262: ok, Some(47298) CU, stops after [(1, 5612)]
+    sim at slot 477568942: ok, Some(47298) CU, stops after [(1, 5612)]
 slot 477549440  ratchet 56.12 -> 56.18
-    sim at slot 477566263: ok, Some(47298) CU, stops after [(1, 5618)]
+    sim at slot 477568943: ok, Some(47298) CU, stops after [(1, 5618)]
 slot 477549452  rate limited (wanted 56.25)
 slot 477549465  ratchet 56.18 -> 56.26
-    sim at slot 477566263: ok, Some(47298) CU, stops after [(1, 5626)]
+    sim at slot 477568944: ok, Some(47298) CU, stops after [(1, 5626)]
 slot 477549475  rate limited (wanted 56.32)
 slot 477549490  ratchet 56.26 -> 56.36
-    sim at slot 477566264: ok, Some(47298) CU, stops after [(1, 5636)]
-slot 477549686  crossed: mark 56.36 reached stop 56.36; Phoenix's keeper fires the native stop (fill approximated by a reduce-only IOC now)
-    sim at slot 477566266: ok, Some(209501) CU, filled 1811 lots for 1043183500 quote lots, fee 328603, builder fee 521427 quote lots from EZZecoTQipPxYw6Ub2dN2G74oa6pgkNAzYZK75isqhCq to 8yg2JR7UxPgyjkLrT35pCAtvJ5HfwsBMVLUzbqdsAvoM
+    sim at slot 477568945: ok, Some(47298) CU, stops after [(1, 5636)]
+slot 477549686  crossed: mark 56.36 reached stop 56.36; Phoenix's keeper should fire native stop #1. Backstop due at slot 477549706
+slot 477549706  backstop: position re-read at 1811 base lots, keeper hasn't filled; the engine closes 1811 lots reduce-only at mark 56.36
+    sim at slot 477568946: ok, Some(188952) CU, 1 fill(s): [filled 1811 lots for 1027210600 quote lots], position after 0, builder fee 513443 quote lots from EZZecoTQipPxYw6Ub2dN2G74oa6pgkNAzYZK75isqhCq to 8yg2JR7UxPgyjkLrT35pCAtvJ5HfwsBMVLUzbqdsAvoM
+live mark 56.74 at slot 477568952
+    race at live mark 56.74: the keeper fills the whole position (1811 lots), then the backstop's 1811 lots
+    sim at slot 477568954: FAILED at instruction 2 OrderReduceOnlyIncreaseExposure (Program log: OrderReduceOnlyIncreaseExposure: Reduce-only order would increase exposure (position: 0 base lots, order: 1811 base lots, order side: Ask))
+    race at live mark 56.74: the keeper fills half (905 lots), then the backstop's 1811 lots
+    sim at slot 477568955: ok, Some(294113) CU, 2 fill(s): [filled 905 lots for 513135000 quote lots; filled 906 lots for 513702000 quote lots], position after 0, builder fee 256770 quote lots from EZZecoTQipPxYw6Ub2dN2G74oa6pgkNAzYZK75isqhCq to 8yg2JR7UxPgyjkLrT35pCAtvJ5HfwsBMVLUzbqdsAvoM
