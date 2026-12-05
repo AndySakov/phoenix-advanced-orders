@@ -136,11 +136,15 @@ fn the_stand_in_builder_is_the_registered_one_scouted_on_chain() {
     let stand_in = pao::executor::stand_in_builder();
     assert_eq!(
         phoenix_rise::ix::flight::get_flight_builder_state_address(&stand_in).unwrap(),
-        "yqxoCAMbm2QtRdXYweAFheSumzN87ERNEKFQWY3K1BC".parse().unwrap()
+        "yqxoCAMbm2QtRdXYweAFheSumzN87ERNEKFQWY3K1BC"
+            .parse()
+            .unwrap()
     );
     assert_eq!(
         phoenix_rise::ix::prelude::get_trader_address(&stand_in, 0, 0),
-        "8yg2JR7UxPgyjkLrT35pCAtvJ5HfwsBMVLUzbqdsAvoM".parse().unwrap()
+        "8yg2JR7UxPgyjkLrT35pCAtvJ5HfwsBMVLUzbqdsAvoM"
+            .parse()
+            .unwrap()
     );
     assert_ne!(stand_in, placeholder_builder());
 }

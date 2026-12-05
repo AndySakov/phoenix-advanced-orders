@@ -297,6 +297,8 @@ pub struct Simulation {
     pub slot: u64,
     /// Post-simulation data of the accounts asked for, in order (`None`: no account).
     pub accounts: Vec<Option<Vec<u8>>>,
+    /// Post-simulation lamports of the same accounts.
+    pub lamports: Vec<Option<u64>>,
     pub events: Vec<phoenix_rise::events::MarketEvent>,
     pub err: Option<Value>,
     pub units_consumed: Option<u64>,
@@ -342,6 +344,12 @@ pub async fn simulate_reading(
             .into_iter()
             .flatten()
             .map(|a| a["data"][0].as_str().and_then(|d| B64.decode(d).ok()))
+            .collect(),
+        lamports: v["accounts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|a| a["lamports"].as_u64())
             .collect(),
         err: (!v["err"].is_null()).then(|| v["err"].clone()),
         units_consumed: v["unitsConsumed"].as_u64(),

@@ -1,0 +1,54 @@
+our key ETau6papGMVudoPYbdDJF9a2hQGvC2tXjFu5DFfpeo9Q: 0 lamports
+  trader account (pda 0, sub 0) CWyyooZSG6Z5hR3fFRTV9mbj4ZKzBsAJD445c1QDX85d: exists false
+  builder_state EXa1DpMHL4Mwk89MnPPUu4sQAaHuC6X7mrt1tpdBUQ8k: exists false
+funded stand-in payer FzHyfGH8cRVD8kEosWeRaJftNX2W4cCT8iJwTQCWfbBJ: 15679462249 lamports; its trader (0, 0) exists true, builder_state exists false
+rent-exempt minimum: builder_state (216 bytes) 1747520
+funded wallet's trader at pda 1 ELyaEVr1gKeYtZJKRx5kbnLs7mUHmWpkW48Y3BU5nCi1 exists false
+
+== 1. register_builder for our key, our key pays
+   slot 477567527, units Some(0), err "AccountNotFound"
+
+== 2. register_builder for our key, funded stand-in pays the fee only
+   slot 477567516, units Some(13447), err {"InstructionError":[1,"InvalidAccountData"]}
+   Program log: Phoenix Flight: Register Builder
+   Program F1ightu9cujFYo34k9CabifLrJT8qzfDVM2Q7BqhJn2W failed: invalid account data for instruction
+
+== 3. register_trader (funded stand-in pays its rent) + register_builder for our key
+   slot 477567529, units Some(30513), err {"InstructionError":[2,{"Custom":1}]}
+   Program log: Phoenix Eternal: RegisterTrader
+   Program log: Phoenix Flight: Register Builder
+   Transfer: insufficient lamports 0, need 1747520
+   Program 11111111111111111111111111111111 failed: custom program error: 0x1
+   Program F1ightu9cujFYo34k9CabifLrJT8qzfDVM2Q7BqhJn2W failed: custom program error: 0x1
+
+== 4. register_trader only (128 positions), for our key, funded stand-in pays
+   slot 477567517, units Some(13320), err none
+   Program log: Phoenix Eternal: RegisterTrader
+   after: authority ETau6papGMVudoPYbdDJF9a2hQGvC2tXjFu5DFfpeo9Q: Some(0) lamports, Some(0) bytes
+   after: trader account CWyyooZSG6Z5hR3fFRTV9mbj4ZKzBsAJD445c1QDX85d: Some(27879040) lamports, Some(5360) bytes
+   after: builder_state EXa1DpMHL4Mwk89MnPPUu4sQAaHuC6X7mrt1tpdBUQ8k: None lamports, None bytes
+
+== 4b. register_trader only (1 position), for our key, funded stand-in pays
+   slot 477567518, units Some(13404), err none
+   Program log: Phoenix Eternal: RegisterTrader
+   after: authority ETau6papGMVudoPYbdDJF9a2hQGvC2tXjFu5DFfpeo9Q: Some(0) lamports, Some(0) bytes
+   after: trader account CWyyooZSG6Z5hR3fFRTV9mbj4ZKzBsAJD445c1QDX85d: Some(8371840) lamports, Some(1520) bytes
+   after: builder_state EXa1DpMHL4Mwk89MnPPUu4sQAaHuC6X7mrt1tpdBUQ8k: None lamports, None bytes
+
+== 4c. our key pays everything: register_trader (1 position) + register_builder
+   slot 477567532, units Some(0), err "AccountNotFound"
+
+== 5. control: register_builder for the funded wallet itself (has lamports and a trader account)
+   slot 477567534, units Some(16947), err none
+   Program log: Phoenix Flight: Register Builder
+   after: authority FzHyfGH8cRVD8kEosWeRaJftNX2W4cCT8iJwTQCWfbBJ: Some(15677709729) lamports, Some(0) bytes
+   after: trader account 4GA2wLAfYMK8QVE3ryJjiTcDPhNbnpqpHWC7t7SQj45b: Some(38196480) lamports, Some(5360) bytes
+   after: builder_state 8wUmZi17MFNepfb9nDNFSjSnam12xWCpFPW92XQhmTq9: Some(1747520) lamports, Some(216) bytes, fee_bps 5
+
+== 6. control: the funded wallet registers a fresh 1-position trader (pda 1) and a builder on it, in one transaction
+   slot 477567535, units Some(33196), err none
+   Program log: Phoenix Eternal: RegisterTrader
+   Program log: Phoenix Flight: Register Builder
+   after: authority FzHyfGH8cRVD8kEosWeRaJftNX2W4cCT8iJwTQCWfbBJ: Some(15669337889) lamports, Some(0) bytes
+   after: trader account ELyaEVr1gKeYtZJKRx5kbnLs7mUHmWpkW48Y3BU5nCi1: Some(8371840) lamports, Some(1520) bytes
+   after: builder_state 8wUmZi17MFNepfb9nDNFSjSnam12xWCpFPW92XQhmTq9: Some(1747520) lamports, Some(216) bytes, fee_bps 5

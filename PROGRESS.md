@@ -14,47 +14,60 @@ imported, no real keys in the repo. Shadow mode only.
    production design.
 3. **Flight builder at 5 bps is wanted, but not registered.** Registering needs an on-chain
    transaction from a funded wallet. What it needs is below, for Temi to decide later.
+4. **(Second round)** Shadow runs may name a real registered builder's public key, behind
+   an explicit flag, to show the full Flight path. Attempt registration in simulation and
+   stop before any send. Add an engine-side keeper backstop after `Crossed`.
 
-### What registering a Flight builder needs
+### What registering a Flight builder needs (simulated 2026-12-05)
 
-From `phoenix-rise-ix-0.17.0/src/flight/register_builder.rs:122-149`, Phoenix's docs and
-mainnet reads on 2026-12-05:
+`cargo run --release --bin register` simulates each case against mainnet with signature
+checks off. Nothing is signed or sent. Output: `data/shadow/register-builder.txt`. Our
+local key is `ETau6papGMVudoPYbdDJF9a2hQGvC2tXjFu5DFfpeo9Q` (`keys/delegate.json`, git-ignored,
+0 lamports, no trader account, no builder_state).
 
-- **One transaction**, `register_builder(trader_pda_index, subaccount_index, fee_bps)`,
-  signed by the builder authority as a **writable signer** (it pays). Accounts: Flight global
-  state, Phoenix program, builder authority, the builder's Phoenix trader account
-  (writable), the new `builder_state` PDA (`[phoenix_program, authority, "builder_state"]`
-  under Flight), System program. The docs route it through the dashboard at
-  https://flight.phoenix.trade.
-- **A Phoenix trader account must already exist** for the builder authority. Inferred, not
-  stated in the docs: `register_builder` passes the trader account as an existing writable
-  account and creates only `builder_state`. The docs say only that registration "ties your
-  wallet ... to a Phoenix trader account".
-- **Getting that trader account** (docs, `sdk/register.md`, referral program page):
-  - Phoenix app sign-up with a referral code. Codes come from traders with at least $10,000
-    lifetime volume.
-  - SDK with a referral code: `POST /v1/referral/activate-tx`. The authority signs.
-  - SDK without a referral code: `POST /v1/exchange/build-register-ixs` then
-    `POST /v1/exchange/send-register-ixs`, with a payer for fees and rent.
-  - Not stated whether the no-referral path is open to anyone, or whether it works for a
-    builder's own wallet. **Ask on Phoenix Discord.**
-- **SOL needed** (none stated in the docs; from mainnet):
-  - `builder_state`: 216 bytes. Rent-exempt minimum `getMinimumBalanceForRentExemption(216)`
-    = 1,747,520 lamports (0.00175 SOL). Of 184 accounts of that size under Flight, 124 hold
-    2,394,240 and 56 hold 1,747,520. Decoded since (`scout builders`): they are builder
-    states.
-  - Phoenix trader account: 320 bytes (checked on `8VSZQ8VW...`). Rent-exempt minimum
-    2,275,840 lamports (0.00228 SOL); that account holds 2,837,184.
-  - Plus signature fees (5,000 lamports each) and any priority fee.
-  - **Budget about 0.01 SOL** for the trader account, `builder_state` and a few
-    transactions. Collateral is not required to register, per the docs; fees accrue as
-    collateral on the builder's trader account.
-- **Fee:** set at registration (5 bps planned), changeable later with `update_fee`. No cap
+| Case | Result |
+|---|---|
+| 1. `register_builder` for our key, our key pays | `AccountNotFound`: the fee payer has no lamports |
+| 2. same, a funded public wallet pays the fee | Flight `InvalidAccountData`: **no trader account, no builder** |
+| 3. `register_trader` (funded wallet pays its rent) + `register_builder` for our key | trader registers; builder fails `Transfer: insufficient lamports 0, need 1747520`: **rent is the only failure left** |
+| 4. `register_trader` for our key, 128 positions | OK, account 5,360 bytes, rent 27,879,040 lamports |
+| 4b. same, 1 position | OK, account 1,520 bytes, rent 8,371,840 lamports |
+| 5. control: a funded wallet with a trader account registers a builder | OK, `builder_state` 216 bytes, 1,747,520 lamports, fee_bps 5 |
+| 6. control: a funded wallet registers a fresh 1-position trader and a builder on it, one transaction | OK, 33,196 CU; the authority paid exactly **10,124,360 lamports** |
+
+Findings:
+- **The trader-account prerequisite is real**: Flight refuses `register_builder` without
+  the builder's Phoenix trader account (case 2).
+- **No referral needed** to register a trader account directly on chain: `register_trader`
+  succeeded with no referral account, and it doesn't even need the authority's signature;
+  any payer can create it (cases 3, 4). Referral codes only gate the app and API sign-up
+  paths.
+- **A 1-position trader account works** for a builder (case 6). It only collects fees.
+- `register_builder` makes the builder authority pay `builder_state` rent itself, so the
+  authority must hold SOL. A separate payer can't cover it (case 3).
+
+**Steps for Temi, if you decide to register** (the only step left is a real send):
+1. Pick the builder authority. Our local key is the obvious one (the docs recommend a
+   fresh, empty wallet); it is git-ignored and has never signed anything.
+2. Fund it with **0.0102 SOL** minimum. That covers the 0.01012436 SOL measured in case 6
+   (8,371,840 + 1,747,520 + 5,000 lamports), plus margin for a priority fee. 0.015 SOL is
+   comfortable.
+3. Send one transaction signed by that key: `register_trader(payer = key, trader = key,
+   max_positions 1, pda 0, sub 0)`, then `register_builder(trader_pda_index 0,
+   subaccount_index 0, fee_bps 5)`. This is case 6 with our key in place of the control
+   wallet; `crates/pao/src/bin/register.rs` builds both instructions. Use pda 0 / sub 0,
+   because `Executor` assumes the builder's trader account is there.
+4. After that, drop `--stand-in-builder` and point `Executor` at our key.
+
+Other notes:
+- **Fee:** set at registration (5 bps), changeable later with `update_fee`. No cap
   documented. The SDK rejects overrides above 10,000 bps on the client only.
-- **Payouts:** direct fees (market orders, crossing limit orders) land in the same
-  transaction. Conditional-order fills (our ratcheted stops) pay as pending, T+1, and must be
-  claimed by the builder authority before withdrawal.
-- The docs recommend a fresh, empty wallet as the builder authority.
+- **Payouts:** a market order's builder fee lands in the same transaction: 5 bps of
+  proceeds after Phoenix's fee (see the stand-in section). Conditional-order fills (our
+  ratcheted stops) pay as pending, T+1, and the builder authority must claim them.
+- **Not verified:** that a freshly registered 1-position builder trader account receives a
+  Flight fee (the stand-in's 5,360-byte account does). Testing it would need a builder trader
+  account at pda 1, which `Executor` doesn't support, or a funded key.
 
 ## Step 1: workspace, triggers, det, mark feed (done)
 
@@ -290,8 +303,9 @@ when the keeper fires the stop. That needs a real fill on chain.
   reads position after 0, unwrapped and Flight-wrapped. The 200 was another trader's.
 - Should `Crossed` also trigger an engine-side reduce-only IOC as a backstop if the keeper
   hasn't filled the native stop within N slots? Today the engine trusts the keeper.
-- Whether `register_builder` really needs a pre-existing trader account, and whether the
-  no-referral registration path is open (ask Phoenix).
+- ~~Whether `register_builder` needs a pre-existing trader account, and whether the
+  no-referral path is open.~~ Resolved by simulation: it needs one, and registering one
+  needs no referral (see "What registering a Flight builder needs").
 
 ## Blockers
 
