@@ -69,7 +69,24 @@ async fn main() -> anyhow::Result<()> {
         }
         None => pao::trailing::DEFAULT_BACKSTOP_SLOTS,
     };
+    let rehearse = match args.iter().position(|a| a == "--rehearse") {
+        Some(i) => {
+            args.remove(i);
+            true
+        }
+        None => false,
+    };
     match (args.first().map(String::as_str), args.len()) {
+        (Some("session"), 4) => {
+            session(
+                args[1].parse()?,
+                args[2].clone(),
+                args[3].parse()?,
+                rehearse,
+                builder,
+            )
+            .await
+        }
         (Some("close"), 4..) => {
             let mark = mark(&args[2], &args[3]).await?;
             let percent = args.get(4).map(|s| s.parse()).transpose()?.unwrap_or(100);
@@ -114,7 +131,8 @@ async fn main() -> anyhow::Result<()> {
             "usage: shadow close <trader> <SYMBOL> <mark|live> [percent] | \
              shadow ratchet <trader> <SYMBOL> <trail_bps> <mark|live> | \
              shadow replay <trader> <SYMBOL> <recording.det> <trail_bps> | \
-             shadow cross <trader> <TARGET> <REF> <below|above> <level> <recording.det> <close PCT|stop PRICE>; \
+             shadow cross <trader> <TARGET> <REF> <below|above> <level> <recording.det> <close PCT|stop PRICE> | \
+             shadow session <trader> <SYMBOL> <lead_minutes> [--rehearse]; \
              add --stand-in-builder to simulate Flight with a registered builder"
         ),
     }
@@ -989,4 +1007,122 @@ async fn cross(
 
 async fn mark_now(symbol: &str) -> anyhow::Result<f64> {
     mark(symbol, "live").await
+}
+
+/// Flatten an equity-perp position `lead_minutes` before the market goes after hours, from
+/// Phoenix's calendar endpoint. `rehearse` replaces the endpoint's answer with "open, after
+/// hours in `lead_minutes`", so the flatten fires now; the position, the mark and the
+/// simulation are real either way.
+async fn session(
+    trader_account: Pubkey,
+    symbol: String,
+    lead_minutes: u32,
+    rehearse: bool,
+    builder: Pubkey,
+) -> anyhow::Result<()> {
+    use pao::executor::simulate_reading;
+    use pao::session::{Calendar, MarketState, SessionExit, Step};
+    use phoenix_rise::api::PhoenixHttpClient;
+
+    let iso = |ms: i64| {
+        chrono::DateTime::from_timestamp_millis(ms).map_or_else(
+            || format!("{ms} ms"),
+            |t| t.format("%Y-%m-%d %H:%M:%S UTC").to_string(),
+        )
+    };
+    let now_ms = i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_millis(),
+    )?;
+    let http = PhoenixHttpClient::new_public("https://perp-api.phoenix.trade")?;
+    let live = Calendar::from(&http.get_next_market_calendar_transition(&symbol).await?);
+    let show = |c: Calendar| match c.next {
+        Some((state, at)) => format!("{:?} now, {state:?} at {}", c.current, iso(at)),
+        None => format!("{:?} now, no transition scheduled", c.current),
+    };
+    println!("{symbol} calendar (Phoenix): {}", show(live));
+    let calendar = if rehearse {
+        let pretend = Calendar {
+            current: MarketState::Open,
+            next: Some((
+                MarketState::AfterHours,
+                now_ms + i64::from(lead_minutes) * 60_000,
+            )),
+        };
+        println!("REHEARSAL: replacing that with {}", show(pretend));
+        pretend
+    } else {
+        live
+    };
+    let mut exit = SessionExit::new(format!("{trader_account}-{symbol}"), lead_minutes)
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    println!(
+        "session exit: flatten {lead_minutes} min before {symbol} goes after hours; fires at {}",
+        exit.fires_at(calendar)
+            .map_or("never under this calendar".into(), iso)
+    );
+    let Some(Step::Flatten {
+        closes_at_ms,
+        client_order_id,
+        ..
+    }) = exit.on_clock(now_ms, calendar)
+    else {
+        println!("now {}: nothing to do", iso(now_ms));
+        return Ok(());
+    };
+
+    let metadata = metadata_from_json(&std::fs::read("data/exchange/exchange.json")?)?;
+    let store = store_from_json(&std::fs::read("data/exchange/snapshot.json")?)?;
+    let asset_id = metadata
+        .get_market(&symbol)
+        .ok_or_else(|| anyhow::anyhow!("unknown {symbol}"))?
+        .asset_id;
+    let executor = Executor::new(&metadata, store, builder);
+    let rpc = SolanaRpc::from_env();
+    let t = chain::trader(&rpc, trader_account).await?;
+    let base = t
+        .positions
+        .iter()
+        .find(|(id, _)| *id == u64::from(asset_id))
+        .map(|(_, b)| *b)
+        .filter(|b| *b != 0)
+        .ok_or_else(|| anyhow::anyhow!("{trader_account} has no {symbol} position"))?;
+    let mark_price = mark(&symbol, "live").await?;
+    let (side, limit_price) = if base > 0 {
+        (Side::Ask, mark_price * (1.0 - SLIPPAGE))
+    } else {
+        (Side::Bid, mark_price * (1.0 + SLIPPAGE))
+    };
+    println!(
+        "now {}: FLATTEN {base} {symbol} lots before {} · client order id {client_order_id:#034x}",
+        iso(now_ms),
+        iso(closes_at_ms)
+    );
+    let who = Delegation {
+        trader_account,
+        signer: t.position_authority,
+        subaccount_index: t.subaccount_index,
+    };
+    let ioc = ReduceOnlyIoc {
+        symbol: symbol.clone(),
+        side,
+        base_lots: base.unsigned_abs(),
+        limit_price,
+        client_order_id,
+    };
+    let ix = executor.wrap(executor.reduce_only_ioc(who, &ioc).await?, who)?;
+    let sim = simulate_reading(
+        &rpc,
+        &unsigned_transaction(&[ix], t.authority),
+        &[trader_account],
+    )
+    .await?;
+    println!(
+        "reduce-only IOC, limit {limit_price:.4}, signed by position authority {} (simulated, never sent)\n    sim at slot {}: {}",
+        t.position_authority,
+        sim.slot,
+        report::fill_report(&sim, trader_account, asset_id)?
+    );
+    Ok(())
 }
