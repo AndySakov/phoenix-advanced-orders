@@ -1,0 +1,15 @@
+trader EqnDH7VgPmY4bbtgUkCirb4cy3DzfuX41W5r3dBdTurU at slot 477598127
+  owner wallet       FLz4SgoKy59ELyd3fLQkmGz5PjxEkByDb6X8wPyPPeNN
+  position authority fE17KKfbCtp4snKKCrgyW7kviPGfwQL9bdrz8ZpnEox
+  fee payer          FzHyfGH8cRVD8kEosWeRaJftNX2W4cCT8iJwTQCWfbBJ (public, funded; signs nothing else)
+withdraw 1 USDC (1000000 base units), simulated, never sent
+
+== position authority signs, into its own token account
+   sim at slot 477598128: FAILED at instruction 2: {"InstructionError":[2,"IncorrectAuthority"]}
+   Program EtrnLzgbS7nMMy5fbD42kXiUzGg8XQzJ972Xtk1cjWih failed: Incorrect authority provided
+== position authority signs, into the owner's token account
+   sim at slot 477598129: FAILED at instruction 2: {"InstructionError":[2,"IncorrectAuthority"]}
+   Program EtrnLzgbS7nMMy5fbD42kXiUzGg8XQzJ972Xtk1cjWih failed: Incorrect authority provided
+== control: the owner signs, into the owner's token account
+   sim at slot 477598130: FAILED at instruction 2 MarginInsufficientCollateral: {"InstructionError":[2,{"Custom":20484}]}
+   Program EtrnLzgbS7nMMy5fbD42kXiUzGg8XQzJ972Xtk1cjWih failed: custom program error: 0x5004

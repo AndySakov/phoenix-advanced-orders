@@ -385,6 +385,29 @@ tracing fills back to a firing, not for dedupe.
 Not verified:
 - The fills simulate against today's book, not the book at the recorded firing.
 
+## A position authority can't withdraw (verified by simulation)
+
+`withdraw <trader_account> [usdc]` simulates `WithdrawFunds` from a real delegated trader
+three ways. A public funded wallet (`FUNDED`, as in `register`) pays the fees and creates
+the destination token accounts, so the owner and the position authority sign nothing but
+the withdraw itself. Nothing is signed or sent.
+
+| Trader | Position authority signs, to its own account | Position authority signs, to the owner's account | Control: owner signs |
+|---|---|---|---|
+| `BhbopnGM…` (cross), 1 USDC | `IncorrectAuthority` | `IncorrectAuthority` | **ok**, 38,460 CU |
+| `GaGxr2Bp…` (isolated sub), 1 USDC | `IncorrectAuthority` | `IncorrectAuthority` | **ok**, 44,087 CU |
+| `56Hy5dUC…` (isolated sub 7), `78uctjAo…`, 0.01 USDC | `IncorrectAuthority` | `IncorrectAuthority` | ok |
+| `EqnDH7Vg…`, 1 USDC | `IncorrectAuthority` | `IncorrectAuthority` | `MarginInsufficientCollateral`: past the authority check, no free collateral |
+
+So **Phoenix refuses a withdraw signed by the position authority** (the plan's open
+"(verify)"), into any destination, while the same request signed by the owner goes through.
+The delegate model holds on chain: it can trade, it can't withdraw.
+
+Saved: `data/shadow/withdraw-denied-{Bhbopn,GaGxr2-isolated,EqnDH7-no-free-collateral}.txt`.
+
+Not verified: other ways collateral could move, such as `TransferCollateral` between
+subaccounts signed by a position authority (the plan's other "(verify)").
+
 ## CI (done)
 
 `.github/workflows/ci.yml` runs `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`
