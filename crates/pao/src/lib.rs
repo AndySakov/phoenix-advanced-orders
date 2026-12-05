@@ -10,6 +10,7 @@ pub mod executor;
 pub mod feed;
 pub mod mark;
 pub mod recording;
+pub mod report;
 pub mod rpc;
 pub mod trailing;
 
