@@ -428,6 +428,10 @@ the demo) wrote a failing probe for each suspected bug.
 - **`NativeStop::with_slippage` panicked** (fixed) on slippage over 10,000 bps (`u32`
   underflow) and on a short trigger whose limit doesn't fit a `u64`. It now clamps: a long's
   limit to 0, a short's to `u64::MAX`, both meaning any price. Every caller passes 200 bps.
+- **`close_settled` at an older slot let the pre-close read back in** (fixed). Settling at a
+  slot before the read a close was sized from (a lagging clock or RPC) made that same read
+  fresh again, and it sent a second 905-lot close. Now the next fresh slot is at least one past
+  the sizing read. The demo settles at `read_slot + 1`, so it wasn't affected.
 
 Queued (each its own PR):
 - Arming replaces the trader's live stop without comparing: `pao demo` and `shadow replay`
@@ -435,7 +439,6 @@ Queued (each its own PR):
 - A cross order whose reference fires before the target market has a mark is dropped:
   the Book has moved it to firing and nothing re-offers it. After #4.
 - `Engine::new` doesn't validate trailing configs; `--trail 0` arms nothing, silently.
-- `close_settled` can lower `fresh_from` if called with an older slot.
 
 Follow-ups, not planned: a failed `PlaceStop` in the demo isn't retried; the Backstop
 resends without an in-flight guard (Phoenix's reduce-only clamp makes it safe); an

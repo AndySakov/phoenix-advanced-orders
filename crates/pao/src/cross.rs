@@ -91,7 +91,8 @@ enum Progress {
     /// Fired; no position read yet.
     Fired,
     /// Closing until the position is at or under `leave` base lots. While a close is `sent`,
-    /// reads are ignored; after it settles, so are reads from before `fresh_from`.
+    /// reads are ignored and `fresh_from` is the slot of the read it was sized from; after it
+    /// settles, reads from before `fresh_from` are ignored.
     Closing {
         leave: u64,
         sent: bool,
@@ -269,17 +270,20 @@ impl CrossMarket {
     }
 
     /// The close transaction for `id` finished at `slot`, filled or not. The next read at or
-    /// after `slot` sizes any retry from what is left.
+    /// after `slot`, and after the read the close was sized from, sizes any retry from what is
+    /// left.
     pub fn close_settled(&mut self, id: &str, slot: u64) {
         if let Some((_, Some((_, at)))) = self.orders.get_mut(id)
             && let Progress::Closing {
-                leave, sent: true, ..
+                leave,
+                sent: true,
+                fresh_from: sized_at,
             } = *at
         {
             *at = Progress::Closing {
                 leave,
                 sent: false,
-                fresh_from: slot,
+                fresh_from: slot.max(sized_at.saturating_add(1)),
             };
         }
     }
@@ -405,6 +409,20 @@ mod tests {
         assert_eq!(
             m.on_position("btc-sol", 20, 906, 5_580),
             Some(vec![Step::Done { slot: 20 }])
+        );
+    }
+
+    #[test]
+    fn settling_at_an_older_slot_does_not_let_the_pre_close_read_back_in() {
+        let mut m = armed(close_sol_if_btc_below(45_700.0, 50));
+        m.on_mark(BTC, 12, 45_650.0);
+        m.on_position("btc-sol", 13, 1_811, 5_580);
+        m.close_settled("btc-sol", 10);
+        // Slot 13's read is the one the close was sized from: it can't show the close.
+        assert_eq!(m.on_position("btc-sol", 13, 1_811, 5_580), None);
+        assert_eq!(
+            m.on_position("btc-sol", 14, 906, 5_580),
+            Some(vec![Step::Done { slot: 14 }])
         );
     }
 
