@@ -61,6 +61,10 @@ fn slippage_past_the_range_clamps_instead_of_panicking() {
         NativeStop::with_slippage(PositionSide::Short, u64::MAX, 200).execution_ticks,
         u64::MAX
     );
+    assert_eq!(
+        NativeStop::with_slippage(PositionSide::Short, 5000, u32::MAX).execution_ticks,
+        2_147_488_648
+    );
 }
 
 #[test]
