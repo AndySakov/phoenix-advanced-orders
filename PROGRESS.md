@@ -397,17 +397,22 @@ the withdraw itself. Nothing is signed or sent.
 |---|---|---|---|
 | `BhbopnGM…` (cross), 1 USDC | `IncorrectAuthority` | `IncorrectAuthority` | **ok**, 38,460 CU |
 | `GaGxr2Bp…` (isolated sub), 1 USDC | `IncorrectAuthority` | `IncorrectAuthority` | **ok**, 44,087 CU |
-| `56Hy5dUC…` (isolated sub 7), `78uctjAo…`, 0.01 USDC | `IncorrectAuthority` | `IncorrectAuthority` | ok |
+| `56Hy5dUC…` (isolated sub 7), 0.01 USDC | `IncorrectAuthority` | `IncorrectAuthority` | **ok**, 31,229 CU |
+| `78uctjAo…`, 0.01 USDC | `IncorrectAuthority` | `IncorrectAuthority` | **ok**, 41,585 CU |
 | `EqnDH7Vg…`, 1 USDC | `IncorrectAuthority` | `IncorrectAuthority` | `MarginInsufficientCollateral`: past the authority check, no free collateral |
 
 So **Phoenix refuses a withdraw signed by the position authority** (the plan's open
 "(verify)"), into any destination, while the same request signed by the owner goes through.
 The delegate model holds on chain: it can trade, it can't withdraw.
 
-Saved: `data/shadow/withdraw-denied-{Bhbopn,GaGxr2-isolated,EqnDH7-no-free-collateral}.txt`.
+Saved: `data/shadow/withdraw-denied-{Bhbopn,GaGxr2-isolated,56Hy5d-isolated,78uctj,EqnDH7-no-free-collateral}.txt`.
+EqnDH7's control is the one that didn't succeed; reading its `MarginInsufficientCollateral`
+as "past the authority check" is an inference from the error kind.
 
 Not verified: other ways collateral could move, such as `TransferCollateral` between
-subaccounts signed by a position authority (the plan's other "(verify)").
+subaccounts signed by a position authority (the plan's other "(verify)"), and native swaps
+by a position authority (the account preference `DisablePositionAuthoritySwap` exists to
+turn those off).
 
 ## CI (done)
 
