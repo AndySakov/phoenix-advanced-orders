@@ -1,8 +1,8 @@
 # Phoenix Advanced Orders
 
 Trailing stops and cross-market conditional orders for Phoenix perps, placed through Flight
-so every order earns a builder fee, and signed by a delegated key that can trade but not
-withdraw. Built for the Solana Foundation Perps & Prediction Markets hackathon.
+so each fill is built to earn a builder fee, and signed by a delegated key that can trade but
+not withdraw. Built for the Solana Foundation Perps & Prediction Markets hackathon.
 
 Everything here runs in **shadow mode**: the engine builds the exact transactions it would
 send and runs them through `simulateTransaction` against mainnet, against real traders'
@@ -40,8 +40,10 @@ or refused, so it can't double up.
 position in another: close a percentage with a Flight-wrapped reduce-only IOC, or place a
 native stop on the target (a full close if the stop is already through the target's mark).
 It fires exactly once per order through the vendored `triggers::Book`. The first position
-read after the firing fixes how much the action leaves, and later reads close only what is
-above that, so a retry, a duplicate or a late fill can't close more than asked.
+read after the firing fixes how much the action leaves. One close is out at a time: each
+waits for the previous one to settle, and is sized from a read taken at or after the slot it
+settled at, down to that fixed amount. So a retry after a partial fill, or a read taken
+while a close is still in flight, can't close more than asked.
 
 That guard matters: **Phoenix does not dedupe orders by `client_order_id`**. In simulation,
 the same 905-lot IOC with the same client order id, sent twice in one transaction, filled
@@ -73,8 +75,9 @@ sign"). We haven't simulated a withdraw signed by a position authority.
 Every placement goes through Flight's `proxy_instruction` with our builder code, at
 **5 bps**. Market orders pay the builder in the same transaction. Conditional fills (our
 ratcheted stops, when the keeper fires them) pay as a pending payment, sent T+1 and claimed
-by the builder. Trailing stops re-place on every ratchet and end in a fill, so they create
-repeat routed flow.
+by the builder. A ratchet itself earns nothing: only the stop's final fill does. A trailing
+stop keeps a position under a Flight-routed stop until it exits, and the cross-market close
+is a market order that pays directly.
 
 Measured in simulation with a registered builder's public key standing in for ours: closing
 1,811 SOL lots for 1,042,411,600 quote lots with a Phoenix fee of 328,360 paid the builder
