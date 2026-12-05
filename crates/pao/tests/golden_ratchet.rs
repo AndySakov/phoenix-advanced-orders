@@ -52,6 +52,18 @@ fn slippage_rounds_away_from_the_trigger() {
 }
 
 #[test]
+fn slippage_past_the_range_clamps_instead_of_panicking() {
+    assert_eq!(
+        NativeStop::with_slippage(PositionSide::Long, 5000, 10_001).execution_ticks,
+        0
+    );
+    assert_eq!(
+        NativeStop::with_slippage(PositionSide::Short, u64::MAX, 200).execution_ticks,
+        u64::MAX
+    );
+}
+
+#[test]
 fn the_ratchet_cancels_then_places_through_flight() {
     let ixs = ratchet();
     assert_eq!(ixs.len(), 2);

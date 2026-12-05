@@ -138,7 +138,8 @@ pub struct NativeStop {
 
 impl NativeStop {
     /// `trigger_ticks` with an IOC execution price `slippage_bps` past it, rounded away
-    /// from the trigger so a fill is never refused for rounding.
+    /// from the trigger so a fill is never refused for rounding. Past the range it clamps: a
+    /// long's limit to 0, a short's to `u64::MAX`, both meaning any price.
     pub fn with_slippage(
         side: crate::trailing::PositionSide,
         trigger_ticks: u64,
@@ -146,7 +147,9 @@ impl NativeStop {
     ) -> Self {
         let t = u128::from(trigger_ticks);
         let execution_ticks = match side {
-            crate::trailing::PositionSide::Long => t * u128::from(10_000 - slippage_bps) / 10_000,
+            crate::trailing::PositionSide::Long => {
+                t * u128::from(10_000u32.saturating_sub(slippage_bps)) / 10_000
+            }
             crate::trailing::PositionSide::Short => {
                 (t * u128::from(10_000 + slippage_bps)).div_ceil(10_000)
             }
@@ -154,7 +157,7 @@ impl NativeStop {
         Self {
             side,
             trigger_ticks,
-            execution_ticks: u64::try_from(execution_ticks).expect("fits"),
+            execution_ticks: u64::try_from(execution_ticks).unwrap_or(u64::MAX),
         }
     }
 }

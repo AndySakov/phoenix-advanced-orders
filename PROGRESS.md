@@ -425,6 +425,9 @@ the demo) wrote a failing probe for each suspected bug.
   pinned a `Bps` short's best mark at 0 so it never ratcheted again. Now `arm` refuses a
   zero mark (`ZeroMark`) and `on_mark` ignores one. Three regression tests, all failing on
   `main` before the fix.
+- **`NativeStop::with_slippage` panicked** (fixed) on slippage over 10,000 bps (`u32`
+  underflow) and on a short trigger whose limit doesn't fit a `u64`. It now clamps: a long's
+  limit to 0, a short's to `u64::MAX`, both meaning any price. Every caller passes 200 bps.
 
 Queued (each its own PR):
 - Arming replaces the trader's live stop without comparing: `pao demo` and `shadow replay`
@@ -432,8 +435,6 @@ Queued (each its own PR):
 - A cross order whose reference fires before the target market has a mark is dropped:
   the Book has moved it to firing and nothing re-offers it. After #4.
 - `Engine::new` doesn't validate trailing configs; `--trail 0` arms nothing, silently.
-- `NativeStop::with_slippage` panics on slippage over 10,000 bps or a short trigger near
-  `u64::MAX`.
 - `close_settled` can lower `fresh_from` if called with an older slot.
 
 Follow-ups, not planned: a failed `PlaceStop` in the demo isn't retried; the Backstop
