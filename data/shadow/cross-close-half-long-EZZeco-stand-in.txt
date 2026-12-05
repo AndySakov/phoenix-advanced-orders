@@ -1,0 +1,12 @@
+builder: stand-in E32qxm1PAH47vF3adQZR387PcSLseEYvuE9nPEy59pfJ (someone else's, public key only)
+trader EZZecoTQipPxYw6Ub2dN2G74oa6pgkNAzYZK75isqhCq at slot 477583024: SOL Long 1811 base lots
+  position authority H1wegM169kg23qu8XJAHJfcX2NHwSBibKkBgsZw7tmnL (signs; simulated, never sent)
+order BTC-AtOrBelow-45700-SOL: when BTC is AtOrBelow 45700, Close { percent: 50 } on SOL
+recording data/marks/sol-btc-600s.det; marks are the recording's, simulations run against the account and book as they are now
+
+slot 477551056  fired: BTC 45696 crossed 45700; SOL mark 56.61; client order id 0x52963ec447cb042414566071027807a8
+slot 477551057  close 905 of 1811 lots reduce-only, limit 56.0439
+    sim at slot 477583025: ok, Some(191059) CU, 1 fill(s): [filled 905 lots for 511053500 quote lots], position after 906, builder fee 255446 quote lots from EZZecoTQipPxYw6Ub2dN2G74oa6pgkNAzYZK75isqhCq to 8yg2JR7UxPgyjkLrT35pCAtvJ5HfwsBMVLUzbqdsAvoM
+    without the guard, the same IOC sent twice in one transaction
+    sim at slot 477583026: ok, Some(373212) CU, 2 fill(s): [filled 905 lots for 511144000 quote lots; filled 905 lots for 511144000 quote lots], position after 1, builder fee 255491 quote lots from EZZecoTQipPxYw6Ub2dN2G74oa6pgkNAzYZK75isqhCq to 8yg2JR7UxPgyjkLrT35pCAtvJ5HfwsBMVLUzbqdsAvoM
+slot 477551058  done: the simulated post-state reads 906 lots, at or under what the order leaves; no second transaction

@@ -1,0 +1,10 @@
+builder: stand-in E32qxm1PAH47vF3adQZR387PcSLseEYvuE9nPEy59pfJ (someone else's, public key only)
+trader GaGxr2Bp6J8RMsZJzVicbk1pwUSQz44HpHSCttn7GqiP at slot 477582401: SOL Short -6879 base lots
+  position authority ErwVU38HifDS24mrywRZ22Ln7nUguBmzUyQ7RAHYXoWV (signs; simulated, never sent)
+order BTC-AtOrAbove-46050-SOL: when BTC is AtOrAbove 46050, Stop { trigger: 5700 } on SOL
+recording data/marks/sol-btc-600s.det; marks are the recording's, simulations run against the account and book as they are now
+
+slot 477549131  fired: BTC 46061 crossed 46050; SOL mark 56.26; client order id 0x40879fbd6f968c058e8e650e82f95259
+slot 477549132  place native stop at 57 (IOC at 58.14)
+    sim at slot 477582402: ok, Some(40343) CU, SOL stops after [(1, 6110), (2, 5700)]
+slot 477549133  done: the stop is on chain; Phoenix's keeper owns it now

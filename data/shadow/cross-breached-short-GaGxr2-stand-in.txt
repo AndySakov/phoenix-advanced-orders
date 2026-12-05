@@ -1,0 +1,13 @@
+builder: stand-in E32qxm1PAH47vF3adQZR387PcSLseEYvuE9nPEy59pfJ (someone else's, public key only)
+trader GaGxr2Bp6J8RMsZJzVicbk1pwUSQz44HpHSCttn7GqiP at slot 477583086: SOL Short -6879 base lots
+  position authority ErwVU38HifDS24mrywRZ22Ln7nUguBmzUyQ7RAHYXoWV (signs; simulated, never sent)
+order BTC-AtOrAbove-46050-SOL: when BTC is AtOrAbove 46050, Stop { trigger: 5620 } on SOL
+recording data/marks/sol-btc-600s.det; marks are the recording's, simulations run against the account and book as they are now
+
+slot 477549131  fired: BTC 46061 crossed 46050; SOL mark 56.26; client order id 0x40879fbd6f968c058e8e650e82f95259
+slot 477549132  breached: SOL mark 56.26 is through the stop 56.2; closing instead
+slot 477549132  close 6879 of 6879 lots reduce-only, limit 56.8226
+    sim at slot 477583087: ok, Some(192965) CU, 1 fill(s): [filled 6879 lots for 3888508700 quote lots], position after 0, builder fee 1944934 quote lots from GaGxr2Bp6J8RMsZJzVicbk1pwUSQz44HpHSCttn7GqiP to 8yg2JR7UxPgyjkLrT35pCAtvJ5HfwsBMVLUzbqdsAvoM
+    without the guard, the same IOC sent twice in one transaction
+    sim at slot 477583088: FAILED at instruction 2 OrderReduceOnlyIncreaseExposure (Program log: OrderReduceOnlyIncreaseExposure: Reduce-only order would increase exposure (position: 0 base lots, order: 6879 base lots, order side: Bid))
+slot 477549133  done: the simulated post-state reads 0 lots, at or under what the order leaves; no second transaction
