@@ -33,6 +33,7 @@ use pao::executor::{
     Delegation, Executor, ReduceOnlyIoc, metadata_from_json, placeholder_builder, simulate,
     stand_in_builder, store_from_json, unsigned_transaction,
 };
+use pao::report;
 use pao::rpc::SolanaRpc;
 use phoenix_rise::ix::types::Side;
 use solana_pubkey::Pubkey;
@@ -261,7 +262,7 @@ async fn close(
                     );
                 }
             }
-            if let Some(fee) = builder_fee(&sim.events) {
+            if let Some(fee) = report::builder_fee(&sim.events) {
                 println!("  {fee}");
             }
             println!("  {} Phoenix events", sim.events.len());
@@ -311,7 +312,7 @@ async fn ratchet(
     let co = chain::account_data(&rpc, co_address)
         .await?
         .ok_or_else(|| anyhow::anyhow!("{trader_account} has no conditional-orders account"))?;
-    let live = live_stops(
+    let live = report::live_stops(
         &ConditionalOrders::try_from_account_bytes(&co)?,
         asset_id,
         side,
@@ -413,7 +414,7 @@ async fn ratchet(
         if sim.err.is_none()
             && let Some(Some(after)) = sim.accounts.first()
         {
-            let after = live_stops(
+            let after = report::live_stops(
                 &ConditionalOrders::try_from_account_bytes(after)?,
                 asset_id,
                 side,
@@ -422,32 +423,6 @@ async fn ratchet(
         }
     }
     Ok(())
-}
-
-/// Active orders on `asset_id` with a stop leg for `side` (less-than for a long, greater-than
-/// for a short), as (index, trigger ticks).
-fn live_stops(
-    orders: &phoenix_rise::accounts::conditional_orders::ConditionalOrders<'_>,
-    asset_id: u32,
-    side: pao::trailing::PositionSide,
-) -> Vec<(u8, u64)> {
-    orders
-        .iter()
-        .enumerate()
-        .filter_map(|(i, o)| {
-            let o = o.ok()?;
-            if o.asset_id() != asset_id {
-                return None;
-            }
-            let leg = match side {
-                pao::trailing::PositionSide::Long => o.less_trigger_order(),
-                pao::trailing::PositionSide::Short => o.greater_trigger_order(),
-            };
-            leg.is_active()
-                .then(|| (u8::try_from(i).ok(), leg.trigger_price().as_inner()))
-                .and_then(|(i, p)| Some((i?, p)))
-        })
-        .collect()
 }
 
 async fn replay(
@@ -495,7 +470,7 @@ async fn replay(
     let co = chain::account_data(&rpc, co_address)
         .await?
         .ok_or_else(|| anyhow::anyhow!("no conditional-orders account"))?;
-    let live = live_stops(
+    let live = report::live_stops(
         &ConditionalOrders::try_from_account_bytes(&co)?,
         asset_id,
         side,
@@ -629,7 +604,7 @@ async fn replay(
         let outcome = match (&sim.err, sim.accounts.first()) {
             (Some(e), _) => format!("FAILED {e}"),
             (None, Some(Some(after))) => {
-                let after = live_stops(
+                let after = report::live_stops(
                     &ConditionalOrders::try_from_account_bytes(after)?,
                     asset_id,
                     side,
@@ -650,7 +625,8 @@ async fn replay(
                     }
                     _ => None,
                 });
-                let fee = builder_fee(&sim.events).map_or(String::new(), |f| format!(", {f}"));
+                let fee =
+                    report::builder_fee(&sim.events).map_or(String::new(), |f| format!(", {f}"));
                 format!(
                     "ok, {:?} CU, {}{fee}",
                     sim.units_consumed,
@@ -702,7 +678,7 @@ async fn replay(
                 "slot {slot}  backstop: position re-read at {open} base lots, keeper hasn't filled; the engine closes {base_lots} lots reduce-only at mark {}\n    sim at slot {}: {}",
                 price(mark),
                 sim.slot,
-                fill_report(&sim, trader_account, asset_id)?
+                report::fill_report(&sim, trader_account, asset_id)?
             );
 
             // The race: the keeper's fill lands just before the backstop's close, both sized
@@ -731,7 +707,7 @@ async fn replay(
                 println!(
                     "    race at live mark {live}: the keeper fills {label} ({keeper_lots} lots), then the backstop's {base_lots} lots\n    sim at slot {}: {}",
                     sim.slot,
-                    fill_report(&sim, trader_account, asset_id)?
+                    report::fill_report(&sim, trader_account, asset_id)?
                 );
             }
         }
@@ -916,7 +892,7 @@ async fn cross(
                         "slot {slot}  close {base_lots} of {} lots reduce-only, limit {limit:.4}\n    sim at slot {}: {}",
                         read.1.unsigned_abs(),
                         sim.slot,
-                        fill_report(&sim, trader_account, target_id)?
+                        report::fill_report(&sim, trader_account, target_id)?
                     );
                     // What the engine's position guard protects against: the same IOC, same
                     // client order id, sent twice (a retry that didn't see the first land).
@@ -929,7 +905,7 @@ async fn cross(
                     println!(
                         "    without the guard, the same IOC sent twice in one transaction\n    sim at slot {}: {}",
                         dup.slot,
-                        fill_report(&dup, trader_account, target_id)?
+                        report::fill_report(&dup, trader_account, target_id)?
                     );
                     market.close_settled(&order.id, slot + 1);
                     next = match (&sim.err, sim.accounts.first()) {
@@ -954,7 +930,7 @@ async fn cross(
                         (None, Some(Some(after))) => format!(
                             "ok, {:?} CU, {target} stops after {:?}",
                             sim.units_consumed,
-                            live_stops(
+                            report::live_stops(
                                 &phoenix_rise::accounts::conditional_orders::ConditionalOrders::try_from_account_bytes(after)?,
                                 target_id,
                                 side,
@@ -1005,75 +981,4 @@ async fn cross(
 
 async fn mark_now(symbol: &str) -> anyhow::Result<f64> {
     mark(symbol, "live").await
-}
-
-/// Each of our trader's fills in `sim`, and the position the simulation left.
-fn fill_report(
-    sim: &pao::executor::Simulation,
-    trader_account: Pubkey,
-    asset_id: u32,
-) -> anyhow::Result<String> {
-    if let Some(e) = &sim.err {
-        let name = e["InstructionError"][1]["Custom"]
-            .as_u64()
-            .and_then(|c| {
-                let phoenix: Pubkey = "EtrnLzgbS7nMMy5fbD42kXiUzGg8XQzJ972Xtk1cjWih"
-                    .parse()
-                    .ok()?;
-                phoenix_rise::ix::diagnostics::decode_program_error(
-                    &phoenix,
-                    u32::try_from(c).ok()?,
-                )
-            })
-            .map_or(String::new(), |i| format!(" {}", i.name));
-        let detail = sim
-            .logs
-            .iter()
-            .find(|l| l.contains("Reduce-only") || l.contains("reduce only"))
-            .map_or(String::new(), |l| format!(" ({l})"));
-        return Ok(format!(
-            "FAILED at instruction {}{name}{detail}",
-            e["InstructionError"][0]
-        ));
-    }
-    let fills: Vec<String> = sim
-        .events
-        .iter()
-        .filter_map(|e| match e {
-            phoenix_rise::events::MarketEvent::TradeSummary(t)
-                if t.trader == trader_account.to_bytes() =>
-            {
-                Some(format!(
-                    "filled {} lots for {} quote lots",
-                    t.base_lots_filled.as_inner(),
-                    t.quote_lots_filled.as_inner()
-                ))
-            }
-            _ => None,
-        })
-        .collect();
-    let after = match sim.accounts.first() {
-        Some(Some(data)) => pao::chain::base_lots(data, u64::from(asset_id))?.to_string(),
-        _ => "unknown".into(),
-    };
-    let fee = builder_fee(&sim.events).map_or(String::new(), |f| format!(", {f}"));
-    Ok(format!(
-        "ok, {:?} CU, {} fill(s): [{}], position after {after}{fee}",
-        sim.units_consumed,
-        fills.len(),
-        fills.join("; ")
-    ))
-}
-
-/// Flight's builder fee: the collateral transfer from the trader to the builder's account.
-fn builder_fee(events: &[phoenix_rise::events::MarketEvent]) -> Option<String> {
-    events.iter().find_map(|e| match e {
-        phoenix_rise::events::MarketEvent::TraderCollateralTransferred(t) => Some(format!(
-            "builder fee {} quote lots from {} to {}",
-            t.amount.as_inner(),
-            Pubkey::new_from_array(t.src_trader),
-            Pubkey::new_from_array(t.dst_trader),
-        )),
-        _ => None,
-    })
 }

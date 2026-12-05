@@ -130,6 +130,7 @@ pub enum ConfigError {
     ZeroMinStep,
     /// The first stop would be at or past zero.
     StopUnderflow,
+    /// The first mark was 0 ticks: a price under one tick, not a mark.
     ZeroMark,
 }
 
