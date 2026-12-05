@@ -125,3 +125,52 @@ pub async fn run_trailing(
     }
     timeline
 }
+
+/// A cross-market firing from [`run_cross`], with the target market's last mark (ticks)
+/// before it, if one had arrived.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CrossFiring {
+    pub id: String,
+    pub step: crate::cross::Step,
+    pub target_mark: Option<u64>,
+}
+
+/// Arms `orders` and runs them over the marks until the source ends. `asset_id` maps a
+/// symbol to its market; `to_ticks` converts a symbol's mark to ticks. Repeated frames are
+/// skipped. Position reads and transactions are the caller's: this returns each firing.
+pub async fn run_cross(
+    events: &mut dyn EventSource<Event = MarkTick>,
+    orders: &[crate::cross::CrossOrder],
+    asset_id: impl Fn(&str) -> Option<u32>,
+    to_ticks: impl Fn(&str, f64) -> Option<u64>,
+) -> Result<Vec<CrossFiring>, crate::cross::ConfigError> {
+    let mut market = crate::cross::CrossMarket::default();
+    for order in orders {
+        market.arm(order.clone())?;
+    }
+    let mut last: BTreeMap<String, (u64, u32)> = BTreeMap::new();
+    let mut marks: BTreeMap<u32, u64> = BTreeMap::new();
+    let mut firings = Vec::new();
+    while let Some(tick) = events.next().await {
+        let at = (tick.slot, tick.slot_index);
+        if last.get(&tick.symbol).is_some_and(|prev| at <= *prev) {
+            continue;
+        }
+        last.insert(tick.symbol.clone(), at);
+        let Some(id) = asset_id(&tick.symbol) else {
+            continue;
+        };
+        if let Some(ticks) = to_ticks(&tick.symbol, tick.mark_price) {
+            marks.insert(id, ticks);
+        }
+        for (order_id, step) in market.on_mark(id, tick.slot, tick.mark_price) {
+            let target = market.order(&order_id).expect("armed").target;
+            firings.push(CrossFiring {
+                id: order_id,
+                step,
+                target_mark: marks.get(&target).copied(),
+            });
+        }
+    }
+    Ok(firings)
+}
