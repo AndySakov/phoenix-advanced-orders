@@ -861,7 +861,7 @@ async fn main() -> anyhow::Result<()> {
         demo.lots(position.unsigned_abs())
     );
     println!(
-        "{} {} (delegated by the owner: can trade, can't withdraw)",
+        "{} {} (delegated by the owner: can trade; withdrawals stay with the owner wallet)",
         s.key("signer  "),
         t.position_authority
     );

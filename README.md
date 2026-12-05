@@ -31,7 +31,7 @@ a minimum step and a rate limit per ratchet, never loosens. A stop that would al
 through the mark (after a rate-limited stretch) is not placed: the engine exits with a
 reduce-only IOC instead (`Breached`).
 
-**Keeper backstop.** After the stop crosses, the engine waits 20 slots (about 8s,
+**Keeper backstop.** After the stop crosses, the engine waits 20 slots (about 4-5 s,
 `--backstop-slots`), re-reads the position and closes whatever the keeper left with a
 reduce-only IOC sized to that read. A keeper fill that lands first makes the close smaller
 or refused, so it can't double up.
@@ -195,9 +195,29 @@ cargo run --release --bin register   # what registering our key as a 5 bps build
 
 ### Demo CLI
 
-*Lands in a later PR.* A demo binary that shows a position, the armed orders, each
-ratchet or trigger step and the simulated transaction result live, from a recording or the
-live feed.
+`pao demo` shows a real trader's position, the armed orders, each ratchet or trigger step
+and the simulated transaction for it, as it happens: from a recording paced by its
+arrival times, or from the live feed.
+
+```
+pao demo <trader> <SYMBOL> [--trail BPS] [--cross "REF below|above LEVEL close PCT|stop PRICE"]...
+         (--replay <file.det> [--speed N] | --live <secs>) [--stand-in-builder] [--backstop-slots N]
+```
+
+Recipe:
+
+```
+cargo build --release
+./target/release/marks record 240 data/marks/fresh.det SOL BTC
+./target/release/scout stops SOL        # a delegated long or short with a live native stop
+./target/release/pao demo <trader> SOL --trail 20 --cross "BTC above <level> close 50" \
+    --replay data/marks/fresh.det --speed 4 --stand-in-builder
+```
+
+Each simulation runs against the account and book as they are now, so record marks just
+before a demo: a replay of older marks prices its closes away from the book and shows "no
+fill". The shown position moves by the lots that filled. A saved run is in
+`data/shadow/demo-replay-EqnDH7-stand-in.txt`: 8 transactions, 0 failed, 1,150 lots to 0.
 
 ## Architecture
 

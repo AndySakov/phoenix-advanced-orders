@@ -288,7 +288,8 @@ when the keeper fires the stop. That needs a real fill on chain.
 
 After `Crossed` (the keeper should fire our native stop) or `Breached` (the engine exits at
 once), `trailing::Backstop` watches the position. On each fresh read at or after the due slot
-(default `DEFAULT_BACKSTOP_SLOTS` = 20, about 8s; `--backstop-slots N` in shadow) it returns
+(default `DEFAULT_BACKSTOP_SLOTS` = 20, about 4.3 s at the measured 215 ms slots;
+`--backstop-slots N` in shadow) it returns
 `Step::Backstop { base_lots }` sized to what is left. It then re-arms for another threshold
 in case that close doesn't fill. A flat read returns `Step::Closed`, and so does a read on
 the other side, because a long's backstop never buys. Every close is a reduce-only IOC.
@@ -431,8 +432,8 @@ Verified (mainnet simulation, `--stand-in-builder`, 2026-12-05):
 Findings:
 - **Slots are about 215 ms, not 400.** `sol-btc-600s.det` spans 2,786 slots in 598.5 s. So
   `DEFAULT_BACKSTOP_SLOTS` = 20 is about 4.3 s, not "about 8 s", and the trail's 25-slot rate
-  limit is about 5.4 s. Live, 20 slots took about 5 s. Follow-up: restate both in seconds,
-  or keep the slot counts and fix the comments.
+  limit is about 5.4 s. Live, 20 slots took about 5 s. The comment, README and the
+  backstop section now say 4.3 s; the value is unchanged until keeper timing is measured.
 - A replay simulates against today's book, so once the market moves away from the
   recording, closes don't fill (the 10-minute recording at 56.3-57.1 against a 55.6 book
   showed "no fill" on every close). Record fresh marks just before a demo.
@@ -492,7 +493,9 @@ every test reads fixtures from `data/`.
 - ~~Should `Crossed` trigger an engine-side backstop?~~ Yes (Temi); added, see "Keeper
   backstop".
 - How long Phoenix's keeper takes to fire a native stop on mainnet, to tune
-  `DEFAULT_BACKSTOP_SLOTS`.
+  `DEFAULT_BACKSTOP_SLOTS`. 20 slots is about 4.3 s; 8 s would be about 37.
+- Why some unfillable reduce-only IOCs on `EqnDH7Vg…` fail with `MarginInsufficient` or
+  `MarginInvalidStateChange` instead of returning no fill (see "Demo CLI").
 - ~~Whether `register_builder` needs a pre-existing trader account, and whether the
   no-referral path is open.~~ Resolved by simulation: it needs one, and registering one
   needs no referral (see "What registering a Flight builder needs").
