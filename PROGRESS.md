@@ -530,6 +530,58 @@ at-or-above order id sorting after `"\u{10FFFF}"` misses a fire at exactly its l
 timed sections with what is on screen) and a demo-video shot list (about 2 minutes: prep
 within 10 minutes of filming, nine shots with the exact commands, fallbacks, and what not
 to claim). Every claim in it is backed by a run in this file.
+## Session-aware exit (done)
+
+`session::SessionExit` flattens an equity-perp position `lead_minutes` before the market
+goes from `open` to `afterHours`, read from Phoenix's public
+`/v1/market/{symbol}/next-market-calendar-transition`. Phoenix has two calendar states only
+(`MarketCalendarStateView::{Open, AfterHours}`). On `us_equities_extended`, after hours is
+Friday 20:00 ET to Sunday 20:00 ET (plus holidays); overnight, pre-market, cash and
+post-market are all `open`. So the exit fires about once a week.
+
+- Pure state machine on unix milliseconds: fires once per transition from `lead` before it,
+  fires late on a stale `open` answer past the transition, does nothing after hours or with
+  no transition. The client order id is sha256(id ‖ transition time) truncated, so the same
+  transition gives the same id.
+- `shadow session <trader> <SYMBOL> <lead_minutes> [--rehearse]`. The live answer on
+  Saturday is "AfterHours now, Open at 2026-12-07 01:00 UTC": nothing to do. `--rehearse`
+  replaces it with "open, after hours in `lead_minutes`" and labels that in the output.
+
+Verified:
+- 7 unit tests on literal times (Friday 2026-12-11 20:00 ET is 1,797,037,200,000 ms) and the
+  saved endpoint answer `data/calendar/NVDA-next-transition.json`.
+- Mainnet simulation, `--rehearse`, 2026-12-05 03:45 UTC: NVDA long `dfY88Rfk…` 1,648 lots
+  and short `3MeqAq7R…` 67,967 lots both closed to 0 with the builder fee paid. Saved:
+  `data/shadow/session-{rehearse-long-dfY88R,rehearse-short-3MeqAq,live-calendar-dfY88R}*.txt`.
+
+Finding: Phoenix's equity books fill reduce-only closes while the calendar says
+`afterHours` (Saturday). The exit isn't about the book closing; it gets out before regular
+trading ends, when the price can gap.
+
+Not verified: a real open-to-after-hours transition (next: Friday 2026-12-11 20:00 ET); a
+close that doesn't fill is not retried (one flatten per transition); not wired into `pao demo`.
+
+## Where pao-build stopped (2026-12-05 07:00 EAT)
+
+Open PRs, merge in this order (each is stacked on the one before; #15 replaces #9, which
+GitHub closed when #8's branch was deleted):
+1. #15 slippage clamp (approved as #9)
+2. #10 `close_settled` monotonic (approved)
+3. #12 never loosen the trader's stop when arming
+4. #13 hold a cross firing until the target has a mark (approved)
+5. #14 refuse a trail that can never arm (approved)
+6. #16 session-aware exit (this section's previous one)
+
+Next:
+- `withdraw` should print the subaccount index, so "cross" and "isolated" in the table are
+  in the saved output (#7 review, non-blocking).
+- Re-record `data/shadow/demo-replay-EqnDH7-stand-in.txt`: it still shows the old "can't
+  withdraw" header line.
+- Before filming: record fresh marks within 10 minutes (`docs/submission.md`, Prep).
+- Follow-ups not planned: a failed `PlaceStop` in the demo isn't retried; the Backstop has
+  no in-flight guard; a session flatten that doesn't fill isn't retried; the session exit
+  isn't in `pao demo`.
+
 ## CI (done)
 
 `.github/workflows/ci.yml` runs `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`

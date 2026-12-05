@@ -1,0 +1,4 @@
+builder: stand-in E32qxm1PAH47vF3adQZR387PcSLseEYvuE9nPEy59pfJ (someone else's, public key only)
+NVDA calendar (Phoenix): AfterHours now, Open at 2026-12-07 01:00:00 UTC
+session exit: flatten 15 min before NVDA goes after hours; fires at never under this calendar
+now 2026-12-05 03:45:29 UTC: nothing to do
