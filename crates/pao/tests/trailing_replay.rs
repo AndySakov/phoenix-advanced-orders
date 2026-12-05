@@ -149,4 +149,6 @@ fn marks_convert_to_ticks_exactly() {
     assert_eq!(ticks("SOL", 56.07), 5607);
     assert_eq!(ticks("SOL", 57.07), 5707);
     assert_eq!(ticks("BTC", 45906.0), 45906);
+    // A sub-tick price is 0 ticks, not an error: `TrailingStop` has to ignore it.
+    assert_eq!(ticks("SOL", 0.004), 0);
 }

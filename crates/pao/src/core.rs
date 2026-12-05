@@ -149,38 +149,41 @@ impl<'a> Engine<'a> {
         self.stops[i].as_ref()
     }
 
-    /// Takes one mark and returns what it did, trailing stops first, in spec order.
+    /// Takes one mark and returns what it did, trailing stops first, in spec order. A frame
+    /// whose price isn't at least one tick (`to_ticks` gives `None` or 0) is dropped before
+    /// anything sees it.
     pub fn on_tick(&mut self, tick: &MarkTick) -> Vec<EngineStep> {
         use crate::trailing::TrailingStop;
+        let Some(mark) = (self.to_ticks)(&tick.symbol, tick.mark_price).filter(|&m| m > 0) else {
+            return Vec::new();
+        };
         let at = (tick.slot, tick.slot_index);
         if self.last.get(&tick.symbol).is_some_and(|prev| at <= *prev) {
             return Vec::new();
         }
         self.last.insert(tick.symbol.clone(), at);
         let mut out = Vec::new();
-        if let Some(mark) = (self.to_ticks)(&tick.symbol, tick.mark_price) {
-            self.marks.insert(tick.symbol.clone(), mark);
-            for (spec, stop) in self.specs.iter().zip(self.stops.iter_mut()) {
-                if spec.symbol != tick.symbol {
-                    continue;
-                }
-                let steps = match stop {
-                    Some(s) => s.on_mark(tick.slot, mark),
-                    None => match TrailingStop::arm(spec.config, tick.slot, mark) {
-                        Ok((s, step)) => {
-                            *stop = Some(s);
-                            vec![step]
-                        }
-                        Err(_) => continue,
-                    },
-                };
-                out.extend(steps.into_iter().map(|step| {
-                    EngineStep::Trail(TimelineEntry {
-                        id: spec.id.clone(),
-                        step,
-                    })
-                }));
+        self.marks.insert(tick.symbol.clone(), mark);
+        for (spec, stop) in self.specs.iter().zip(self.stops.iter_mut()) {
+            if spec.symbol != tick.symbol {
+                continue;
             }
+            let steps = match stop {
+                Some(s) => s.on_mark(tick.slot, mark),
+                None => match TrailingStop::arm(spec.config, tick.slot, mark) {
+                    Ok((s, step)) => {
+                        *stop = Some(s);
+                        vec![step]
+                    }
+                    Err(_) => continue,
+                },
+            };
+            out.extend(steps.into_iter().map(|step| {
+                EngineStep::Trail(TimelineEntry {
+                    id: spec.id.clone(),
+                    step,
+                })
+            }));
         }
         let Some(id) = (self.asset_id)(&tick.symbol) else {
             return out;

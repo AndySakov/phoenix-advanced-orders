@@ -482,6 +482,36 @@ subaccounts signed by a position authority (the plan's other "(verify)"), and na
 by a position authority (the account preference `DisablePositionAuthoritySwap` exists to
 turn those off).
 
+## Self-review fixes
+
+A fresh-context review of the engine (trailing, cross, core, executor, triggers::Book and
+the demo) wrote a failing probe for each suspected bug.
+
+- **A zero mark crossed a long trailing stop** (fixed). `price_to_ticks` turns a sub-tick
+  price (SOL 0.004) into 0 ticks, not an error. `on_mark(_, 0)` crossed a long (and the demo's
+  backstop would then close the whole position), moved a `Ticks` short's stop to 20, and
+  pinned a `Bps` short's best mark at 0 so it never ratcheted again. `Engine` also stored
+  the 0 as the target mark a cross order prices from (a cross `Stop` then read as breached
+  and closed the whole position, with a limit of 0), and a 0.004 BTC frame fired an
+  at-or-below cross order. Now `Engine::on_tick` drops a frame that isn't at least one tick
+  before anything sees it, and `TrailingStop` refuses (`arm`) or ignores (`on_mark`) a zero
+  mark as a second line. Regression tests in `trailing.rs` and `tests/engine_marks.rs`, all
+  failing before the fix.
+
+Queued (each its own PR):
+- Arming replaces the trader's live stop without comparing: `pao demo` and `shadow replay`
+  would loosen a tighter stop the trader already had (`shadow ratchet` checks). After #4.
+- A cross order whose reference fires before the target market has a mark is dropped:
+  the Book has moved it to firing and nothing re-offers it. After #4.
+- `Engine::new` doesn't validate trailing configs; `--trail 0` arms nothing, silently.
+- `NativeStop::with_slippage` panics on slippage over 10,000 bps or a short trigger near
+  `u64::MAX`.
+- `close_settled` can lower `fresh_from` if called with an older slot.
+
+Follow-ups, not planned: a failed `PlaceStop` in the demo isn't retried; the Backstop
+resends without an in-flight guard (Phoenix's reduce-only clamp makes it safe); an
+at-or-above order id sorting after `"\u{10FFFF}"` misses a fire at exactly its level.
+
 ## Submission doc (done)
 
 `docs/submission.md`: a pitch-video script (about 3 minutes, about 430 words of narration,
