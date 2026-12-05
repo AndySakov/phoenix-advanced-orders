@@ -62,7 +62,8 @@ pub enum Step {
 }
 
 /// Slots to wait after a crossing for Phoenix's keeper before the engine closes the
-/// position itself: about 8 seconds.
+/// position itself: about 4.3 seconds at the 215 ms slots measured on 2026-12-05 (2,786 slots
+/// in 598.5 s), about 5 s live.
 pub const DEFAULT_BACKSTOP_SLOTS: u64 = 20;
 
 /// Closes what the keeper hasn't, once a stop has crossed or been breached. Fed fresh
