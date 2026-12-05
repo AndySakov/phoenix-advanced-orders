@@ -1,0 +1,270 @@
+# Phoenix Advanced Orders
+
+Trailing stops and cross-market conditional orders for Phoenix perps, placed through Flight
+so each fill is built to earn a builder fee, and signed by a delegated key that can trade but
+not withdraw. Built for the Solana Foundation Perps & Prediction Markets hackathon.
+
+Everything here runs in **shadow mode**: the engine builds the exact transactions it would
+send and runs them through `simulateTransaction` against mainnet, against real traders'
+accounts and the live book. Nothing is ever sent. See [Safety](#safety).
+
+## The problem
+
+Phoenix already has market, limit, IOC, post-only, reduce-only, TP/SL on a position or a
+resting order, TWAP (the Flicker program) and scaled ladders (`PlaceMultiLimitOrderV2`).
+It has two gaps traders ask for:
+
+- **No trailing stop.** A conditional leg is a fixed `trigger_price` plus `execution_price`
+  (`phoenix-rise-accounts-0.17.0/src/conditional_orders.rs`). Nothing in the 0.17.0 crates
+  trails.
+- **No trigger on another market.** Each conditional order holds one `asset_id` and fires on
+  that market's own mark. "Close my SOL long if BTC drops below X" can't be expressed.
+
+## What it does
+
+**Trailing stop** (`crates/pao/src/trailing.rs`). The engine watches the mark and ratchets a
+*native* Phoenix position stop behind the high-water mark: cancel the old stop and place
+the new one, Flight-wrapped, in one transaction. Phoenix's keeper still executes the stop,
+so if our engine dies, the last stop stays live, and it shows in Phoenix's own positions
+table. Integer ticks, long and short, trail in bps or ticks, rounded away from the mark,
+a minimum step and a rate limit per ratchet, never loosens. A stop that would already be
+through the mark (after a rate-limited stretch) is not placed: the engine exits with a
+reduce-only IOC instead (`Breached`).
+
+**Keeper backstop.** After the stop crosses, the engine waits 20 slots (about 8s,
+`--backstop-slots`), re-reads the position and closes whatever the keeper left with a
+reduce-only IOC sized to that read. A keeper fill that lands first makes the close smaller
+or refused, so it can't double up.
+
+**Cross-market conditional** (`crates/pao/src/cross.rs`). One market's mark acts on a
+position in another: close a percentage with a Flight-wrapped reduce-only IOC, or place a
+native stop on the target (a full close if the stop is already through the target's mark).
+It fires exactly once per order through the vendored `triggers::Book`. The first position
+read after the firing fixes how much the action leaves. One close is out at a time: each
+waits for the previous one to settle, and is sized from a read taken at or after the slot it
+settled at, down to that fixed amount. So a retry after a partial fill, or a read taken
+while a close is still in flight, can't close more than asked.
+
+That guard matters: **Phoenix does not dedupe orders by `client_order_id`**. In simulation,
+the same 905-lot IOC with the same client order id, sent twice in one transaction, filled
+twice and left 1 lot of a 1,811-lot long. Reduce-only only stops a flip.
+
+Every firing is replayable: marks are recorded through OmniMarket's `det` runtime (vendored),
+and a recording replays to the same steps, slot for slot.
+
+## Delegated position authority
+
+Phoenix's `DelegateTrader` sets a trader account's `position_authority`. Only the owner
+wallet can set it, and setting it back to the wallet revokes it. The position authority can
+place and cancel orders, including conditional orders and Flight-wrapped orders. Phoenix's
+docs suggest exactly this pattern: an embedded wallet as position authority for one-click
+trading, with withdrawals kept on the user's wallet. 15,202 of 74,439 trader accounts on
+mainnet had a position authority other than the owner on 2026-12-05.
+
+Verified by simulation against real delegated traders:
+- the position authority can send a reduce-only market order, Flight-wrapped or not;
+- it can cancel and re-place conditional orders, on cross and isolated subaccounts;
+- a key the trader didn't delegate to gets `IncorrectAuthority` from Phoenix.
+
+**Not verified by us:** that the position authority can't withdraw. That comes from
+Phoenix's docs and the SDK (`WithdrawFunds`: "The trader's authority (wallet) - must
+sign"). We haven't simulated a withdraw signed by a position authority.
+
+## Business model: Flight builder fees
+
+Every placement goes through Flight's `proxy_instruction` with our builder code, at
+**5 bps**. Market orders pay the builder in the same transaction. Conditional fills (our
+ratcheted stops, when the keeper fires them) pay as a pending payment, sent T+1 and claimed
+by the builder. A ratchet itself earns nothing: only the stop's final fill does. A trailing
+stop keeps a position under a Flight-routed stop until it exits, and the cross-market close
+is a market order that pays directly.
+
+Measured in simulation with a registered builder's public key standing in for ours: closing
+1,811 SOL lots for 1,042,411,600 quote lots with a Phoenix fee of 328,360 paid the builder
+521,041 quote lots, which is `floor(0.0005 × (1,042,411,600 − 328,360))`. The fee is
+5 bps of proceeds after Phoenix's fee, not of gross notional.
+
+**Our builder is not registered.** Registering is one on-chain transaction, simulated end to
+end with `cargo run --release --bin register`: fund the builder key with about 0.0102 SOL,
+then send `register_trader` (1 position) and `register_builder` (fee 5 bps) in one
+transaction. In the simulated control case the authority paid 10,124,360 lamports: two
+accounts' rent plus the signature fee. Details and the full
+case table are in `PROGRESS.md`.
+
+## Signing: production design and the demo key
+
+Production (designed, not built):
+
+```
+User wallet (Phantom), signs once:
+  DelegateTrader(trader_account -> app key)
+  UpdateTraderPreferenceBits(DisablePositionAuthoritySwap)
+        |
+        v
+Per-user app key = Privy server wallet, holds 0 SOL, policy attached
+        | signs only: Flight proxy_instruction (order placement)
+        |             Phoenix cancels / create_conditional_orders_account
+        v
+App fee-payer key (ours, a little SOL) pays tx fees and conditional-account rent
+```
+
+- One Privy wallet per user, so a compromise reaches one user.
+- A Privy policy (default deny) allows only Compute Budget, Flight's plain
+  `proxy_instruction` and Phoenix cancels, matched by program id and Anchor discriminator.
+  It runs in Privy's enclave, so it holds even against our own server.
+- A separate fee payer, so the delegate key holds no SOL.
+- `DisablePositionAuthoritySwap` stops the delegate converting the user's SOL collateral.
+
+What the policy can't enforce: anything inside the Flight-wrapped order (market, side,
+size, price limit, reduce-only). A compromised server could still trade badly. Mitigations:
+per-user keys, an engine that only sends reduce-only orders (both order types only reduce),
+optionally delegating only a capped isolated subaccount, and one-transaction revoke by the
+user.
+
+The demo uses a **local keypair** as the delegate (`keys/delegate.json`, git-ignored,
+generated on first use, holds nothing, never signs). Shadow runs sign as the real traders'
+own position authorities, with signature checks off in simulation.
+
+## How to run
+
+Rust 1.98.1. No keys or accounts needed. Network commands use public mainnet RPC; set `RPC`
+to use another endpoint.
+
+```sh
+cargo build --release
+cargo test            # offline: every test reads fixtures in data/
+```
+
+The binaries are `marks`, `scout`, `shadow` and `register`: run each as
+`cargo run --release --bin <name> -- <args>` from the repo root (they read `data/`).
+
+**Marks**
+
+```sh
+marks record <seconds> <out.det> [SYMBOL...]   # record Phoenix's live mark prices
+marks replay <file.det>                        # replay a recording through the same core
+marks dump <file.det>                          # print every record
+```
+
+Recordings in `data/marks/`: `sol-btc-60s.det` and `sol-btc-600s.det` (10 minutes, SOL
+56.32 up to 57.07 and back to 56.43).
+
+**Scout** (read-only)
+
+```sh
+scout exchange [dir]             # save /v1/exchange and the snapshot (default data/exchange)
+scout traders <SYMBOL> [max]     # delegated traders holding a position in SYMBOL
+scout stops <SYMBOL> [max]       # those traders' active native conditional orders
+scout builders                   # registered Flight builders
+```
+
+**Shadow** (simulate against real traders; nothing is signed or sent)
+
+```sh
+shadow close   <trader_account> <SYMBOL> <mark|live> [percent]
+shadow ratchet <trader_account> <SYMBOL> <trail_bps> <mark|live>
+shadow replay  <trader_account> <SYMBOL> <recording.det> <trail_bps> [--backstop-slots N]
+shadow cross   <trader_account> <TARGET> <REF> <below|above> <level> <recording.det> <close PCT | stop PRICE>
+```
+
+- `close`: the reduce-only IOC that closes `percent` of the position, simulated unwrapped
+  and Flight-wrapped, signed by the real position authority and by our local delegate.
+- `ratchet`: arm a trailing stop at the mark and replace the trader's live native stop with
+  it, then decode the conditional-orders account as the simulation left it.
+- `replay`: a trailing stop over recorded marks, simulating each step's transaction, then
+  the keeper backstop.
+- `cross`: a cross-market order over recorded marks; at the firing it reads the trader's
+  target position and simulates the action, then feeds the simulated post-state back in.
+
+Add `--stand-in-builder` to any shadow command to name a registered builder's public key
+instead of our unregistered placeholder, so the simulation runs the whole Flight path.
+Without it, Flight refuses the placement (`InvalidAccountData`), as it should.
+
+Examples (traders and positions change; saved outputs are in `data/shadow/`):
+
+```sh
+cargo run --release --bin shadow -- replay EZZecoTQipPxYw6Ub2dN2G74oa6pgkNAzYZK75isqhCq SOL data/marks/sol-btc-600s.det 80 --stand-in-builder
+cargo run --release --bin shadow -- cross EZZecoTQipPxYw6Ub2dN2G74oa6pgkNAzYZK75isqhCq SOL BTC below 45700 data/marks/sol-btc-600s.det close 50 --stand-in-builder
+```
+
+**Register** (simulation only)
+
+```sh
+cargo run --release --bin register   # what registering our key as a 5 bps builder needs
+```
+
+### Demo CLI
+
+*Lands in a later PR.* A demo binary that shows a position, the armed orders, each
+ratchet or trigger step and the simulated transaction result live, from a recording or the
+live feed.
+
+## Architecture
+
+```
+Phoenix WS mark feed --> det record / replay --> engine core (one task)
+                                                  | TrailingStop, Backstop
+                                                  | CrossMarket (triggers::Book)
+                                                  v
+                                            steps (Armed, Ratcheted, Crossed, Fired, Close, ...)
+                                                  v
+                                      executor: PhoenixTxBuilder instruction
+                                                  -> Flight proxy_instruction wrap
+                                                  -> simulateTransaction (sigVerify off)
+                                                  v
+                                      fills, fees and post-state decoded from the simulation
+```
+
+| Crate | What |
+|---|---|
+| `crates/pao` | Mark feed, core, trailing stop, backstop, cross-market, executor, binaries |
+| `crates/triggers` | Trigger book, vendored from OmniMarket with the key swapped to Phoenix asset ids |
+| `crates/det` | Deterministic record and replay runtime, vendored from OmniMarket |
+| `crates/types` | Value types for `det`, vendored from OmniMarket |
+
+Pinned to `phoenix-rise = "=0.17.0"`. CI runs fmt, clippy and tests on every PR.
+
+## Verified and not verified
+
+Verified (tests, or simulations against mainnet on 2026-12-05):
+- Trailing stop: unit tests on literal prices, and a replay test that pins the full timeline
+  of three stops over the 10-minute recording. A 0.80% trail on SOL ratcheted 5 times to a
+  stop above its arming mark.
+- Ratchet (cancel + Flight-wrapped place) by a real position authority: succeeds for a long
+  and an isolated short, and the post-state stop matches the engine's.
+- Flight-wrapped reduce-only close by a real position authority: fills, builder fee paid
+  directly, 5 bps of proceeds after Phoenix's fee.
+- Keeper backstop: re-reads and closes what is left; if the keeper filled everything first,
+  Phoenix refuses the close (`OrderReduceOnlyIncreaseExposure`); if it filled half, the
+  close is clamped and the position isn't flipped.
+- Cross-market: unit tests and a replay test (BTC ≥ 46,050 fires at slot 477549131, BTC ≤
+  45,700 at 477551056, a 45,600 order never fires). In simulation: close 50% of a 1,811-lot
+  SOL long sold 905 lots with the builder fee paid; a stop at 57.00 lands next to a short's
+  own stop; a stop already through the mark closes all 6,879 lots instead.
+- Phoenix does not dedupe by `client_order_id` (see above).
+- Registering a builder: everything up to the funded send, by simulation.
+- Recordings replay to their recorded summaries exactly.
+
+Not verified:
+- That a position authority can't withdraw (from docs and SDK only).
+- That Phoenix's keeper fires a stop placed by a position authority like an owner-placed one.
+  Simulations prove placement, not execution.
+- Flight's pending-fee path for conditional fills, and that it pays when the keeper fires.
+- Real keeper timing on mainnet. 20 slots for the backstop is a guess.
+- Fills simulate against the book at simulation time, not at the recorded moment.
+- Phoenix's limit on active conditional orders per market.
+- Transaction size headroom with a priority-fee instruction (the Flight-wrapped ratchet is
+  935 bytes of 1,232 without one).
+- Whether Privy's policy engine accepts a hand-written IDL for Flight's unprefixed inner
+  instruction. The Privy design is not built.
+- Anything live: no transaction has been sent.
+
+## Safety
+
+- Shadow mode only. `SolanaRpc::call` refuses `sendTransaction`, and there is no send path.
+- No wallet is funded, imported or created with real value. The local delegate key is
+  git-ignored and holds nothing.
+- The stand-in builder (`E32qxm1PAH47vF3adQZR387PcSLseEYvuE9nPEy59pfJ`) is someone else's
+  registered builder, used only as a public key in simulations. We never sign for it.
+- Real traders appear only as public accounts read from chain; their position authorities
+  "sign" only in simulation with signature checks off.
