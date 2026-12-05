@@ -19,6 +19,7 @@ fn specs() -> Vec<TrailingSpec> {
                 min_step: 2,
                 min_interval_slots: 25,
             },
+            live_stop: None,
         },
         TrailingSpec {
             id: "sol-long-wide".into(),
@@ -29,6 +30,7 @@ fn specs() -> Vec<TrailingSpec> {
                 min_step: 5,
                 min_interval_slots: 25,
             },
+            live_stop: None,
         },
         TrailingSpec {
             id: "btc-short".into(),
@@ -39,11 +41,16 @@ fn specs() -> Vec<TrailingSpec> {
                 min_step: 5,
                 min_interval_slots: 25,
             },
+            live_stop: None,
         },
     ]
 }
 
 fn replay_timeline() -> Vec<TimelineEntry> {
+    replay_specs(&specs())
+}
+
+fn replay_specs(specs: &[TrailingSpec]) -> Vec<TimelineEntry> {
     let metadata =
         metadata_from_json(&std::fs::read(format!("{ROOT}/data/exchange/exchange.json")).unwrap())
             .unwrap();
@@ -58,10 +65,9 @@ fn replay_timeline() -> Vec<TimelineEntry> {
     let replay = det::Replay::new(det::file::decode_log_file(&file).unwrap());
     replay.config().unwrap();
     let mut events = replay.events::<MarkTick>();
-    let specs = specs();
     replay
         .clone()
-        .run(async { run_trailing(&mut events, &specs, to_ticks).await })
+        .run(async { run_trailing(&mut events, specs, to_ticks).await })
 }
 
 fn render(t: &[TimelineEntry]) -> Vec<String> {
@@ -130,6 +136,28 @@ fn the_wide_trail_locks_in_a_stop_above_its_arming_mark() {
         .filter(|s| matches!(s, Step::Ratcheted { .. }))
         .count();
     assert_eq!(ratchets, 5);
+}
+
+/// A 0.30% trail at the first mark (56.32) would stop at 56.15; the trader's own stop at
+/// 56.20 is tighter, so it stays, and the trail only ever moves up from it. At slot 477548665
+/// it wants 56.21, under the 2-tick minimum step past 56.20, so nothing happens there.
+#[test]
+fn a_trail_over_a_tighter_live_stop_never_places_below_it() {
+    let mut spec = specs().remove(0);
+    spec.live_stop = Some(5620);
+    let timeline = replay_specs(&[spec]);
+    assert_eq!(
+        render(&timeline)[..3],
+        [
+            "sol-long KeptLive { slot: 477548661, mark: 5632, stop: 5620 }",
+            "sol-long RateLimited { slot: 477548666, wanted: 5624 }",
+            "sol-long Ratcheted { slot: 477548686, from: 5620, to: 5624 }",
+        ]
+    );
+    assert!(!timeline.iter().any(|e| matches!(
+        e.step,
+        Step::Armed { .. } | Step::Ratcheted { to: ..5620, .. }
+    )));
 }
 
 #[test]

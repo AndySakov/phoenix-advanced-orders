@@ -43,6 +43,9 @@ pub enum Phase {
 pub enum Step {
     /// The first mark: place the native stop at `stop`.
     Armed { slot: u64, mark: u64, stop: u64 },
+    /// The first mark, but the trader's live stop at `stop` is already at least as tight as
+    /// the trail's: it stays (nothing to place) and the trail ratchets from it.
+    KeptLive { slot: u64, mark: u64, stop: u64 },
     /// A better high-water mark.
     NewHigh { slot: u64, high: u64 },
     /// Replace the native stop at `from` with one at `to` (cancel + place).
@@ -160,6 +163,34 @@ impl TrailingStop {
             limited: false,
         };
         Ok((trailing, Step::Armed { slot, mark, stop }))
+    }
+
+    /// [`TrailingStop::arm`] over the trader's live stop at `live` ticks, which it never
+    /// loosens: if `live` is at least as tight as the trail's first stop, the trail starts
+    /// from it.
+    pub fn arm_over(
+        config: TrailConfig,
+        slot: u64,
+        mark: u64,
+        live: u64,
+    ) -> Result<(Self, Step), ConfigError> {
+        let (mut trailing, step) = Self::arm(config, slot, mark)?;
+        let tighter = match config.side {
+            PositionSide::Long => live >= trailing.stop,
+            PositionSide::Short => live <= trailing.stop,
+        };
+        if !tighter {
+            return Ok((trailing, step));
+        }
+        trailing.stop = live;
+        Ok((
+            trailing,
+            Step::KeptLive {
+                slot,
+                mark,
+                stop: live,
+            },
+        ))
     }
 
     pub fn phase(&self) -> Phase {
@@ -637,6 +668,80 @@ mod tests {
         assert_eq!(
             TrailingStop::arm(short(Trail::Ticks(20)), 0, 0).unwrap_err(),
             ConfigError::ZeroMark
+        );
+    }
+
+    #[test]
+    fn arming_over_a_tighter_live_stop_keeps_it_and_trails_from_it() {
+        // 0.80% under 5600 is 5555; the trader's own stop at 5590 is tighter.
+        let (mut t, step) = TrailingStop::arm_over(long(Trail::Bps(80)), 0, 5600, 5590).unwrap();
+        assert_eq!(
+            step,
+            Step::KeptLive {
+                slot: 0,
+                mark: 5600,
+                stop: 5590
+            }
+        );
+        assert_eq!(
+            t.on_mark(1, 5620),
+            vec![Step::NewHigh {
+                slot: 1,
+                high: 5620
+            }]
+        );
+        // 0.80% under 5640 is 5594: past 5590, so it ratchets from the trader's stop.
+        assert_eq!(
+            t.on_mark(2, 5640),
+            vec![
+                Step::NewHigh {
+                    slot: 2,
+                    high: 5640
+                },
+                Step::Ratcheted {
+                    slot: 2,
+                    from: 5590,
+                    to: 5594
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn arming_over_a_looser_live_stop_places_the_trail() {
+        assert_eq!(
+            TrailingStop::arm_over(long(Trail::Bps(80)), 0, 5600, 5500)
+                .unwrap()
+                .1,
+            Step::Armed {
+                slot: 0,
+                mark: 5600,
+                stop: 5555
+            }
+        );
+        assert_eq!(
+            TrailingStop::arm_over(short(Trail::Bps(80)), 0, 5600, 5700)
+                .unwrap()
+                .1,
+            Step::Armed {
+                slot: 0,
+                mark: 5600,
+                stop: 5645
+            }
+        );
+    }
+
+    #[test]
+    fn a_short_keeps_a_lower_live_stop() {
+        assert_eq!(
+            TrailingStop::arm_over(short(Trail::Bps(80)), 0, 5600, 5620)
+                .unwrap()
+                .1,
+            Step::KeptLive {
+                slot: 0,
+                mark: 5600,
+                stop: 5620
+            }
         );
     }
 }
