@@ -5,8 +5,11 @@
 //! The reference side is a [`triggers::Book`], so an order fires exactly once and each firing
 //! has a stable id that becomes the order's `client_order_id`. The target side is driven by
 //! position reads: the first read after a firing fixes how much of the position the action
-//! leaves, and every read after closes only what is above that. A retry, a duplicate or a
-//! fill that lands late can't close more than asked, and a long's close never buys.
+//! leaves, and every read after closes only what is above that. One close is out at a time:
+//! reads are ignored until the caller settles it ([`CrossMarket::close_settled`]), and so are
+//! reads older than the slot it settled at. So a retry after a partial fill, or a read taken
+//! while a close is in flight, can't close more than asked, and a long's close never buys.
+//! Lots the trader adds after the firing are closed too, down to the same `leave`.
 
 use std::collections::BTreeMap;
 
@@ -87,9 +90,12 @@ pub enum Step {
 enum Progress {
     /// Fired; no position read yet.
     Fired,
-    /// Closing until the position is at or under `leave` base lots.
+    /// Closing until the position is at or under `leave` base lots. While a close is `sent`,
+    /// reads are ignored; after it settles, so are reads from before `fresh_from`.
     Closing {
         leave: u64,
+        sent: bool,
+        fresh_from: u64,
     },
     /// The stop transaction is out.
     Placing {
@@ -184,8 +190,9 @@ impl CrossMarket {
     }
 
     /// Takes the target position (signed base lots) and its mark (ticks), read at `slot`,
-    /// for a fired order. `None` if the order hasn't fired, is done, or has a stop
-    /// transaction out (see [`CrossMarket::stop_placed`]).
+    /// for a fired order. `None` if the order hasn't fired or is done, if a close or stop
+    /// transaction is out (see [`CrossMarket::close_settled`] and
+    /// [`CrossMarket::stop_placed`]), or if the read is older than the last settled close.
     pub fn on_position(
         &mut self,
         id: &str,
@@ -230,14 +237,27 @@ impl CrossMarket {
                     0
                 }
             };
-            *at = Progress::Closing { leave };
+            *at = Progress::Closing {
+                leave,
+                sent: false,
+                fresh_from: 0,
+            };
         }
         match *at {
-            Progress::Closing { leave } if open > leave => steps.push(Step::Close {
-                slot,
-                base_lots: open - leave,
-                client_order_id,
-            }),
+            Progress::Closing { sent: true, .. } => return None,
+            Progress::Closing { fresh_from, .. } if slot < fresh_from => return None,
+            Progress::Closing { leave, .. } if open > leave => {
+                *at = Progress::Closing {
+                    leave,
+                    sent: true,
+                    fresh_from: slot,
+                };
+                steps.push(Step::Close {
+                    slot,
+                    base_lots: open - leave,
+                    client_order_id,
+                });
+            }
             Progress::Closing { .. } => {
                 *at = Progress::Done;
                 self.book.set_state(id, State::Filled);
@@ -246,6 +266,22 @@ impl CrossMarket {
             Progress::Fired | Progress::Placing { .. } | Progress::Done => return None,
         }
         Some(steps)
+    }
+
+    /// The close transaction for `id` finished at `slot`, filled or not. The next read at or
+    /// after `slot` sizes any retry from what is left.
+    pub fn close_settled(&mut self, id: &str, slot: u64) {
+        if let Some((_, Some((_, at)))) = self.orders.get_mut(id)
+            && let Progress::Closing {
+                leave, sent: true, ..
+            } = *at
+        {
+            *at = Progress::Closing {
+                leave,
+                sent: false,
+                fresh_from: slot,
+            };
+        }
     }
 
     /// The stop transaction for `id` landed (`true`) or failed (`false`, so the next
@@ -339,8 +375,66 @@ mod tests {
     fn the_client_order_id_is_the_first_16_bytes_of_the_firing_id() {
         let mut m = armed(close_sol_if_btc_below(45_700.0, 100));
         let id = fired_id(&m.on_mark(BTC, 12, 45_000.0));
-        let firing = triggers::firing_id("btc-sol", 1);
-        assert_eq!(id, u128::from_le_bytes(firing[..16].try_into().unwrap()));
+        // Python: int.from_bytes(sha256(b"btc-sol" + (1).to_bytes(8, "little")).digest()[:16],
+        // "little").
+        assert_eq!(id, 223_535_896_513_229_444_500_998_065_776_825_528_818);
+    }
+
+    #[test]
+    fn a_read_while_a_close_is_out_sends_nothing() {
+        let mut m = armed(close_sol_if_btc_below(45_700.0, 50));
+        m.on_mark(BTC, 12, 45_650.0);
+        assert!(matches!(
+            m.on_position("btc-sol", 13, 1_811, 5_580).unwrap()[..],
+            [Step::Close { base_lots: 905, .. }]
+        ));
+        // The first IOC hasn't landed, so the position still reads 1,811. A second close of
+        // 905 would fill too (Phoenix doesn't dedupe client order ids) and leave 1 lot.
+        assert_eq!(m.on_position("btc-sol", 14, 1_811, 5_580), None);
+        assert_eq!(m.on_position("btc-sol", 15, 1_811, 5_580), None);
+    }
+
+    #[test]
+    fn a_read_older_than_the_settled_close_is_ignored() {
+        let mut m = armed(close_sol_if_btc_below(45_700.0, 50));
+        m.on_mark(BTC, 12, 45_650.0);
+        m.on_position("btc-sol", 13, 1_811, 5_580);
+        m.close_settled("btc-sol", 20);
+        // A lagging RPC answers from before the close landed.
+        assert_eq!(m.on_position("btc-sol", 19, 1_811, 5_580), None);
+        assert_eq!(
+            m.on_position("btc-sol", 20, 906, 5_580),
+            Some(vec![Step::Done { slot: 20 }])
+        );
+    }
+
+    #[test]
+    fn a_close_that_didnt_fill_is_retried_after_it_settles() {
+        let mut m = armed(close_sol_if_btc_below(45_700.0, 100));
+        let id = fired_id(&m.on_mark(BTC, 12, 45_650.0));
+        m.on_position("btc-sol", 13, 1_811, 5_580);
+        m.close_settled("btc-sol", 14);
+        assert_eq!(
+            m.on_position("btc-sol", 14, 1_811, 5_580),
+            Some(vec![Step::Close {
+                slot: 14,
+                base_lots: 1_811,
+                client_order_id: id
+            }])
+        );
+    }
+
+    #[test]
+    fn lots_added_after_the_firing_are_closed_down_to_the_same_leave() {
+        let mut m = armed(close_sol_if_btc_below(45_700.0, 50));
+        m.on_mark(BTC, 12, 45_650.0);
+        m.on_position("btc-sol", 13, 1_000, 5_580);
+        m.close_settled("btc-sol", 14);
+        // Half of 1,000 leaves 500. The close filled, then the trader bought 300 more.
+        assert!(matches!(
+            m.on_position("btc-sol", 14, 800, 5_580).unwrap()[..],
+            [Step::Close { base_lots: 300, .. }]
+        ));
     }
 
     #[test]
@@ -366,6 +460,7 @@ mod tests {
                 client_order_id: id
             }])
         );
+        m.close_settled("btc-sol", 20);
         assert_eq!(
             m.on_position("btc-sol", 20, 0, 5_580),
             Some(vec![Step::Done { slot: 20 }])
@@ -388,6 +483,7 @@ mod tests {
             }])
         );
         // The IOC filled 600 of the 905: the retry asks for 305, not half of 1,211.
+        m.close_settled("btc-sol", 14);
         assert_eq!(
             m.on_position("btc-sol", 14, 1_211, 5_580),
             Some(vec![Step::Close {
@@ -396,6 +492,7 @@ mod tests {
                 client_order_id: id
             }])
         );
+        m.close_settled("btc-sol", 15);
         assert_eq!(
             m.on_position("btc-sol", 15, 906, 5_580),
             Some(vec![Step::Done { slot: 15 }])
@@ -407,6 +504,7 @@ mod tests {
         let mut m = armed(close_sol_if_btc_below(45_700.0, 50));
         m.on_mark(BTC, 12, 45_650.0);
         m.on_position("btc-sol", 13, 1_000, 5_580);
+        m.close_settled("btc-sol", 14);
         // Someone else closed more than our share before our read: we're done, not buying.
         assert_eq!(
             m.on_position("btc-sol", 14, 100, 5_580),

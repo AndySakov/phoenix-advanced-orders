@@ -931,6 +931,7 @@ async fn cross(
                         dup.slot,
                         fill_report(&dup, trader_account, target_id)?
                     );
+                    market.close_settled(&order.id, slot + 1);
                     next = match (&sim.err, sim.accounts.first()) {
                         (None, Some(Some(after))) => {
                             Some((slot + 1, chain::base_lots(after, u64::from(target_id))?))

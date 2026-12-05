@@ -138,6 +138,9 @@ fn the_dip_firing_closes_half_the_sol_long() {
         panic!("no step");
     };
     assert!(matches!(steps[..], [Step::Close { base_lots: 905, .. }]));
+    // A read before the IOC settles sends nothing; the one after finishes the order.
+    assert_eq!(market.on_position(id, 477_551_058, 1_811, 5_686), None);
+    market.close_settled(id, 477_551_060);
     assert_eq!(
         market.on_position(id, 477_551_060, 906, 5_686),
         Some(vec![Step::Done { slot: 477_551_060 }])

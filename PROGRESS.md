@@ -333,9 +333,12 @@ Works (`crates/pao/src/cross.rs`):
   bytes, little-endian), stable across replays.
 - The target side is driven by position reads. The first read after a firing fixes how much
   the action leaves (`open - floor(open × pct / 100)`, at least one lot closed). Every read
-  after closes only what is above that, so a retry after a partial fill, a duplicate read or
-  someone else's fill can't close more than asked. A flat or flipped target at firing is
-  left alone (`Flat`): a long's close never buys.
+  after closes only what is above that. One close is out at a time: reads return nothing
+  until the caller calls `close_settled(id, slot)`, and reads older than that slot are
+  ignored. So a retry after a partial fill, a read taken while a close is in flight, or a
+  lagging RPC read can't close more than asked. A flat or flipped target at firing is left
+  alone (`Flat`): a long's close never buys. Lots the trader adds after the firing are
+  closed too, down to the same `leave`.
 - A stop that is already at or through the target's mark would fire at once, so the order
   closes the whole position instead (`Breached`, then `Close`), as the trailing stop does.
 - A stop transaction that fails is placed again on the next read; one that lands is `Done`.
@@ -346,11 +349,16 @@ Works (`crates/pao/src/cross.rs`):
   simulates the action. The simulated post-state goes back in as the next read.
 
 Verified:
-- 14 unit tests on literal prices and lots: fires once at the level and never on the target's
-  mark, the client order id is the firing id, above/below, full and partial closes, a retry
-  closes only the rest (50% of 1,811 is 905; after a 600-lot fill the retry asks for 305),
-  done when flat, flat or flipped targets left alone, shorts, one-lot minimum, stop placed /
-  failed and placed again / landed, a stop through the mark closes instead, bad configs.
+- 17 unit tests on literal prices and lots: fires once at the level and never on the target's
+  mark, the client order id is the firing id (a literal computed in Python), above/below,
+  full and partial closes, a retry closes only the rest (50% of 1,811 is 905; after a
+  600-lot fill the retry asks for 305), a read while a close is out sends nothing, a read
+  older than the settled close is ignored, an unfilled close is retried, added lots are
+  closed down to `leave`, done when flat, flat or flipped targets left alone, shorts,
+  one-lot minimum, stop placed / failed and placed again / landed, a stop through the mark
+  closes instead, bad configs.
+- `a_read_while_a_close_is_out_sends_nothing` failed on 79e006a (a second `Close { 905 }`
+  with the first still in flight; watchdog's finding) and passes now.
 - Replay test over `sol-btc-600s.det` (`tests/cross_replay.rs`), checked by hand against
   `marks dump`: BTC ≥ 46,050 fires at slot 477549131 (46,061; SOL 56.26), BTC ≤ 45,700
   fires at slot 477551056 (45,696; SOL 56.61), BTC ≤ 45,600 never fires (low 45,624). Two
@@ -369,8 +377,9 @@ Saved: `data/shadow/cross-{close-half-long-EZZeco,stop-short-GaGxr2,breached-sho
 
 **Phoenix does not dedupe by `client_order_id`.** The same 905-lot IOC, same client order
 id, sent twice in one transaction filled twice: 1,810 lots sold, position after 1 (the
-`EZZecoTQ…` run prints it). Reduce-only only stops a flip. So the engine's position-based
-`leave` is the guard against a double close; the firing id in `client_order_id` is for
+`EZZecoTQ…` run prints it). Reduce-only only stops a flip. So the engine is the guard
+against a double close: one close in flight at a time, sized from a read taken after the
+last one settled, down to the fixed `leave`. The firing id in `client_order_id` is for
 tracing fills back to a firing, not for dedupe.
 
 Not verified:
