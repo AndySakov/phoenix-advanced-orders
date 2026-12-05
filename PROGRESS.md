@@ -516,6 +516,12 @@ Follow-ups, not planned: a failed `PlaceStop` in the demo isn't retried; the Bac
 resends without an in-flight guard (Phoenix's reduce-only clamp makes it safe); an
 at-or-above order id sorting after `"\u{10FFFF}"` misses a fire at exactly its level.
 
+## Submission doc (done)
+
+`docs/submission.md`: a pitch-video script (about 3 minutes, about 430 words of narration,
+timed sections with what is on screen) and a demo-video shot list (about 2 minutes: prep
+within 10 minutes of filming, nine shots with the exact commands, fallbacks, and what not
+to claim). Every claim in it is backed by a run in this file.
 ## CI (done)
 
 `.github/workflows/ci.yml` runs `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`
