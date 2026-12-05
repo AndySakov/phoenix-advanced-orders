@@ -386,6 +386,74 @@ tracing fills back to a firing, not for dedupe.
 Not verified:
 - The fills simulate against today's book, not the book at the recorded firing.
 
+## Demo CLI (done)
+
+```
+pao demo <trader_account> <SYMBOL> [--trail BPS] [--cross "REF below|above LEVEL close PCT|stop PRICE"]...
+         (--replay <recording.det> [--speed N] | --live <secs>) [--stand-in-builder] [--backstop-slots N]
+```
+
+Works (`crates/pao/src/bin/pao.rs`):
+- A header with the trader's position, its position authority (the signer), the builder,
+  the trader's live native stop and the armed orders. Then one line per engine step, each
+  followed by its simulated transaction: ratchets show the stop as the simulation left it
+  on chain; closes show lots, average price, USDC, Phoenix's fee and the Flight builder fee.
+  A status line shows the marks, the high-water mark, the live stop and the position. Colors
+  and the status line only on a terminal (`NO_COLOR` turns them off), so piped output is a
+  clean log.
+- Marks from a recording, paced by recorded arrival time (`--speed`, default 8x), or from
+  the live WebSocket. The trail ratchets the trader's live native stop (a trader without one
+  is refused, with a pointer to `scout stops`). Cross orders target the shown position.
+- Each simulation runs against the account as it is on chain, so the demo moves the shown
+  position by the lots that filled; later steps size from it. Nothing is sent.
+- The backstop prices each close at the latest mark, not the crossing mark, so a retry
+  follows the market. Retries with the same outcome are folded into a count.
+- `core::Engine`: the mark-driven half of the engine (trailing stops and cross orders, one
+  mark at a time, repeated frames skipped). `run_trailing` and `run_cross` now drive it, so
+  the existing replay tests cover the loop the demo runs; they pass unchanged.
+- `report.rs`: `live_stops`, `fill_report` and `builder_fee` moved out of the shadow binary
+  for both binaries to share.
+- `data/marks/sol-btc-240s-demo.det`: 4 minutes recorded 2026-12-05 04:34-04:38 EAT, SOL
+  55.78-56.20, BTC 44,018-44,340, for a demo whose prices match the book.
+
+Verified (mainnet simulation, `--stand-in-builder`, 2026-12-05):
+- `EqnDH7Vg…` SOL long 1,150 lots, `--trail 20 --cross "BTC above 44300 close 50"` over the
+  4-minute recording at 4x (about 60s): armed at 55.86 (stop 55.74), 5 ratchets to 56.05, all
+  OK at 47,179 CU with the post-state stop matching; BTC 44,327 fired the cross order, which
+  sold 575 lots (builder fee 0.1601 USDC); the trail crossed at 56.05; the backstop closed
+  the other 575 at the latest mark. 8 transactions, 0 failed, position 1,150 → 0.
+  Saved: `data/shadow/demo-replay-EqnDH7-stand-in.txt`.
+- `--live 30` on the same trader with a 0.10% trail and a cross order that fires on the
+  first BTC mark: armed, fired, closed 25%, crossed, backstop closed the rest, 3
+  transactions, 0 failed.
+- 4 unit tests on argument parsing (flags in any order, one source and one order required,
+  a cross spec becomes the literal order).
+
+Findings:
+- **Slots are about 215 ms, not 400.** `sol-btc-600s.det` spans 2,786 slots in 598.5 s. So
+  `DEFAULT_BACKSTOP_SLOTS` = 20 is about 4.3 s, not "about 8 s", and the trail's 25-slot rate
+  limit is about 5.4 s. Live, 20 slots took about 5 s. See the backstop section and Open
+  questions.
+- A replay simulates against today's book, so once the market moves away from the
+  recording, closes don't fill (the 10-minute recording at 56.3-57.1 against a 55.6 book
+  showed "no fill" on every close). Record fresh marks just before a demo.
+- On `EqnDH7Vg…`, some reduce-only IOCs that wouldn't fill failed with
+  `MarginInsufficient` or `MarginInvalidStateChange` instead of returning no fill. Probably
+  Phoenix's margin check applying to an order that doesn't reduce risk on an account SOL's
+  drop had weakened. Not investigated.
+
+Demo recipe (for the video):
+```
+cargo build --release
+./target/release/marks record 240 data/marks/fresh.det SOL BTC
+./target/release/scout stops SOL        # a delegated long or short with a live native stop
+./target/release/pao demo <trader> SOL --trail 20 --cross "BTC above <level> close 50" \
+    --replay data/marks/fresh.det --speed 4 --stand-in-builder
+```
+
+Follow-ups (not in this change):
+- `shadow replay` still prices its backstop close at the crossing mark.
+
 ## A position authority can't withdraw (verified by simulation)
 
 `withdraw <trader_account> [usdc]` simulates `WithdrawFunds` from a real delegated trader
@@ -482,6 +550,8 @@ every test reads fixtures from `data/`.
   `DEFAULT_BACKSTOP_SLOTS`. Slots are about 215 ms (`sol-btc-600s.det`: 2,786 slots in
   598.5 s), so the default 20 is about 4.3 s. If the intent was 8 s, that's about 37 slots.
   Unchanged until keeper timing is measured.
+- Why some unfillable reduce-only IOCs on `EqnDH7Vg…` fail with `MarginInsufficient` or
+  `MarginInvalidStateChange` instead of returning no fill (see "Demo CLI").
 - ~~Whether `register_builder` needs a pre-existing trader account, and whether the
   no-referral path is open.~~ Resolved by simulation: it needs one, and registering one
   needs no referral (see "What registering a Flight builder needs").

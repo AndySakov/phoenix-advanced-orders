@@ -83,51 +83,8 @@ pub struct TimelineEntry {
     pub step: crate::trailing::Step,
 }
 
-/// Runs `specs` over the marks until the source ends. `to_ticks` converts a symbol's mark to
-/// ticks. Repeated frames (same slot and slot index) are skipped.
-pub async fn run_trailing(
-    events: &mut dyn EventSource<Event = MarkTick>,
-    specs: &[TrailingSpec],
-    to_ticks: impl Fn(&str, f64) -> Option<u64>,
-) -> Vec<TimelineEntry> {
-    use crate::trailing::TrailingStop;
-    let mut stops: Vec<Option<TrailingStop>> = vec![None; specs.len()];
-    let mut last: BTreeMap<String, (u64, u32)> = BTreeMap::new();
-    let mut timeline = Vec::new();
-    while let Some(tick) = events.next().await {
-        let at = (tick.slot, tick.slot_index);
-        if last.get(&tick.symbol).is_some_and(|prev| at <= *prev) {
-            continue;
-        }
-        last.insert(tick.symbol.clone(), at);
-        let Some(mark) = to_ticks(&tick.symbol, tick.mark_price) else {
-            continue;
-        };
-        for (spec, stop) in specs.iter().zip(stops.iter_mut()) {
-            if spec.symbol != tick.symbol {
-                continue;
-            }
-            let steps = match stop {
-                Some(s) => s.on_mark(tick.slot, mark),
-                None => match TrailingStop::arm(spec.config, tick.slot, mark) {
-                    Ok((s, step)) => {
-                        *stop = Some(s);
-                        vec![step]
-                    }
-                    Err(_) => continue,
-                },
-            };
-            timeline.extend(steps.into_iter().map(|step| TimelineEntry {
-                id: spec.id.clone(),
-                step,
-            }));
-        }
-    }
-    timeline
-}
-
-/// A cross-market firing from [`run_cross`], with the target market's last mark (ticks)
-/// before it, if one had arrived.
+/// A cross-market firing, with the target market's last mark (ticks) before it, if one had
+/// arrived.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CrossFiring {
     pub id: String,
@@ -135,41 +92,151 @@ pub struct CrossFiring {
     pub target_mark: Option<u64>,
 }
 
+/// What one mark did, across every order the engine runs.
+#[derive(Clone, Debug, PartialEq)]
+pub enum EngineStep {
+    Trail(TimelineEntry),
+    Cross(CrossFiring),
+}
+
+type AssetIdOf<'a> = Box<dyn Fn(&str) -> Option<u32> + 'a>;
+type TicksOf<'a> = Box<dyn Fn(&str, f64) -> Option<u64> + 'a>;
+
+/// The engine's mark-driven half: trailing stops and cross-market orders, fed one mark at a
+/// time. Repeated frames (same slot and slot index) are skipped. Position reads and
+/// transactions are the caller's; the cross-market book is exposed for them.
+pub struct Engine<'a> {
+    specs: Vec<TrailingSpec>,
+    stops: Vec<Option<crate::trailing::TrailingStop>>,
+    pub cross: crate::cross::CrossMarket,
+    last: BTreeMap<String, (u64, u32)>,
+    marks: BTreeMap<String, u64>,
+    asset_id: AssetIdOf<'a>,
+    to_ticks: TicksOf<'a>,
+}
+
+impl<'a> Engine<'a> {
+    /// `asset_id` maps a symbol to its market; `to_ticks` converts a symbol's mark to ticks.
+    pub fn new(
+        specs: &[TrailingSpec],
+        orders: &[crate::cross::CrossOrder],
+        asset_id: impl Fn(&str) -> Option<u32> + 'a,
+        to_ticks: impl Fn(&str, f64) -> Option<u64> + 'a,
+    ) -> Result<Self, crate::cross::ConfigError> {
+        let mut cross = crate::cross::CrossMarket::default();
+        for order in orders {
+            cross.arm(order.clone())?;
+        }
+        Ok(Self {
+            specs: specs.to_vec(),
+            stops: vec![None; specs.len()],
+            cross,
+            last: BTreeMap::new(),
+            marks: BTreeMap::new(),
+            asset_id: Box::new(asset_id),
+            to_ticks: Box::new(to_ticks),
+        })
+    }
+
+    /// The last mark of `symbol`, in ticks.
+    pub fn mark(&self, symbol: &str) -> Option<u64> {
+        self.marks.get(symbol).copied()
+    }
+
+    /// The trailing stop `id`, once armed.
+    pub fn trailing(&self, id: &str) -> Option<&crate::trailing::TrailingStop> {
+        let i = self.specs.iter().position(|s| s.id == id)?;
+        self.stops[i].as_ref()
+    }
+
+    /// Takes one mark and returns what it did, trailing stops first, in spec order.
+    pub fn on_tick(&mut self, tick: &MarkTick) -> Vec<EngineStep> {
+        use crate::trailing::TrailingStop;
+        let at = (tick.slot, tick.slot_index);
+        if self.last.get(&tick.symbol).is_some_and(|prev| at <= *prev) {
+            return Vec::new();
+        }
+        self.last.insert(tick.symbol.clone(), at);
+        let mut out = Vec::new();
+        if let Some(mark) = (self.to_ticks)(&tick.symbol, tick.mark_price) {
+            self.marks.insert(tick.symbol.clone(), mark);
+            for (spec, stop) in self.specs.iter().zip(self.stops.iter_mut()) {
+                if spec.symbol != tick.symbol {
+                    continue;
+                }
+                let steps = match stop {
+                    Some(s) => s.on_mark(tick.slot, mark),
+                    None => match TrailingStop::arm(spec.config, tick.slot, mark) {
+                        Ok((s, step)) => {
+                            *stop = Some(s);
+                            vec![step]
+                        }
+                        Err(_) => continue,
+                    },
+                };
+                out.extend(steps.into_iter().map(|step| {
+                    EngineStep::Trail(TimelineEntry {
+                        id: spec.id.clone(),
+                        step,
+                    })
+                }));
+            }
+        }
+        let Some(id) = (self.asset_id)(&tick.symbol) else {
+            return out;
+        };
+        for (order_id, step) in self.cross.on_mark(id, tick.slot, tick.mark_price) {
+            let target = self.cross.order(&order_id).expect("armed").target;
+            let target_mark = self
+                .marks
+                .iter()
+                .find(|(s, _)| (self.asset_id)(s) == Some(target))
+                .map(|(_, m)| *m);
+            out.push(EngineStep::Cross(CrossFiring {
+                id: order_id,
+                step,
+                target_mark,
+            }));
+        }
+        out
+    }
+}
+
+/// Runs `specs` over the marks until the source ends. `to_ticks` converts a symbol's mark to
+/// ticks. Repeated frames (same slot and slot index) are skipped.
+pub async fn run_trailing(
+    events: &mut dyn EventSource<Event = MarkTick>,
+    specs: &[TrailingSpec],
+    to_ticks: impl Fn(&str, f64) -> Option<u64>,
+) -> Vec<TimelineEntry> {
+    let mut engine = Engine::new(specs, &[], |_| None, to_ticks).expect("no cross orders");
+    let mut timeline = Vec::new();
+    while let Some(tick) = events.next().await {
+        for step in engine.on_tick(&tick) {
+            if let EngineStep::Trail(entry) = step {
+                timeline.push(entry);
+            }
+        }
+    }
+    timeline
+}
+
 /// Arms `orders` and runs them over the marks until the source ends. `asset_id` maps a
-/// symbol to its market; `to_ticks` converts a symbol's mark to ticks. Repeated frames are
-/// skipped. Position reads and transactions are the caller's: this returns each firing.
+/// symbol to its market; `to_ticks` converts a symbol's mark to ticks. Position reads and
+/// transactions are the caller's: this returns each firing.
 pub async fn run_cross(
     events: &mut dyn EventSource<Event = MarkTick>,
     orders: &[crate::cross::CrossOrder],
     asset_id: impl Fn(&str) -> Option<u32>,
     to_ticks: impl Fn(&str, f64) -> Option<u64>,
 ) -> Result<Vec<CrossFiring>, crate::cross::ConfigError> {
-    let mut market = crate::cross::CrossMarket::default();
-    for order in orders {
-        market.arm(order.clone())?;
-    }
-    let mut last: BTreeMap<String, (u64, u32)> = BTreeMap::new();
-    let mut marks: BTreeMap<u32, u64> = BTreeMap::new();
+    let mut engine = Engine::new(&[], orders, asset_id, to_ticks)?;
     let mut firings = Vec::new();
     while let Some(tick) = events.next().await {
-        let at = (tick.slot, tick.slot_index);
-        if last.get(&tick.symbol).is_some_and(|prev| at <= *prev) {
-            continue;
-        }
-        last.insert(tick.symbol.clone(), at);
-        let Some(id) = asset_id(&tick.symbol) else {
-            continue;
-        };
-        if let Some(ticks) = to_ticks(&tick.symbol, tick.mark_price) {
-            marks.insert(id, ticks);
-        }
-        for (order_id, step) in market.on_mark(id, tick.slot, tick.mark_price) {
-            let target = market.order(&order_id).expect("armed").target;
-            firings.push(CrossFiring {
-                id: order_id,
-                step,
-                target_mark: marks.get(&target).copied(),
-            });
+        for step in engine.on_tick(&tick) {
+            if let EngineStep::Cross(firing) = step {
+                firings.push(firing);
+            }
         }
     }
     Ok(firings)
