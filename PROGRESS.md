@@ -490,9 +490,13 @@ the demo) wrote a failing probe for each suspected bug.
 - **A zero mark crossed a long trailing stop** (fixed). `price_to_ticks` turns a sub-tick
   price (SOL 0.004) into 0 ticks, not an error. `on_mark(_, 0)` crossed a long (and the demo's
   backstop would then close the whole position), moved a `Ticks` short's stop to 20, and
-  pinned a `Bps` short's best mark at 0 so it never ratcheted again. Now `arm` refuses a
-  zero mark (`ZeroMark`) and `on_mark` ignores one. Three regression tests, all failing on
-  `main` before the fix.
+  pinned a `Bps` short's best mark at 0 so it never ratcheted again. `Engine` also stored
+  the 0 as the target mark a cross order prices from (a cross `Stop` then read as breached
+  and closed the whole position, with a limit of 0), and a 0.004 BTC frame fired an
+  at-or-below cross order. Now `Engine::on_tick` drops a frame that isn't at least one tick
+  before anything sees it, and `TrailingStop` refuses (`arm`) or ignores (`on_mark`) a zero
+  mark as a second line. Regression tests in `trailing.rs` and `tests/engine_marks.rs`, all
+  failing before the fix.
 
 Queued (each its own PR):
 - Arming replaces the trader's live stop without comparing: `pao demo` and `shadow replay`
