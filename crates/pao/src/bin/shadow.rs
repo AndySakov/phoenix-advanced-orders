@@ -15,6 +15,13 @@
 //! (`--backstop-slots`, default 20): at the due slot it re-reads the position and simulates
 //! the engine's own reduce-only close, plus a race where the keeper's fill lands first.
 //!
+//! `shadow cross <trader_account> <TARGET> <REF> <below|above> <level> <recording.det>
+//! <close PCT | stop PRICE>`: a cross-market order over recorded marks. When REF's mark
+//! crosses the level, read the trader's TARGET position and simulate the action: a
+//! Flight-wrapped reduce-only IOC for PCT of it, or a native stop at PRICE (a close if the
+//! target's mark is already through it). The simulated post-state is fed back as the next
+//! position read, which shows the order finishing without a second transaction.
+//!
 //! Flight transactions name our unregistered placeholder builder, which Flight refuses. With
 //! `--stand-in-builder` they name someone else's registered builder instead, by public key
 //! only, so the simulation runs the whole Flight path.
@@ -89,10 +96,24 @@ async fn main() -> anyhow::Result<()> {
             )
             .await
         }
+        (Some("cross"), 9) => {
+            cross(
+                args[1].parse()?,
+                &args[2],
+                &args[3],
+                &args[4],
+                args[5].parse()?,
+                &args[6],
+                (&args[7], &args[8]),
+                builder,
+            )
+            .await
+        }
         _ => anyhow::bail!(
             "usage: shadow close <trader> <SYMBOL> <mark|live> [percent] | \
              shadow ratchet <trader> <SYMBOL> <trail_bps> <mark|live> | \
-             shadow replay <trader> <SYMBOL> <recording.det> <trail_bps>; \
+             shadow replay <trader> <SYMBOL> <recording.det> <trail_bps> | \
+             shadow cross <trader> <TARGET> <REF> <below|above> <level> <recording.det> <close PCT|stop PRICE>; \
              add --stand-in-builder to simulate Flight with a registered builder"
         ),
     }
@@ -715,6 +736,268 @@ async fn replay(
             }
         }
         other => println!("backstop: {other:?} at slot {due}"),
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn cross(
+    trader_account: Pubkey,
+    target: &str,
+    reference: &str,
+    when: &str,
+    level_usd: f64,
+    recording: &str,
+    action: (&str, &str),
+    builder: Pubkey,
+) -> anyhow::Result<()> {
+    use pao::core::run_cross;
+    use pao::cross::{Action, CrossMarket, CrossOrder, Step, When};
+    use pao::executor::{NativeStop, simulate_reading};
+    use pao::trailing::PositionSide;
+    use phoenix_rise::ix::prelude::get_conditional_orders_address;
+    use phoenix_rise::math::quantities::Ticks;
+
+    let exchange = std::fs::read("data/exchange/exchange.json")?;
+    let metadata = metadata_from_json(&exchange)?;
+    let store = store_from_json(&std::fs::read("data/exchange/snapshot.json")?)?;
+    let market = |s: &str| {
+        metadata
+            .get_market(s)
+            .map(|m| m.asset_id)
+            .ok_or_else(|| anyhow::anyhow!("unknown {s}"))
+    };
+    let (target_id, reference_id) = (market(target)?, market(reference)?);
+    let calc = metadata
+        .get_market_calculator(target)
+        .expect("known market");
+    let price = |t: u64| calc.ticks_to_price(Ticks::new(t));
+    let executor = Executor::new(&metadata, store, builder);
+    let rpc = SolanaRpc::from_env();
+
+    let t = chain::trader(&rpc, trader_account).await?;
+    let base = t
+        .positions
+        .iter()
+        .find(|(id, _)| *id == u64::from(target_id))
+        .map(|(_, b)| *b)
+        .filter(|b| *b != 0)
+        .ok_or_else(|| anyhow::anyhow!("{trader_account} has no {target} position"))?;
+    let side = if base > 0 {
+        PositionSide::Long
+    } else {
+        PositionSide::Short
+    };
+    let when = match when {
+        "below" => When::AtOrBelow,
+        "above" => When::AtOrAbove,
+        other => anyhow::bail!("expected below or above, got {other}"),
+    };
+    let action = match action {
+        ("close", pct) => Action::Close {
+            percent: pct.parse()?,
+        },
+        ("stop", p) => Action::Stop {
+            trigger: calc.price_to_ticks(p.parse::<f64>()?)?.as_inner(),
+        },
+        (other, _) => anyhow::bail!("expected close or stop, got {other}"),
+    };
+    let order = CrossOrder {
+        id: format!("{reference}-{when:?}-{level_usd}-{target}"),
+        reference: reference_id,
+        when,
+        level_usd,
+        target: target_id,
+        side,
+        action,
+    };
+    println!(
+        "trader {trader_account} at slot {}: {target} {side:?} {base} base lots",
+        t.slot
+    );
+    println!(
+        "  position authority {} (signs; simulated, never sent)",
+        t.position_authority
+    );
+    println!(
+        "order {}: when {reference} is {when:?} {level_usd}, {action:?} on {target}",
+        order.id
+    );
+
+    // det's replay runs its own runtime, so it runs on its own thread.
+    let file = std::fs::read(recording)?;
+    let orders = [order.clone()];
+    let firings = std::thread::spawn(move || -> anyhow::Result<_> {
+        let metadata = metadata_from_json(&exchange)?;
+        let asset_id = |s: &str| metadata.get_market(s).map(|m| m.asset_id);
+        let to_ticks = |s: &str, p: f64| {
+            metadata
+                .get_market_calculator(s)?
+                .price_to_ticks(p)
+                .ok()
+                .map(|t| t.as_inner())
+        };
+        let replay = det::Replay::new(det::file::decode_log_file(&file)?);
+        replay.config();
+        let mut events = replay.events::<pao::mark::MarkTick>();
+        replay
+            .clone()
+            .run(async { run_cross(&mut events, &orders, asset_id, to_ticks).await })
+            .map_err(|e| anyhow::anyhow!("{e:?}"))
+    })
+    .join()
+    .map_err(|_| anyhow::anyhow!("replay panicked"))??;
+    println!(
+        "recording {recording}; marks are the recording's, simulations run against the account and book as they are now\n"
+    );
+    let Some(firing) = firings.first() else {
+        println!("{reference} never crossed {level_usd} in the recording; nothing fired");
+        return Ok(());
+    };
+    let Step::Fired {
+        slot,
+        mark_usd,
+        client_order_id,
+        ..
+    } = firing.step
+    else {
+        unreachable!("run_cross returns firings")
+    };
+    let target_mark = firing
+        .target_mark
+        .ok_or_else(|| anyhow::anyhow!("no {target} mark before the firing"))?;
+    println!(
+        "slot {slot}  fired: {reference} {mark_usd} crossed {level_usd}; {target} mark {}; client order id {client_order_id:#034x}",
+        price(target_mark)
+    );
+
+    let mut market = CrossMarket::default();
+    market
+        .arm(order.clone())
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    market.on_mark(reference_id, slot, mark_usd);
+    let who = Delegation {
+        trader_account,
+        signer: t.position_authority,
+        subaccount_index: t.subaccount_index,
+    };
+    let co_address = get_conditional_orders_address(&trader_account)?;
+    // The position read now stands in for the read at the firing.
+    let mut read = (slot + 1, base);
+    for _ in 0..3 {
+        let Some(steps) = market.on_position(&order.id, read.0, read.1, target_mark) else {
+            break;
+        };
+        let mut next = None;
+        for step in steps {
+            match step {
+                Step::Close {
+                    slot, base_lots, ..
+                } => {
+                    let (order_side, limit) = match side {
+                        PositionSide::Long => (Side::Ask, price(target_mark) * (1.0 - SLIPPAGE)),
+                        PositionSide::Short => (Side::Bid, price(target_mark) * (1.0 + SLIPPAGE)),
+                    };
+                    let ioc = ReduceOnlyIoc {
+                        symbol: target.to_string(),
+                        side: order_side,
+                        base_lots,
+                        limit_price: limit,
+                        client_order_id,
+                    };
+                    let ix = executor.wrap(executor.reduce_only_ioc(who, &ioc).await?, who)?;
+                    let sim = simulate_reading(
+                        &rpc,
+                        &unsigned_transaction(std::slice::from_ref(&ix), t.authority),
+                        &[trader_account],
+                    )
+                    .await?;
+                    println!(
+                        "slot {slot}  close {base_lots} of {} lots reduce-only, limit {limit:.4}\n    sim at slot {}: {}",
+                        read.1.unsigned_abs(),
+                        sim.slot,
+                        fill_report(&sim, trader_account, target_id)?
+                    );
+                    // What the engine's position guard protects against: the same IOC, same
+                    // client order id, sent twice (a retry that didn't see the first land).
+                    let dup = simulate_reading(
+                        &rpc,
+                        &unsigned_transaction(&[ix.clone(), ix.clone()], t.authority),
+                        &[trader_account],
+                    )
+                    .await?;
+                    println!(
+                        "    without the guard, the same IOC sent twice in one transaction\n    sim at slot {}: {}",
+                        dup.slot,
+                        fill_report(&dup, trader_account, target_id)?
+                    );
+                    next = match (&sim.err, sim.accounts.first()) {
+                        (None, Some(Some(after))) => {
+                            Some((slot + 1, chain::base_lots(after, u64::from(target_id))?))
+                        }
+                        _ => None,
+                    };
+                }
+                Step::PlaceStop { slot, trigger, .. } => {
+                    let stop = NativeStop::with_slippage(side, trigger, 200);
+                    let ix =
+                        executor.wrap(executor.place_stop(who, &metadata, target, stop)?, who)?;
+                    let sim = simulate_reading(
+                        &rpc,
+                        &unsigned_transaction(&[ix], t.authority),
+                        &[co_address],
+                    )
+                    .await?;
+                    let outcome = match (&sim.err, sim.accounts.first()) {
+                        (Some(e), _) => format!("FAILED {e}"),
+                        (None, Some(Some(after))) => format!(
+                            "ok, {:?} CU, {target} stops after {:?}",
+                            sim.units_consumed,
+                            live_stops(
+                                &phoenix_rise::accounts::conditional_orders::ConditionalOrders::try_from_account_bytes(after)?,
+                                target_id,
+                                side,
+                            )
+                        ),
+                        (None, _) => "ok, but no conditional-orders account to read".into(),
+                    };
+                    println!(
+                        "slot {slot}  place native stop at {} (IOC at {})\n    sim at slot {}: {outcome}",
+                        price(trigger),
+                        price(stop.execution_ticks),
+                        sim.slot
+                    );
+                    if let Some(Step::Done { slot }) =
+                        market.stop_placed(&order.id, slot + 1, sim.err.is_none())
+                    {
+                        println!(
+                            "slot {slot}  done: the stop is on chain; Phoenix's keeper owns it now"
+                        );
+                    }
+                }
+                Step::Breached {
+                    slot,
+                    mark,
+                    trigger,
+                } => println!(
+                    "slot {slot}  breached: {target} mark {} is through the stop {}; closing instead",
+                    price(mark),
+                    price(trigger)
+                ),
+                Step::Done { slot } => println!(
+                    "slot {slot}  done: the simulated post-state reads {} lots, at or under what the order leaves; no second transaction",
+                    read.1
+                ),
+                Step::Flat { slot } => {
+                    println!("slot {slot}  flat: nothing to act on")
+                }
+                Step::Fired { .. } => unreachable!("not a position step"),
+            }
+        }
+        match next {
+            Some(r) => read = r,
+            None => break,
+        }
     }
     Ok(())
 }
