@@ -119,7 +119,9 @@ of older marks prices its closes away from the book and shows "no fill".
 - **The trader closed their position** between prep and filming: pick another from
   `scout stops SOL`. Real accounts move within minutes.
 - **No network**: show `data/shadow/demo-replay-EqnDH7-stand-in.txt`, a saved run of shots 3
-  to 7, and `data/shadow/withdraw-denied-Bhbopn.txt`.
+  to 7, and `data/shadow/withdraw-denied-Bhbopn.txt`. In that saved run the cross close fills at
+  an average of 55.69 against a mark of 56.16, because the book was newer than the marks.
+  Say so if it's used.
 
 ### Things not to say
 
