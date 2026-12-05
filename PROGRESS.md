@@ -510,10 +510,12 @@ the demo) wrote a failing probe for each suspected bug.
   replaced it with about 54.18. `TrailingSpec.live_stop` and `TrailingStop::arm_over` now
   start the trail from the live stop when it is at least as tight (`Step::KeptLive`, nothing
   placed). Re-run: `pao demo … --trail 300` prints KeptLive and simulates 0 transactions.
+- **A cross order that fired before the target had a mark was lost** (fixed). The Book
+  moves a fired order to firing, so it never fires again, and the demo printed "no mark yet"
+  and dropped it. `Engine` now holds such a firing and hands it out on the target's first
+  mark; `CrossFiring.target_mark` is a `u64`, so a firing without one can't be represented.
 
 Queued (each its own PR):
-- A cross order whose reference fires before the target market has a mark is dropped:
-  the Book has moved it to firing and nothing re-offers it. After #4.
 - `Engine::new` doesn't validate trailing configs; `--trail 0` arms nothing, silently.
 
 Follow-ups, not planned: a failed `PlaceStop` in the demo isn't retried; the Backstop

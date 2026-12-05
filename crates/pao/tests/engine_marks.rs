@@ -51,5 +51,37 @@ fn a_sub_tick_frame_is_not_a_mark() {
     let [EngineStep::Cross(firing)] = &fired[..] else {
         panic!("{fired:?}");
     };
-    assert_eq!(firing.target_mark, Some(5600));
+    assert_eq!(firing.target_mark, 5600);
+}
+
+#[test]
+fn a_cross_order_that_fires_before_the_target_has_a_mark_waits_for_one() {
+    let metadata =
+        metadata_from_json(&std::fs::read(format!("{ROOT}/data/exchange/exchange.json")).unwrap())
+            .unwrap();
+    let asset_id = |s: &str| metadata.get_market(s).map(|m| m.asset_id);
+    let to_ticks = |s: &str, p: f64| {
+        metadata
+            .get_market_calculator(s)?
+            .price_to_ticks(p)
+            .ok()
+            .map(|t| t.as_inner())
+    };
+    let order = CrossOrder {
+        id: "btc-sol".into(),
+        reference: asset_id("BTC").unwrap(),
+        when: When::AtOrBelow,
+        level_usd: 45_700.0,
+        target: asset_id("SOL").unwrap(),
+        side: PositionSide::Long,
+        action: Action::Close { percent: 100 },
+    };
+    let mut engine = Engine::new(&[], &[order], asset_id, to_ticks).unwrap();
+    assert!(engine.on_tick(&tick("BTC", 1, 45_650.0)).is_empty());
+    let later = engine.on_tick(&tick("SOL", 2, 56.0));
+    let [EngineStep::Cross(firing)] = &later[..] else {
+        panic!("{later:?}");
+    };
+    assert_eq!((firing.id.as_str(), firing.target_mark), ("btc-sol", 5600));
+    assert!(engine.on_tick(&tick("SOL", 3, 56.1)).is_empty());
 }
