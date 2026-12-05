@@ -64,11 +64,16 @@ mainnet had a position authority other than the owner on 2026-12-05.
 Verified by simulation against real delegated traders:
 - the position authority can send a reduce-only market order, Flight-wrapped or not;
 - it can cancel and re-place conditional orders, on cross and isolated subaccounts;
-- a key the trader didn't delegate to gets `IncorrectAuthority` from Phoenix.
+- a key the trader didn't delegate to gets `IncorrectAuthority` from Phoenix;
+- **the position authority can't withdraw.** On five delegated traders (cross and isolated),
+  `WithdrawFunds` signed by the position authority fails with `IncorrectAuthority`, into its
+  own token account or the owner's. The same request signed by the owner succeeds on four;
+  the fifth has no free collateral (`MarginInsufficientCollateral`). Run it with
+  `withdraw <trader_account> [usdc]`; saved runs are in `data/shadow/withdraw-denied-*.txt`.
 
-**Not verified by us:** that the position authority can't withdraw. That comes from
-Phoenix's docs and the SDK (`WithdrawFunds`: "The trader's authority (wallet) - must
-sign"). We haven't simulated a withdraw signed by a position authority.
+**Not verified by us:** other ways collateral could move under a position authority's
+signature: `TransferCollateral` between subaccounts, and native swaps (Phoenix has an
+account preference, `DisablePositionAuthoritySwap`, to turn those off).
 
 ## Business model: Flight builder fees
 
@@ -135,7 +140,7 @@ cargo build --release
 cargo test            # offline: every test reads fixtures in data/
 ```
 
-The binaries are `marks`, `scout`, `shadow` and `register`: run each as
+The binaries are `marks`, `scout`, `shadow`, `register` and `withdraw`: run each as
 `cargo run --release --bin <name> -- <args>` from the repo root (they read `data/`).
 
 **Marks**
@@ -193,6 +198,12 @@ cargo run --release --bin shadow -- cross EZZecoTQipPxYw6Ub2dN2G74oa6pgkNAzYZK75
 cargo run --release --bin register   # what registering our key as a 5 bps builder needs
 ```
 
+**Withdraw** (simulation only)
+
+```sh
+cargo run --release --bin withdraw -- <trader_account> [usdc]   # position authority vs owner
+```
+
 ### Demo CLI
 
 *Lands in a later PR.* A demo binary that shows a position, the armed orders, each
@@ -243,10 +254,12 @@ Verified (tests, or simulations against mainnet on 2026-12-05):
   own stop; a stop already through the mark closes all 6,879 lots instead.
 - Phoenix does not dedupe by `client_order_id` (see above).
 - Registering a builder: everything up to the funded send, by simulation.
+- A position authority can't `WithdrawFunds`; the owner can (five delegated traders).
 - Recordings replay to their recorded summaries exactly.
 
 Not verified:
-- That a position authority can't withdraw (from docs and SDK only).
+- That a position authority can't move collateral another way: `TransferCollateral`, or a
+  native swap where `DisablePositionAuthoritySwap` isn't set.
 - That Phoenix's keeper fires a stop placed by a position authority like an owner-placed one.
   Simulations prove placement, not execution.
 - Flight's pending-fee path for conditional fills, and that it pays when the keeper fires.
