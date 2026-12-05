@@ -130,11 +130,15 @@ pub enum ConfigError {
     ZeroMinStep,
     /// The first stop would be at or past zero.
     StopUnderflow,
+    ZeroMark,
 }
 
 impl TrailingStop {
     /// Arms at the first mark, `mark` ticks at `slot`, and returns the stop to place.
     pub fn arm(config: TrailConfig, slot: u64, mark: u64) -> Result<(Self, Step), ConfigError> {
+        if mark == 0 {
+            return Err(ConfigError::ZeroMark);
+        }
         match config.trail {
             Trail::Bps(bps) if bps == 0 || bps >= 10_000 => {
                 return Err(ConfigError::TrailOutOfRange);
@@ -171,9 +175,11 @@ impl TrailingStop {
     }
 
     /// Takes the mark at `slot` and returns what changed, in order.
+    /// A zero mark is ignored: a price under one tick (which `price_to_ticks` gives as 0) is a
+    /// bad frame, not a crossing.
     pub fn on_mark(&mut self, slot: u64, mark: u64) -> Vec<Step> {
         let mut steps = Vec::new();
-        if self.phase == Phase::Crossed {
+        if self.phase == Phase::Crossed || mark == 0 {
             return steps;
         }
         let long = self.config.side == PositionSide::Long;
@@ -595,6 +601,41 @@ mod tests {
         assert_eq!(
             TrailingStop::arm(long(Trail::Ticks(5600)), 0, 5600).unwrap_err(),
             ConfigError::StopUnderflow
+        );
+    }
+
+    #[test]
+    fn a_zero_mark_does_not_cross_a_long() {
+        let (mut t, _) = TrailingStop::arm(long(Trail::Ticks(20)), 0, 5600).unwrap();
+        assert_eq!(t.on_mark(1, 0), vec![]);
+        assert_eq!((t.phase(), t.stop()), (Phase::Armed, 5580));
+    }
+
+    #[test]
+    fn a_zero_mark_does_not_move_a_short() {
+        let (mut t, _) = TrailingStop::arm(short(Trail::Bps(100)), 0, 10_000).unwrap();
+        assert_eq!(t.on_mark(1, 0), vec![]);
+        assert_eq!(
+            t.on_mark(2, 9000),
+            vec![
+                Step::NewHigh {
+                    slot: 2,
+                    high: 9000
+                },
+                Step::Ratcheted {
+                    slot: 2,
+                    from: 10_100,
+                    to: 9090
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn a_short_does_not_arm_at_a_zero_mark() {
+        assert_eq!(
+            TrailingStop::arm(short(Trail::Ticks(20)), 0, 0).unwrap_err(),
+            ConfigError::ZeroMark
         );
     }
 }
