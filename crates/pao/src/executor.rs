@@ -151,7 +151,7 @@ impl NativeStop {
                 t * u128::from(10_000u32.saturating_sub(slippage_bps)) / 10_000
             }
             crate::trailing::PositionSide::Short => {
-                (t * u128::from(10_000 + slippage_bps)).div_ceil(10_000)
+                (t * (10_000 + u128::from(slippage_bps))).div_ceil(10_000)
             }
         };
         Self {
