@@ -514,9 +514,10 @@ async fn replay(
         replay.config();
         let mut events = replay.events::<pao::mark::MarkTick>();
         let specs = [spec];
-        Ok(replay
+        replay
             .clone()
-            .run(async { run_trailing(&mut events, &specs, to_ticks).await }))
+            .run(async { run_trailing(&mut events, &specs, to_ticks).await })
+            .map_err(|e| anyhow::anyhow!("{e:?}"))
     })
     .join()
     .map_err(|_| anyhow::anyhow!("replay panicked"))??;

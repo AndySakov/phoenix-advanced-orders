@@ -102,6 +102,16 @@ pub enum EngineStep {
     Cross(CrossFiring),
 }
 
+/// An order the engine refuses before it sees a mark.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConfigError {
+    Trail {
+        id: String,
+        error: crate::trailing::ConfigError,
+    },
+    Cross(crate::cross::ConfigError),
+}
+
 type AssetIdOf<'a> = Box<dyn Fn(&str) -> Option<u32> + 'a>;
 type TicksOf<'a> = Box<dyn Fn(&str, f64) -> Option<u64> + 'a>;
 
@@ -127,10 +137,16 @@ impl<'a> Engine<'a> {
         orders: &[crate::cross::CrossOrder],
         asset_id: impl Fn(&str) -> Option<u32> + 'a,
         to_ticks: impl Fn(&str, f64) -> Option<u64> + 'a,
-    ) -> Result<Self, crate::cross::ConfigError> {
+    ) -> Result<Self, ConfigError> {
+        for spec in specs {
+            spec.config.check().map_err(|error| ConfigError::Trail {
+                id: spec.id.clone(),
+                error,
+            })?;
+        }
         let mut cross = crate::cross::CrossMarket::default();
         for order in orders {
-            cross.arm(order.clone())?;
+            cross.arm(order.clone()).map_err(ConfigError::Cross)?;
         }
         Ok(Self {
             specs: specs.to_vec(),
@@ -224,8 +240,8 @@ pub async fn run_trailing(
     events: &mut dyn EventSource<Event = MarkTick>,
     specs: &[TrailingSpec],
     to_ticks: impl Fn(&str, f64) -> Option<u64>,
-) -> Vec<TimelineEntry> {
-    let mut engine = Engine::new(specs, &[], |_| None, to_ticks).expect("no cross orders");
+) -> Result<Vec<TimelineEntry>, ConfigError> {
+    let mut engine = Engine::new(specs, &[], |_| None, to_ticks)?;
     let mut timeline = Vec::new();
     while let Some(tick) = events.next().await {
         for step in engine.on_tick(&tick) {
@@ -234,7 +250,7 @@ pub async fn run_trailing(
             }
         }
     }
-    timeline
+    Ok(timeline)
 }
 
 /// Arms `orders` and runs them over the marks until the source ends. `asset_id` maps a
@@ -245,7 +261,7 @@ pub async fn run_cross(
     orders: &[crate::cross::CrossOrder],
     asset_id: impl Fn(&str) -> Option<u32>,
     to_ticks: impl Fn(&str, f64) -> Option<u64>,
-) -> Result<Vec<CrossFiring>, crate::cross::ConfigError> {
+) -> Result<Vec<CrossFiring>, ConfigError> {
     let mut engine = Engine::new(&[], orders, asset_id, to_ticks)?;
     let mut firings = Vec::new();
     while let Some(tick) = events.next().await {

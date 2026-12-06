@@ -85,3 +85,35 @@ fn a_cross_order_that_fires_before_the_target_has_a_mark_waits_for_one() {
     assert_eq!((firing.id.as_str(), firing.target_mark), ("btc-sol", 5600));
     assert!(engine.on_tick(&tick("SOL", 3, 56.1)).is_empty());
 }
+
+#[test]
+fn a_trail_that_can_never_arm_is_refused_up_front() {
+    use pao::core::TrailingSpec;
+    use pao::trailing::{Trail, TrailConfig};
+    let spec = |trail| TrailingSpec {
+        id: "trail".into(),
+        symbol: "SOL".into(),
+        config: TrailConfig {
+            side: PositionSide::Long,
+            trail,
+            min_step: 5,
+            min_interval_slots: 25,
+        },
+        live_stop: None,
+    };
+    for trail in [Trail::Bps(0), Trail::Bps(10_000), Trail::Ticks(0)] {
+        assert!(
+            Engine::new(&[spec(trail)], &[], |_| None, |_, p| Some(p as u64)).is_err(),
+            "{trail:?}"
+        );
+    }
+    assert!(
+        Engine::new(
+            &[spec(Trail::Bps(20))],
+            &[],
+            |_| None,
+            |_, p| Some(p as u64)
+        )
+        .is_ok()
+    );
+}
