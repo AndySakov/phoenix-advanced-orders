@@ -1,0 +1,8 @@
+builder: stand-in E32qxm1PAH47vF3adQZR387PcSLseEYvuE9nPEy59pfJ (someone else's, public key only)
+NVDA calendar (Phoenix): AfterHours now, Open at 2026-12-07 01:00:00 UTC
+REHEARSAL: replacing that with Open now, AfterHours at 2026-12-05 04:00:23 UTC
+session exit: flatten 15 min before NVDA goes after hours; fires at 2026-12-05 03:45:23 UTC
+live mark 134.64 at slot 477630290
+now 2026-12-05 03:45:23 UTC: FLATTEN -67967 NVDA lots before 2026-12-05 04:00:23 UTC · client order id 0x2a4b2506b0c77e2c87e6403fa7f0285a
+reduce-only IOC, limit 135.9864, signed by position authority 81ASQNNoFUNBAsGkiUxdH112b3Z5t8q36EVn4YrtWFAa (simulated, never sent)
+    sim at slot 477630293: ok, Some(188196) CU, 1 fill(s): [filled 67967 lots for 9168536590 quote lots], position after 0, builder fee 4585872 quote lots from 3MeqAq7RWbatZRMWeqi8DHaNii38yeaCHe6BgW2qNUE2 to 8yg2JR7UxPgyjkLrT35pCAtvJ5HfwsBMVLUzbqdsAvoM

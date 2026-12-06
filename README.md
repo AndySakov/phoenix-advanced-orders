@@ -49,6 +49,14 @@ That guard matters: **Phoenix does not dedupe orders by `client_order_id`**. In 
 the same 905-lot IOC with the same client order id, sent twice in one transaction, filled
 twice and left 1 lot of a 1,811-lot long. Reduce-only only stops a flip.
 
+**Session-aware exit** (`crates/pao/src/session.rs`). For equity perps: flatten the position
+a set lead (say 15 minutes) before the market leaves regular trading. Phoenix's public
+calendar endpoint (`/v1/market/{symbol}/next-market-calendar-transition`) gives the state,
+`open` or `afterHours`, and the next transition. The exit fires once per open-to-after-hours
+transition, with a client order id derived from it. On `us_equities_extended` that is
+Friday 20:00 ET, plus holiday overrides; the overnight, pre-market, cash and post-market
+sessions all count as open.
+
 Every firing is replayable: marks are recorded through OmniMarket's `det` runtime (vendored),
 and a recording replays to the same steps, slot for slot.
 
@@ -170,6 +178,7 @@ shadow close   <trader_account> <SYMBOL> <mark|live> [percent]
 shadow ratchet <trader_account> <SYMBOL> <trail_bps> <mark|live>
 shadow replay  <trader_account> <SYMBOL> <recording.det> <trail_bps> [--backstop-slots N]
 shadow cross   <trader_account> <TARGET> <REF> <below|above> <level> <recording.det> <close PCT | stop PRICE>
+shadow session <trader_account> <SYMBOL> <lead_minutes> [--rehearse]
 ```
 
 - `close`: the reduce-only IOC that closes `percent` of the position, simulated unwrapped
@@ -180,6 +189,10 @@ shadow cross   <trader_account> <TARGET> <REF> <below|above> <level> <recording.
   the keeper backstop.
 - `cross`: a cross-market order over recorded marks; at the firing it reads the trader's
   target position and simulates the action, then feeds the simulated post-state back in.
+- `session`: reads the calendar endpoint and, if the exit fires now, simulates a
+  reduce-only close of the whole position at the live mark. `--rehearse` replaces the
+  endpoint's answer with "open, after hours in `lead_minutes`" so it fires now (the
+  position, mark and simulation stay real); outside the window it prints when it would fire.
 
 Add `--stand-in-builder` to any shadow command to name a registered builder's public key
 instead of our unregistered placeholder, so the simulation runs the whole Flight path.
@@ -273,6 +286,10 @@ Verified (tests, or simulations against mainnet on 2026-12-05):
   SOL long sold 905 lots with the builder fee paid; a stop at 57.00 lands next to a short's
   own stop; a stop already through the mark closes all 6,879 lots instead.
 - Phoenix does not dedupe by `client_order_id` (see above).
+- Session-aware exit: unit tests on literal times and the parsed endpoint answer. In
+  simulation (`--rehearse`, Saturday, market after hours), it flattened an NVDA long of 1,648
+  lots and a short of 67,967 lots, builder fee paid. Phoenix's equity books filled
+  reduce-only closes while the calendar said `afterHours`.
 - Registering a builder: everything up to the funded send, by simulation.
 - A position authority can't `WithdrawFunds`; the owner can (five delegated traders).
 - Recordings replay to their recorded summaries exactly.
@@ -290,6 +307,9 @@ Not verified:
   935 bytes of 1,232 without one).
 - Whether Privy's policy engine accepts a hand-written IDL for Flight's unprefixed inner
   instruction. The Privy design is not built.
+- The session exit firing on a real calendar transition: the next one is Friday
+  2026-12-11 20:00 ET. Holiday overrides come from the endpoint, not from our own reading of
+  the calendar file.
 - Anything live: no transaction has been sent.
 
 ## Safety

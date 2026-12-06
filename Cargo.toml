@@ -7,6 +7,7 @@ edition = "2024"
 publish = false
 
 [workspace.dependencies]
+chrono = { version = "0.4", default-features = false }
 triggers = { path = "crates/triggers" }
 # OmniMarket's det runtime and value types, vendored (see crates/det/src/lib.rs).
 det = { path = "crates/det" }
