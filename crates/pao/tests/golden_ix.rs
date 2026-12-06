@@ -175,6 +175,11 @@ fn only_an_onboarded_builder_account_can_receive_fees() {
     };
     // Registered directly with register_trader: flags 0x6, no CAN_DEPOSIT.
     assert!(!pao::chain::can_receive_fees(&read("builder-trader-27M9Ac-ours")).unwrap());
+    // After Temi signed in to phoenix.trade: delegated to the app's key, still 0x6.
+    assert!(
+        !pao::chain::can_receive_fees(&read("builder-trader-27M9Ac-ours-after-app-signin"))
+            .unwrap()
+    );
     // Onboarded through Phoenix: flags 0x3e.
     assert!(pao::chain::can_receive_fees(&read("builder-trader-8yg2JR-stand-in")).unwrap());
 }
