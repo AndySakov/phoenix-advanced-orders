@@ -545,13 +545,7 @@ impl<'a> Demo<'a> {
         else {
             return Ok(());
         };
-        let Some(target_mark) = firing.target_mark else {
-            self.line(&format!(
-                "[cross] {} fired, but no {} mark yet",
-                firing.id, self.args.symbol
-            ));
-            return Ok(());
-        };
+        let target_mark = firing.target_mark;
         let order = engine.cross.order(&firing.id).expect("armed").clone();
         let reference = self.refs.get(&firing.id).cloned().unwrap_or_default();
         let text = format!(

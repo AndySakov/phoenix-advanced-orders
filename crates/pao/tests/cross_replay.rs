@@ -81,7 +81,7 @@ fn render(f: &[CrossFiring]) -> Vec<String> {
                 level_usd,
                 ..
             } => format!(
-                "{} fired at slot {slot}: BTC {mark_usd} vs {level_usd}, SOL {:?}",
+                "{} fired at slot {slot}: BTC {mark_usd} vs {level_usd}, SOL {}",
                 f.id, f.target_mark
             ),
             other => format!("{} {other:?}", f.id),
@@ -98,8 +98,8 @@ fn the_recorded_session_fires_each_crossed_order_once() {
     assert_eq!(
         render(&replay(&orders())),
         vec![
-            "stop-sol-short-if-btc-rips fired at slot 477549131: BTC 46061 vs 46050, SOL Some(5626)",
-            "close-half-sol-long-if-btc-dips fired at slot 477551056: BTC 45696 vs 45700, SOL Some(5661)",
+            "stop-sol-short-if-btc-rips fired at slot 477549131: BTC 46061 vs 46050, SOL 5626",
+            "close-half-sol-long-if-btc-dips fired at slot 477551056: BTC 45696 vs 45700, SOL 5661",
         ]
     );
 }

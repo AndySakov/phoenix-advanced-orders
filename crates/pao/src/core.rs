@@ -86,13 +86,13 @@ pub struct TimelineEntry {
     pub step: crate::trailing::Step,
 }
 
-/// A cross-market firing, with the target market's last mark (ticks) before it, if one had
-/// arrived.
+/// A cross-market firing, with the target market's last mark (ticks). A firing before the
+/// target's first mark is held until that mark arrives.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CrossFiring {
     pub id: String,
     pub step: crate::cross::Step,
-    pub target_mark: Option<u64>,
+    pub target_mark: u64,
 }
 
 /// What one mark did, across every order the engine runs.
@@ -112,6 +112,8 @@ pub struct Engine<'a> {
     specs: Vec<TrailingSpec>,
     stops: Vec<Option<crate::trailing::TrailingStop>>,
     pub cross: crate::cross::CrossMarket,
+    /// Firings waiting for their target market's first mark.
+    held: Vec<(String, crate::cross::Step)>,
     last: BTreeMap<String, (u64, u32)>,
     marks: BTreeMap<String, u64>,
     asset_id: AssetIdOf<'a>,
@@ -134,6 +136,7 @@ impl<'a> Engine<'a> {
             specs: specs.to_vec(),
             stops: vec![None; specs.len()],
             cross,
+            held: Vec::new(),
             last: BTreeMap::new(),
             marks: BTreeMap::new(),
             asset_id: Box::new(asset_id),
@@ -194,18 +197,22 @@ impl<'a> Engine<'a> {
         let Some(id) = (self.asset_id)(&tick.symbol) else {
             return out;
         };
-        for (order_id, step) in self.cross.on_mark(id, tick.slot, tick.mark_price) {
+        let fired = self.cross.on_mark(id, tick.slot, tick.mark_price);
+        for (order_id, step) in std::mem::take(&mut self.held).into_iter().chain(fired) {
             let target = self.cross.order(&order_id).expect("armed").target;
             let target_mark = self
                 .marks
                 .iter()
                 .find(|(s, _)| (self.asset_id)(s) == Some(target))
                 .map(|(_, m)| *m);
-            out.push(EngineStep::Cross(CrossFiring {
-                id: order_id,
-                step,
-                target_mark,
-            }));
+            match target_mark {
+                Some(target_mark) => out.push(EngineStep::Cross(CrossFiring {
+                    id: order_id,
+                    step,
+                    target_mark,
+                })),
+                None => self.held.push((order_id, step)),
+            }
         }
         out
     }

@@ -848,9 +848,7 @@ async fn cross(
     else {
         unreachable!("run_cross returns firings")
     };
-    let target_mark = firing
-        .target_mark
-        .ok_or_else(|| anyhow::anyhow!("no {target} mark before the firing"))?;
+    let target_mark = firing.target_mark;
     println!(
         "slot {slot}  fired: {reference} {mark_usd} crossed {level_usd}; {target} mark {}; client order id {client_order_id:#034x}",
         price(target_mark)
