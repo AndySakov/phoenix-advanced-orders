@@ -12,7 +12,6 @@ use phoenix_rise::ix::types::{OrderFlags, SelfTradeBehavior, Side};
 use phoenix_rise::types::exchange::{ExchangeResponse, ExchangeView};
 use phoenix_rise::types::exchange_ws::ExchangeSnapshotView;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use solana_compute_budget_interface::ComputeBudgetInstruction;
 use solana_instruction::Instruction;
 use solana_message::Message;
@@ -23,15 +22,15 @@ use crate::rpc::SolanaRpc;
 /// Compute for one Flight-wrapped Phoenix placement (simulation reports what it used).
 pub const COMPUTE_UNIT_LIMIT: u32 = 1_000_000;
 
-/// The default builder authority. Not registered anywhere, so no builder state exists for
-/// it on chain and Flight refuses it.
-pub fn placeholder_builder() -> Pubkey {
-    Pubkey::new_from_array(Sha256::digest(b"phoenix-advanced-orders:placeholder-builder").into())
+/// Our Flight builder: Temi's wallet, registered at 5 bps through `pao register-page` on
+/// 2026-12-06 (builder_state `GSJR4p…`, trader account `27M9Ac…` at pda 0, sub 0). The
+/// default for Flight wrapping. Public key only: we never sign for it.
+pub fn our_builder() -> Pubkey {
+    solana_pubkey::pubkey!("FcweyJuwZBfkPfvvwu7gGi2LzvebgJZKvCAKnDEWaUA8")
 }
 
 /// Someone else's registered Flight builder (5 bps, trader account at pda 0 sub 0), used
-/// only as a public key so simulations get past Flight's builder check. Never ours to
-/// sign for or send with.
+/// only as a public key, behind `--stand-in-builder`. Never ours to sign for or send with.
 pub fn stand_in_builder() -> Pubkey {
     solana_pubkey::pubkey!("E32qxm1PAH47vF3adQZR387PcSLseEYvuE9nPEy59pfJ")
 }

@@ -1,0 +1,24 @@
+PHOENIX ADVANCED ORDERS · shadow mode
+every transaction is built for real, signed by nobody, and simulated against Solana mainnet; nothing is sent
+
+trader   4jFc9mvciEyVPYmtRMkvt9x935i7K75uj55GwngHvMAF  SOL Long 482 lots (4.82 SOL)
+signer   GQXd1bi9cQzBogjPxXGfc1PMWEDfEBmhwRCoTSDHeW1d (delegated by the owner: can trade; withdrawals stay with the owner wallet)
+builder  E32qxm1PAH47vF3adQZR387PcSLseEYvuE9nPEy59pfJ · someone else's registered Flight builder, public key only, 5 bps
+on chain native stop #1 at 58.93
+armed
+    [trail] Long SOL, 0.20% behind the best mark, ratcheting native stop #1 (min step 5 ticks, at most every 25 slots)
+    [cross] cross-0: when BTC below 46100 close 50 on SOL
+source   replay data/marks/sol-btc-fresh-600s.det at 20x · marks are the recording's, simulations run against the account and book as they are now
+
+t+00:00 [trail] ARMED   trailing stop at mark 61.87 → native stop 61.74
+        sim ok · cancel #1 + Flight place · 47734 CU · on chain after: #1 at 61.74
+t+04:21 [cross] FIRED   BTC 46100 crossed 46100 → close 50% on SOL (mark 61.78) · client order id 0x51da6c90d821074347055dc244eedd1b
+t+04:21 [cross] CLOSE   241 of 482 reduce-only
+        sim ok · 223204 CU · sold 241 lots (2.41 SOL) at avg 61.7400 for 148.79 USDC · Phoenix fee 0.0521 · builder fee 0.0744 USDC (5 bps, Flight) · position after 241
+t+04:21 [cross] done: position 241 is at or under what the order leaves; nothing more is sent
+t+04:40 [trail] CROSSED mark 61.73 reached the stop 61.74: Phoenix's keeper fires the native stop (not simulated). Backstop due at slot 478301932
+t+04:44 [backstop]      the position is still 241 lots 20 slots after the crossing: the engine closes it reduce-only at mark 61.72
+        sim ok · 217404 CU · sold 241 lots (2.41 SOL) at avg 61.7400 for 148.79 USDC · Phoenix fee 0.0521 · builder fee 0.0744 USDC (5 bps, Flight) · position after 0
+t+04:44 [backstop] position flat: nothing left to close
+
+summary 3 transactions simulated, 0 failed · builder fees 0.1487 USDC · position 482 → 0 (simulated; nothing was sent)

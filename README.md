@@ -97,11 +97,22 @@ Measured in simulation with a registered builder's public key standing in for ou
 521,041 quote lots, which is `floor(0.0005 × (1,042,411,600 − 328,360))`. The fee is
 5 bps of proceeds after Phoenix's fee, not of gross notional.
 
-**Our builder is not registered yet.** Registering is one on-chain transaction:
-`register_trader` (1 position) and `register_builder` (fee 5 bps), signed by the builder
-authority. It costs 10,124,360 lamports (0.0101 SOL): 8,371,840 and 1,747,520 of rent for
-the two new accounts, plus the 5,000-lamport fee. `pao register-page` (below) lets Temi do
-it from his own wallet. Details and the simulated cases are in `PROGRESS.md`.
+**Our builder is registered:** `FcweyJuwZBfkPfvvwu7gGi2LzvebgJZKvCAKnDEWaUA8`, Temi's
+wallet, at 5 bps.
+- Temi registered it on 2026-12-06 through `pao register-page` (below), from his own wallet.
+  Signature `3qQYKMNJ…RRE9LN`, 10,166,360 lamports: two accounts' rent plus a fee that
+  includes a priority fee Phantom added.
+- Read back from chain: `builder_state` is owned by Flight and holds fee_bps 5, and the
+  builder's trader account is at pda 0.
+- Flight wrapping uses it by default, and placing or ratcheting a stop through it works.
+
+**It can't collect fees yet.**
+- `register_trader` creates a trader account without Phoenix's `CAN_DEPOSIT` capability,
+  which only Phoenix's onboarding sets.
+- So a Flight fill that pays the builder fails in simulation with
+  `Trader(CapabilityDenied)`, at the fee deposit.
+- `shadow` and `pao demo` say so next to the builder. Until Phoenix onboards the account,
+  runs that show the fee pass `--stand-in-builder`. Details are in `PROGRESS.md`.
 
 ## Signing: production design and the demo key
 
@@ -193,9 +204,9 @@ shadow session <trader_account> <SYMBOL> <lead_minutes> [--rehearse]
   endpoint's answer with "open, after hours in `lead_minutes`" so it fires now (the
   position, mark and simulation stay real); outside the window it prints when it would fire.
 
-Add `--stand-in-builder` to any shadow command to name a registered builder's public key
-instead of our unregistered placeholder, so the simulation runs the whole Flight path.
-Without it, Flight refuses the placement (`InvalidAccountData`), as it should.
+Flight transactions name our builder by default. Add `--stand-in-builder` to any shadow
+command to name someone else's onboarded builder's public key instead: until Phoenix
+onboards ours, that is the way to see a fill pay the builder fee.
 
 Examples (traders and positions change; saved outputs are in `data/shadow/`):
 
@@ -280,8 +291,15 @@ cargo build --release
 
 Each simulation runs against the account and book as they are now, so record marks just
 before a demo: a replay of older marks prices its closes away from the book and shows "no
-fill". The shown position moves by the lots that filled. A saved run is in
-`data/shadow/demo-replay-EqnDH7-stand-in.txt`: 8 transactions, 0 failed, 1,150 lots to 0.
+fill". The shown position moves by the lots that filled.
+
+`--stand-in-builder` is there because our builder can't collect fees until Phoenix onboards
+its trader account. Two saved runs over `data/marks/sol-btc-fresh-600s.det` (recorded
+2026-12-06) show the difference on the same 482-lot long:
+- `data/shadow/demo-replay-4jFc9m-stand-in.txt`: 3 transactions, 0 failed, 482 lots to 0,
+  builder fees 0.1487 USDC.
+- `data/shadow/demo-replay-4jFc9m-ours.txt`: the Flight-wrapped ratchet succeeds, and every
+  fee-paying close fails with `TraderCapabilityDenied`.
 
 ## Architecture
 
@@ -310,7 +328,7 @@ Pinned to `phoenix-rise = "=0.17.0"`. CI runs fmt, clippy and tests on every PR.
 
 ## Verified and not verified
 
-Verified (tests, or simulations against mainnet on 2026-12-05):
+Verified (tests, or simulations against mainnet on 2026-12-05 and 2026-12-06):
 - Trailing stop: unit tests on literal prices, and a replay test that pins the full timeline
   of three stops over the 10-minute recording. A 0.80% trail on SOL ratcheted 5 times to a
   stop above its arming mark.
@@ -330,7 +348,14 @@ Verified (tests, or simulations against mainnet on 2026-12-05):
   simulation (`--rehearse`, Saturday, market after hours), it flattened an NVDA long of 1,648
   lots and a short of 67,967 lots, builder fee paid. Phoenix's equity books filled
   reduce-only closes while the calendar said `afterHours`.
-- Registering a builder: everything up to the funded send, by simulation.
+- Our builder is registered on chain (Temi's send, read back on 2026-12-06):
+  `builder_state` is owned by Flight with fee_bps 5, and the builder's trader account is at
+  pda 0.
+- With our builder (`shadow`, 2026-12-06):
+  - a Flight-wrapped ratchet succeeds (`4jFc9m…`, 58.93 → 61.35);
+  - a Flight-wrapped close fails with `Trader(CapabilityDenied)` at the fee deposit
+    (`78uctj…`, 1,529 lots);
+  - the same close with the stand-in pays a builder fee of 472,830 quote lots.
 - A position authority can't `WithdrawFunds`; the owner can (five delegated traders).
 - Recordings replay to their recorded summaries exactly.
 
@@ -350,11 +375,16 @@ Not verified:
 - The session exit firing on a real calendar transition: the next one is Friday
   2026-12-11 20:00 ET. Holiday overrides come from the endpoint, not from our own reading of
   the calendar file.
-- Anything live: no transaction has been sent.
+- Our builder collecting a fee. Its trader account needs Phoenix's onboarding first
+  (`CAN_DEPOSIT`).
+- Anything live beyond the builder registration, which Temi sent from his own wallet. We
+  have sent nothing.
 
 ## Safety
 
 - Shadow mode only. `SolanaRpc::call` refuses `sendTransaction`, and there is no send path.
+  The one transaction on chain is the builder registration, which Temi signed and sent
+  from his own wallet through `pao register-page`.
 - No wallet is funded, imported or created with real value. The local delegate key is
   git-ignored and holds nothing.
 - The stand-in builder (`E32qxm1PAH47vF3adQZR387PcSLseEYvuE9nPEy59pfJ`) is someone else's

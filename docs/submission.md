@@ -66,15 +66,16 @@ On screen: the fee numbers from `PROGRESS.md` (stand-in section).
 
 > Every order goes through Flight with our builder code at 5 basis points. Market orders
 > pay in the same transaction: in simulation, closing 1,811 SOL lots paid the builder 0.521
-> USDC, 5 bps of proceeds after Phoenix's fee. Conditional fills pay T+1. Registering the builder
-> is one transaction and about 0.01 SOL. We simulated it and stopped before sending.
+> USDC, 5 bps of proceeds after Phoenix's fee. Conditional fills pay T+1. Our builder is
+> registered on chain at 5 bps, for about 0.01 SOL; once Phoenix onboards its trading
+> account, those fees land in it.
 
 ### 2:50-3:00 Status
 
 On screen: the README's "Verified and not verified" list.
 
-> Everything you saw ran in shadow mode against mainnet. Next: register the builder, put
-> the key in Privy, and go live with a small position.
+> Everything you saw ran in shadow mode against mainnet. Next: get the builder account
+> onboarded by Phoenix, put the key in Privy, and go live with a small position.
 
 ## Demo video shot list (about 2:00)
 
@@ -118,14 +119,17 @@ of older marks prices its closes away from the book and shows "no fill".
   A `below` level just above the current mark fires on the first BTC tick.
 - **The trader closed their position** between prep and filming: pick another from
   `scout stops SOL`. Real accounts move within minutes.
-- **No network**: show `data/shadow/demo-replay-EqnDH7-stand-in.txt`, a saved run of shots 3
-  to 7, and `data/shadow/withdraw-denied-Bhbopn.txt`. In that saved run the cross close fills at
-  an average of 55.69 against a mark of 56.16, because the book was newer than the marks.
-  Say so if it's used.
+- **No network**: show `data/shadow/demo-replay-4jFc9m-stand-in.txt`, a saved run of shots 3
+  to 7 (recorded and simulated on 2026-12-06), and `data/shadow/withdraw-denied-Bhbopn.txt`.
+  The market was flat, so the stop arms at 61.74 and never ratchets further. The cross
+  close and the backstop each sell 241 lots at 61.74, paying a builder fee of 0.0744 USDC.
 
 ### Things not to say
 
 - That anything was sent or filled on chain. Fills are simulations against the live book.
-- That we earn fees today. The builder isn't registered; the demo names a registered
-  builder's public key (`--stand-in-builder`) so the simulation runs Flight end to end.
+- That we earn fees today. Our builder is registered (`FcweyJu…`, 5 bps), but its trader
+  account isn't onboarded by Phoenix yet, so a fill paying it fails with
+  `Trader(CapabilityDenied)`. The demo names an onboarded builder's public key
+  (`--stand-in-builder`), so the simulation shows the fee end to end. Say "registered,
+  awaiting Phoenix onboarding" if asked.
 - That the keeper's firing was shown. The keeper isn't simulated; the backstop is.

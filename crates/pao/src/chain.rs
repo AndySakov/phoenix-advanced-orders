@@ -2,7 +2,7 @@
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
-use phoenix_rise::accounts::trader::Trader;
+use phoenix_rise::accounts::trader::{Trader, TraderCapabilityKind};
 use serde_json::json;
 use solana_pubkey::Pubkey;
 
@@ -77,4 +77,26 @@ fn positions(t: &Trader<'_>) -> Vec<(u64, i64)> {
     t.positions()
         .map(|(id, p)| (id, p.to_position().base_lot_position.as_inner()))
         .collect()
+}
+
+/// Whether a trader account can take a deposit: Flight pays a market order's builder fee
+/// into the builder's trader account, and Phoenix refuses it (`Trader(CapabilityDenied)`)
+/// without `CAN_DEPOSIT`. `register_trader` leaves it off; Phoenix's onboarding sets it.
+pub fn can_receive_fees(trader_account_data: &[u8]) -> anyhow::Result<bool> {
+    Ok(Trader::try_from_account_bytes(trader_account_data)?
+        .header
+        .capability_flags()
+        .allows(TraderCapabilityKind::DepositCollateral))
+}
+
+/// [`can_receive_fees`] for `builder`'s trader account at pda 0, sub 0 (`None`: no account).
+pub async fn builder_can_receive_fees(
+    rpc: &SolanaRpc,
+    builder: Pubkey,
+) -> anyhow::Result<Option<bool>> {
+    let account = phoenix_rise::ix::prelude::get_trader_address(&builder, 0, 0);
+    account_data(rpc, account)
+        .await?
+        .map(|d| can_receive_fees(&d))
+        .transpose()
 }

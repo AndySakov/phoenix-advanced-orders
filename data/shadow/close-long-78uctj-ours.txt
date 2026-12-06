@@ -1,0 +1,40 @@
+builder: ours FcweyJuwZBfkPfvvwu7gGi2LzvebgJZKvCAKnDEWaUA8 (registered, 5 bps)
+  its trader account isn't onboarded (no CAN_DEPOSIT): Flight-wrapped fills that pay the builder fail with Trader(CapabilityDenied)
+live mark 61.84 at slot 478301472
+trader 78uctjAoXKCPsV4avwkd78je8Za438bjRMzzZxsFaQyj at slot 478301476
+  owner Dz2XtYFmiAEG2hqJsYx9TMd4PyXAiMdeYAPA5eF2AWqV
+  position authority 9uw9bqzWg2NKpqfaVAyFTU9bKejvNZGScQ65XqEy1r8P
+  subaccount 0 SOL base lots 1529
+order ReduceOnlyIoc { symbol: "SOL", side: Ask, base_lots: 1529, limit_price: 61.2216, client_order_id: 1 }
+fee payer Dz2XtYFmiAEG2hqJsYx9TMd4PyXAiMdeYAPA5eF2AWqV (position authority holds 0 lamports)
+builder_state GSJR4pT4rKJ59th8oLgLSpbXx5ww913pfg75nVHovnpD exists on chain: true
+
+== owner wallet, flight without the position-authority tail: err {"InstructionError":[1,{"Custom":16385}]}
+
+== real position authority, unwrapped: 636 bytes, slot 478301481, units Some(119411), err none
+  Program log: Phoenix Eternal: Place Market Order
+  trade by 78uctjAoXKCPsV4avwkd78je8Za438bjRMzzZxsFaQyj: Ask 1529 base lots for 945992300 quote lots, fee 331098 quote lots, position after 0
+  13 Phoenix events
+
+== real position authority, flight: 876 bytes, slot 478301482, units Some(214573), err {"InstructionError":[1,{"Custom":16385}]}
+  Program log: Phoenix Flight: Proxy
+  Program log: Phoenix Eternal: Place Market Order
+  Program log: Phoenix Eternal: Authorized Transfer Collateral
+  Program log: Ensure selected trader capability failed: Trader(CapabilityDenied)
+  Program log: deposit_and_validate_margin_state_change for TransferCollateralRegular: failed to deposit collateral
+  Program EtrnLzgbS7nMMy5fbD42kXiUzGg8XQzJ972Xtk1cjWih failed: custom program error: 0x4001
+  Program F1ightu9cujFYo34k9CabifLrJT8qzfDVM2Q7BqhJn2W failed: custom program error: 0x4001
+  trade by 78uctjAoXKCPsV4avwkd78je8Za438bjRMzzZxsFaQyj: Ask 1529 base lots for 945839400 quote lots, fee 331044 quote lots, position after 0
+  14 Phoenix events
+
+== our local delegate, unwrapped: 636 bytes, slot 478301483, units Some(7889), err {"InstructionError":[1,"IncorrectAuthority"]}
+  Program log: Phoenix Eternal: Place Market Order
+  Program EtrnLzgbS7nMMy5fbD42kXiUzGg8XQzJ972Xtk1cjWih failed: Incorrect authority provided
+  1 Phoenix events
+
+== our local delegate, flight: 876 bytes, slot 478301484, units Some(39672), err {"InstructionError":[1,"IncorrectAuthority"]}
+  Program log: Phoenix Flight: Proxy
+  Program log: Phoenix Eternal: Place Market Order
+  Program EtrnLzgbS7nMMy5fbD42kXiUzGg8XQzJ972Xtk1cjWih failed: Incorrect authority provided
+  Program F1ightu9cujFYo34k9CabifLrJT8qzfDVM2Q7BqhJn2W failed: Incorrect authority provided
+  1 Phoenix events
