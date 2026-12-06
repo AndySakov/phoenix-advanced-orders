@@ -513,6 +513,19 @@ impl<'a> Demo<'a> {
                     mark,
                 ));
             }
+            Step::KeptLive {
+                slot: _,
+                mark,
+                stop,
+            } => {
+                let text = format!(
+                    "{} at mark {}: the trader's stop {} is already tighter than the trail, so it stays · nothing to place",
+                    s.key("[trail] ARMED  "),
+                    self.price(mark),
+                    s.bold(&self.price(stop))
+                );
+                self.line(&text);
+            }
             Step::NewHigh { .. } | Step::Backstop { .. } | Step::Closed { .. } => {}
         }
         Ok(())
@@ -800,6 +813,7 @@ async fn main() -> anyhow::Result<()> {
                 min_step: 5,
                 min_interval_slots: 25,
             },
+            live_stop: stops.first().map(|(_, trigger)| *trigger),
         })
         .into_iter()
         .collect();

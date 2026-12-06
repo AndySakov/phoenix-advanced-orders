@@ -504,10 +504,14 @@ the demo) wrote a failing probe for each suspected bug.
   slot before the read a close was sized from (a lagging clock or RPC) made that same read
   fresh again, and it sent a second 905-lot close. Now the next fresh slot is at least one past
   the sizing read. The demo settles at `read_slot + 1`, so it wasn't affected.
+- **Arming replaced the trader's tighter stop** (fixed). `pao demo` and `shadow replay`
+  cancelled the trader's live stop and placed the trail's first stop without comparing
+  (`shadow ratchet` did compare). A 3% trail on `EqnDH7Vg…` (live stop 55.00) would have
+  replaced it with about 54.18. `TrailingSpec.live_stop` and `TrailingStop::arm_over` now
+  start the trail from the live stop when it is at least as tight (`Step::KeptLive`, nothing
+  placed). Re-run: `pao demo … --trail 300` prints KeptLive and simulates 0 transactions.
 
 Queued (each its own PR):
-- Arming replaces the trader's live stop without comparing: `pao demo` and `shadow replay`
-  would loosen a tighter stop the trader already had (`shadow ratchet` checks). After #4.
 - A cross order whose reference fires before the target market has a mark is dropped:
   the Book has moved it to firing and nothing re-offers it. After #4.
 - `Engine::new` doesn't validate trailing configs; `--trail 0` arms nothing, silently.

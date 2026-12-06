@@ -497,6 +497,7 @@ async fn replay(
             min_step: 5,
             min_interval_slots: 25,
         },
+        live_stop: Some(old),
     };
     let file = std::fs::read(&recording)?;
     let exchange = std::fs::read("data/exchange/exchange.json")?;
@@ -581,6 +582,14 @@ async fn replay(
                 continue;
             }
             Step::NewHigh { .. } => continue,
+            Step::KeptLive { slot, mark, stop } => {
+                println!(
+                    "slot {slot}  armed at mark {}: live stop #{index} at {} is already tighter than the trail, so it stays; nothing to place",
+                    price(mark),
+                    price(stop)
+                );
+                continue;
+            }
         };
         let (ixs, read) = match stop {
             Some(stop) => {

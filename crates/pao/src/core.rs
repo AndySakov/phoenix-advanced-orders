@@ -74,6 +74,9 @@ pub struct TrailingSpec {
     pub id: String,
     pub symbol: String,
     pub config: crate::trailing::TrailConfig,
+    /// The trader's live native stop, in ticks, if the trail replaces one: arming never
+    /// loosens it.
+    pub live_stop: Option<u64>,
 }
 
 /// A trailing-stop step, in mark order.
@@ -170,7 +173,10 @@ impl<'a> Engine<'a> {
             }
             let steps = match stop {
                 Some(s) => s.on_mark(tick.slot, mark),
-                None => match TrailingStop::arm(spec.config, tick.slot, mark) {
+                None => match spec.live_stop.map_or_else(
+                    || TrailingStop::arm(spec.config, tick.slot, mark),
+                    |live| TrailingStop::arm_over(spec.config, tick.slot, mark, live),
+                ) {
                     Ok((s, step)) => {
                         *stop = Some(s);
                         vec![step]
