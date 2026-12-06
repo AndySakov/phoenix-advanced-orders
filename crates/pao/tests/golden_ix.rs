@@ -3,8 +3,8 @@
 //! `sha256("global:<name>")[..8]`.
 
 use pao::executor::{
-    Delegation, Executor, ReduceOnlyIoc, metadata_from_json, placeholder_builder,
-    render_instruction, store_from_json,
+    Delegation, Executor, ReduceOnlyIoc, metadata_from_json, our_builder, render_instruction,
+    store_from_json,
 };
 use phoenix_rise::ix::types::Side;
 use solana_instruction::Instruction;
@@ -43,7 +43,7 @@ async fn build() -> (Instruction, Instruction) {
     let store =
         store_from_json(&std::fs::read(format!("{ROOT}/data/exchange/snapshot.json")).unwrap())
             .unwrap();
-    let executor = Executor::new(&metadata, store, placeholder_builder());
+    let executor = Executor::new(&metadata, store, our_builder());
     let ix = executor.reduce_only_ioc(who(), &order()).await.unwrap();
     let wrapped = executor.wrap(ix.clone(), who()).unwrap();
     (ix, wrapped)
@@ -95,12 +95,7 @@ async fn flight_wraps_the_order_verbatim_with_the_position_authority_tail() {
         wrapped.data.ends_with(&ix.data),
         "inner data is appended as is"
     );
-    assert!(
-        wrapped
-            .accounts
-            .iter()
-            .any(|a| a.pubkey == placeholder_builder())
-    );
+    assert!(wrapped.accounts.iter().any(|a| a.pubkey == our_builder()));
     assert!(
         wrapped.accounts.len() > ix.accounts.len(),
         "{} wrapped accounts, {} inner",
@@ -146,5 +141,40 @@ fn the_stand_in_builder_is_the_registered_one_scouted_on_chain() {
             .parse()
             .unwrap()
     );
-    assert_ne!(stand_in, placeholder_builder());
+    assert_ne!(stand_in, our_builder());
+}
+
+#[test]
+fn our_builder_is_the_one_temi_registered() {
+    let ours = pao::executor::our_builder();
+    assert_eq!(
+        phoenix_rise::ix::flight::get_flight_builder_state_address(&ours).unwrap(),
+        "GSJR4pT4rKJ59th8oLgLSpbXx5ww913pfg75nVHovnpD"
+            .parse()
+            .unwrap()
+    );
+    assert_eq!(
+        phoenix_rise::ix::prelude::get_trader_address(&ours, 0, 0),
+        "27M9AcPRL32UngegXPuCDvW72m3dx43xRK42X4S9BpUh"
+            .parse()
+            .unwrap()
+    );
+}
+
+#[test]
+fn only_an_onboarded_builder_account_can_receive_fees() {
+    use base64::Engine as _;
+    let read = |name: &str| {
+        base64::engine::general_purpose::STANDARD
+            .decode(
+                std::fs::read_to_string(format!("{ROOT}/data/accounts/{name}.b64"))
+                    .unwrap()
+                    .trim(),
+            )
+            .unwrap()
+    };
+    // Registered directly with register_trader: flags 0x6, no CAN_DEPOSIT.
+    assert!(!pao::chain::can_receive_fees(&read("builder-trader-27M9Ac-ours")).unwrap());
+    // Onboarded through Phoenix: flags 0x3e.
+    assert!(pao::chain::can_receive_fees(&read("builder-trader-8yg2JR-stand-in")).unwrap());
 }

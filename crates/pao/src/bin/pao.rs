@@ -26,8 +26,8 @@ use pao::chain;
 use pao::core::{CrossFiring, Engine, EngineStep, TimelineEntry, TrailingSpec};
 use pao::cross::{Action, CrossOrder, Step as CrossStep, When};
 use pao::executor::{
-    Delegation, Executor, NativeStop, ReduceOnlyIoc, Simulation, metadata_from_json,
-    placeholder_builder, simulate_reading, stand_in_builder, store_from_json, unsigned_transaction,
+    Delegation, Executor, NativeStop, ReduceOnlyIoc, Simulation, metadata_from_json, our_builder,
+    simulate_reading, stand_in_builder, store_from_json, unsigned_transaction,
 };
 use pao::mark::MarkTick;
 use pao::report;
@@ -117,7 +117,7 @@ fn parse(mut args: Vec<String>) -> anyhow::Result<Args> {
         builder: if stand_in {
             stand_in_builder()
         } else {
-            placeholder_builder()
+            our_builder()
         },
         stand_in,
         backstop_slots,
@@ -883,8 +883,15 @@ async fn main() -> anyhow::Result<()> {
         s.key("signer  "),
         t.position_authority
     );
+    let fees = match chain::builder_can_receive_fees(&demo.rpc, args.builder).await? {
+        Some(true) => "",
+        Some(false) => {
+            " · its trader account isn't onboarded, so fills that pay it fail (CapabilityDenied)"
+        }
+        None => " · it has no trader account, so Flight refuses it",
+    };
     println!(
-        "{} {}",
+        "{} {}{fees}",
         s.key("builder "),
         if args.stand_in {
             format!(
@@ -892,10 +899,7 @@ async fn main() -> anyhow::Result<()> {
                 args.builder
             )
         } else {
-            format!(
-                "{} · unregistered placeholder: Flight refuses it (pass --stand-in-builder)",
-                args.builder
-            )
+            format!("{} · our registered Flight builder, 5 bps", args.builder)
         }
     );
     if let Some((i, t)) = stops.first() {
@@ -1027,7 +1031,7 @@ mod tests {
         .unwrap();
         assert_eq!((a.symbol.as_str(), a.trail_bps), ("SOL", Some(80)));
         assert!(matches!(a.source, Source::Replay { speed, .. } if speed == 20.0));
-        assert_eq!(a.builder, placeholder_builder());
+        assert_eq!(a.builder, our_builder());
         assert_eq!(a.backstop_slots, pao::trailing::DEFAULT_BACKSTOP_SLOTS);
     }
 

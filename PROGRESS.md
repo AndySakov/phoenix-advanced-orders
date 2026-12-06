@@ -14,7 +14,8 @@ or see his key.
    explanation timeline.
 2. **Delegate key: a local keypair.** The Privy policy is described in the README as the
    production design.
-3. **Flight builder at 5 bps is wanted, but not registered.** Registering needs an on-chain
+3. **Flight builder at 5 bps is wanted, but not registered.** (Registered by Temi on
+   2026-12-06; see "Builder registered".) Registering needs an on-chain
    transaction from a funded wallet. What it needs is below, for Temi to decide later.
 4. **(Second round)** Shadow runs may name a real registered builder's public key, behind
    an explicit flag, to show the full Flight path. Attempt registration in simulation and
@@ -69,9 +70,9 @@ Other notes:
 - **Payouts:** a market order's builder fee lands in the same transaction: 5 bps of
   proceeds after Phoenix's fee (see the stand-in section). Conditional-order fills (our
   ratcheted stops) pay as pending, T+1, and the builder authority must claim them.
-- **Not verified:** that a freshly registered 1-position builder trader account receives a
-  Flight fee (the stand-in's 5,360-byte account does). Testing it would need a builder trader
-  account at pda 1, which `Executor` doesn't support, or a funded key.
+- ~~Not verified: that a freshly registered 1-position builder trader account receives a
+  Flight fee.~~ Answered 2026-12-06: it doesn't until Phoenix onboards it (no `CAN_DEPOSIT`;
+  see "Our builder as the default").
 
 ## Step 1: workspace, triggers, det, mark feed (done)
 
@@ -579,8 +580,8 @@ GitHub closed when #8's branch was deleted):
 Next:
 - `withdraw` should print the subaccount index, so "cross" and "isolated" in the table are
   in the saved output (#7 review, non-blocking).
-- Re-record `data/shadow/demo-replay-EqnDH7-stand-in.txt`: it still shows the old "can't
-  withdraw" header line.
+- ~~Re-record the saved demo run.~~ Done: `data/shadow/demo-replay-4jFc9m-{stand-in,ours}.txt`
+  replace `demo-replay-EqnDH7-stand-in.txt`.
 - Before filming: record fresh marks within 10 minutes (`docs/submission.md`, Prep).
 - Follow-ups not planned: a failed `PlaceStop` in the demo isn't retried; the Backstop has
   no in-flight guard; a session flatten that doesn't fill isn't retried; the session exit
@@ -654,8 +655,72 @@ connection, nor the wallet's acceptance of the bytes, nor the HTTP layer has bee
 Whether either new account's rent can be recovered: phoenix-rise has `CloseTraderAccount`,
 but no Flight instruction that closes `builder_state` was found.
 
-Next after Temi registers: point `Executor` at his wallet's key instead of
-`--stand-in-builder`.
+Done after Temi registered: `our_builder()` is the default (see "Our builder as the
+default").
+
+## Builder registered (Temi, 2026-12-06), verified read-only
+
+Temi registered through `pao register-page` from his own wallet. Found with
+`getProgramAccounts` (Flight, 216-byte accounts, 186 of them) and `getSignaturesForAddress`
+on each: one `builder_state` had a history that began in the last two hours. Every value
+below is read from chain at finalized commitment.
+
+- **Builder authority:** `FcweyJuwZBfkPfvvwu7gGi2LzvebgJZKvCAKnDEWaUA8`
+- **Signature:** `3qQYKMNJVvqkcewDz1awVsGjYBJkbaTUiqBNHVf1CT7aUyu9bFZQ2aEZJUiFrCfjmhnGERuHfoWLBWuKw9RRE9LN`,
+  slot 478,296,664, 2026-12-06 22:17:46 EAT, finalized, no error, 41,165 CU.
+- **`builder_state`** `GSJR4pT4rKJ59th8oLgLSpbXx5ww913pfg75nVHovnpD`: owner Flight, 216 bytes,
+  1,747,520 lamports, authority at offset 8 = the key above, trader account at 40 =
+  `27M9Ac…`, **fee_bps 5**.
+- **Builder trader account** `27M9AcPRL32UngegXPuCDvW72m3dx43xRK42X4S9BpUh`: pda 0, sub 0
+  (where `Executor` looks), owner Phoenix, 1,520 bytes, 8,371,840 lamports.
+- **Cost: 10,166,360 lamports** (0.0102 SOL) left the wallet: 10,119,360 rent + 47,000 fee.
+  The fee is 5,000 base plus a 42,000 priority fee Phantom added: ComputeBudget limit
+  420,000 CU at 100,000 micro-lamports per CU. Phantom also added a Lighthouse assertion.
+  Our two instructions landed byte for byte as the page built them; the 42,000 over the
+  page's 10,124,360 is the priority fee.
+
+## Our builder as the default (PR: real builder)
+
+`executor::our_builder()` is Temi's key, and `pao` and `shadow` use it unless
+`--stand-in-builder` is passed. The unregistered placeholder is deleted. The golden files
+changed only in the builder's three accounts (authority, trader account, `builder_state`).
+
+**Finding: Flight can't pay a builder fee into our trader account yet.**
+- A Flight-wrapped fill that pays the builder fails with `Trader(CapabilityDenied)`, at the
+  deposit into `27M9Ac…` ("Ensure selected trader capability failed",
+  `deposit_and_validate_margin_state_change for TransferCollateralRegular`).
+- Phoenix trader capability flags are the cause:
+  - `register_trader` created `27M9Ac…` with flags `0x6` (place limit and market orders).
+  - The stand-in's account and ordinary traders have `0x3e`, which adds `CAN_DEPOSIT`,
+    `CAN_WITHDRAW` and risk-increase.
+  - Only `onboard_trader_delegated` (Phoenix's delegated onboarding authority) or Flight's
+    `onboard_trader` (a builder's onboarder signer) set them, and we can sign neither.
+- This answers the old "not verified": a freshly registered 1-position builder account does
+  **not** receive fees until Phoenix onboards it.
+- Same trade, same slot range (`78uctj…` closing 1,529 SOL lots):
+  - stand-in: fills, builder fee 472,830 quote lots to `8yg2JR…`;
+  - ours: `Custom(16385)`.
+- Placing or ratcheting a stop through Flight pays nothing and works with our builder:
+  `4jFc9m…` 58.93 → 61.35, Flight-wrapped, no error.
+- `pao demo` over a fresh recording (`data/marks/sol-btc-fresh-600s.det`, 2026-12-06),
+  same trader (`4jFc9m…`, 482 lots), `--trail 20 --cross "BTC below 46100 close 50"`:
+  - stand-in: 3 transactions, 0 failed, 482 → 0. The cross close and the backstop each pay
+    0.0744 USDC, 5 bps of proceeds after Phoenix's fee.
+  - ours: the ratchet succeeds. The cross close and every backstop retry fail with
+    `TraderCapabilityDenied` (78 simulated, 77 failed).
+  - Saved: `data/shadow/demo-replay-4jFc9m-{stand-in,ours}.txt`,
+    `close-long-78uctj-{ours,stand-in}.txt`, `ratchet-long-4jFc9m-ours.txt`.
+- Not rerun: `shadow session --rehearse` (NVDA). Its close is the same Flight-wrapped
+  reduce-only IOC, so it would hit the same `CapabilityDenied`.
+- `chain::can_receive_fees` reads the flag. `shadow` and `pao demo` print it next to the
+  builder, so a demo says why a close fails instead of showing a bare `0x4001`. A test
+  pins both accounts' bytes (`data/accounts/`).
+
+BLOCKED: Temi: Phoenix has to onboard the builder trader account `27M9Ac…` (set
+`CAN_DEPOSIT`) before Flight can pay builder fees into it. The likely path is signing up in
+Phoenix's app with the builder wallet (`FcweyJu…`). Not verified: whether that onboards the
+existing pda-0 account, and whether an access code is needed. Until then, demos that show
+the fee use `--stand-in-builder`.
 
 ## CI (done)
 

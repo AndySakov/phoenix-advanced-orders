@@ -1,0 +1,2 @@
+BTC: 11961 ticks, 2693 updates, slots 478300601..478303403, first 46179 last 46111 low 46054 high 46196
+SOL: 11961 ticks, 2693 updates, slots 478300601..478303403, first 61.87 last 61.72 low 61.69 high 61.88

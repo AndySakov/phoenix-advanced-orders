@@ -22,15 +22,15 @@
 //! target's mark is already through it). The simulated post-state is fed back as the next
 //! position read, which shows the order finishing without a second transaction.
 //!
-//! Flight transactions name our unregistered placeholder builder, which Flight refuses. With
+//! Flight transactions name our registered builder (`our_builder`, 5 bps). With
 //! `--stand-in-builder` they name someone else's registered builder instead, by public key
-//! only, so the simulation runs the whole Flight path.
+//! only.
 
 use std::path::Path;
 
 use pao::chain;
 use pao::executor::{
-    Delegation, Executor, ReduceOnlyIoc, metadata_from_json, placeholder_builder, simulate,
+    Delegation, Executor, ReduceOnlyIoc, metadata_from_json, our_builder, simulate,
     stand_in_builder, store_from_json, unsigned_transaction,
 };
 use pao::report;
@@ -52,12 +52,17 @@ async fn main() -> anyhow::Result<()> {
         );
         stand_in_builder()
     } else {
-        println!(
-            "builder: placeholder {} (unregistered)",
-            placeholder_builder()
-        );
-        placeholder_builder()
+        println!("builder: ours {} (registered, 5 bps)", our_builder());
+        our_builder()
     };
+    match chain::builder_can_receive_fees(&SolanaRpc::from_env(), builder).await? {
+        Some(true) => println!("  its trader account can receive Flight fees"),
+        Some(false) => println!(
+            "  its trader account isn't onboarded (no CAN_DEPOSIT): Flight-wrapped fills that pay \
+             the builder fail with Trader(CapabilityDenied)"
+        ),
+        None => println!("  it has no trader account at pda 0, sub 0: Flight refuses it"),
+    }
     let backstop_slots = match args.iter().position(|a| a == "--backstop-slots") {
         Some(i) => {
             let n = args
@@ -133,7 +138,7 @@ async fn main() -> anyhow::Result<()> {
              shadow replay <trader> <SYMBOL> <recording.det> <trail_bps> | \
              shadow cross <trader> <TARGET> <REF> <below|above> <level> <recording.det> <close PCT|stop PRICE> | \
              shadow session <trader> <SYMBOL> <lead_minutes> [--rehearse]; \
-             add --stand-in-builder to simulate Flight with a registered builder"
+             add --stand-in-builder to name someone else's registered builder instead of ours"
         ),
     }
 }

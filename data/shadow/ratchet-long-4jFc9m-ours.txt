@@ -1,0 +1,25 @@
+builder: ours FcweyJuwZBfkPfvvwu7gGi2LzvebgJZKvCAKnDEWaUA8 (registered, 5 bps)
+  its trader account isn't onboarded (no CAN_DEPOSIT): Flight-wrapped fills that pay the builder fail with Trader(CapabilityDenied)
+live mark 61.85 at slot 478301515
+trader 4jFc9mvciEyVPYmtRMkvt9x935i7K75uj55GwngHvMAF at slot 478301519: SOL Long 482 base lots
+  position authority GQXd1bi9cQzBogjPxXGfc1PMWEDfEBmhwRCoTSDHeW1d
+  live native stops on SOL: [(1, 5893)]
+ratchet #1: trigger 5893 -> 6135 ticks (58.93 -> 61.35), IOC at 60.12
+fee payer GQXd1bi9cQzBogjPxXGfc1PMWEDfEBmhwRCoTSDHeW1d (position authority holds 9980841 lamports)
+
+== real position authority, unwrapped: 599 bytes, slot 478301521, units Some(22347), err none
+  Program log: Phoenix Eternal: CancelConditionalOrder
+  Program log: Phoenix Eternal: Place Position Conditional Order
+  Program log: Phoenix Eternal: PlacePositionConditionalOrder
+  live native stops after: [(1, 6135)]
+
+== real position authority, flight: 839 bytes, slot 478301522, units Some(52002), err none
+  Program log: Phoenix Eternal: CancelConditionalOrder
+  Program log: Phoenix Flight: Proxy
+  Program log: Phoenix Eternal: Place Position Conditional Order
+  Program log: Phoenix Eternal: PlacePositionConditionalOrder
+  live native stops after: [(1, 6135)]
+
+== our local delegate, unwrapped: 695 bytes, slot 478301523, units Some(6779), err {"InstructionError":[1,"IncorrectAuthority"]}
+  Program log: Phoenix Eternal: CancelConditionalOrder
+  Program EtrnLzgbS7nMMy5fbD42kXiUzGg8XQzJ972Xtk1cjWih failed: Incorrect authority provided

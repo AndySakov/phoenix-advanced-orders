@@ -4,7 +4,7 @@
 //! computed outside the SDK.
 
 use pao::executor::{
-    Delegation, Executor, NativeStop, metadata_from_json, placeholder_builder, render_instruction,
+    Delegation, Executor, NativeStop, metadata_from_json, our_builder, render_instruction,
     store_from_json,
 };
 use pao::trailing::PositionSide;
@@ -32,7 +32,7 @@ fn ratchet() -> Vec<Instruction> {
     let store =
         store_from_json(&std::fs::read(format!("{ROOT}/data/exchange/snapshot.json")).unwrap())
             .unwrap();
-    let executor = Executor::new(&metadata, store, placeholder_builder());
+    let executor = Executor::new(&metadata, store, our_builder());
     // 55.05 trailed 0.80% is 54.60; IOC 2% past it is 53.50.
     let stop = NativeStop::with_slippage(PositionSide::Long, 5460, 200);
     executor.ratchet(who(), &metadata, "SOL", 1, stop).unwrap()
@@ -99,12 +99,7 @@ fn the_ratchet_cancels_then_places_through_flight() {
     let has = |needle: &[u8]| place.data.windows(needle.len()).any(|w| w == needle);
     assert!(has(&5460u64.to_le_bytes()), "trigger 54.60");
     assert!(has(&5350u64.to_le_bytes()), "execution 53.50");
-    assert!(
-        place
-            .accounts
-            .iter()
-            .any(|a| a.pubkey == placeholder_builder())
-    );
+    assert!(place.accounts.iter().any(|a| a.pubkey == our_builder()));
 
     // The position authority is the only signing key (the placement lists it twice: as
     // the trader wallet and as the rent payer).
