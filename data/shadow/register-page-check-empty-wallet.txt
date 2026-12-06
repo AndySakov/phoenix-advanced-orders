@@ -1,12 +1,12 @@
 wallet BdVyeSfwrGaFrGG8JCGWmm3sKtTBBxMX6YYaNYL1rSc9
   trader account (pda 0, sub 0) D79js58BDBcG74jPW8Ck8BUf9oanmm3PYX9kEhZegDsJ
   builder_state 6spMwYC6crfkUw3FbKDNmAvwidd1GbXwcGYceLKesY9y
-  blockhash EWLm4ujiZki6orFPh8ThZAfbyZrMMupYZnMcf1eBKD4G
+  blockhash Bvxk4nv5p3q8Hjgy9vEGmLDNf5YWn5JzBtbTQ4pxiUXq
 instructions:
   Phoenix (EtrnLzgbS7nMMy5fbD42kXiUzGg8XQzJ972Xtk1cjWih) register_trader: max_positions 1, trader_pda_index 0, subaccount_index 0
   Flight (F1ightu9cujFYo34k9CabifLrJT8qzfDVM2Q7BqhJn2W) register_builder: fee_bps 5, trader_pda_index 0, subaccount_index 0
 creates:
   of which network fee: 5000 lamports (0.000005 SOL)
-simulation: slot 478287248, 0 CU, failed: "InvalidAccountForFee"
+simulation: slot 478290924, 0 CU, failed: "InvalidAccountForFee"
 signing offered: no
   refused: simulation failed: "InvalidAccountForFee"

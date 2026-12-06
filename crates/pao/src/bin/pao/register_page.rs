@@ -10,6 +10,7 @@
 //! ```
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use pao::register::{Review, prepare, verify};
 use pao::rpc::SolanaRpc;
@@ -22,6 +23,9 @@ const PAGE: &str = include_str!("register_page.html");
 const DEFAULT_PORT: u16 = 8399;
 const MAX_HEAD: usize = 16 * 1024;
 const MAX_BODY: usize = 4 * 1024;
+/// One connection is served at a time: an idle socket (a browser preconnect) is dropped after
+/// this instead of stalling the next request.
+const READ_TIMEOUT: Duration = Duration::from_secs(5);
 const USAGE: &str = "usage: pao register-page [--port N] | pao register-page --check <PUBKEY>";
 
 pub async fn run(mut args: Vec<String>) -> anyhow::Result<()> {
@@ -49,15 +53,18 @@ pub async fn run(mut args: Vec<String>) -> anyhow::Result<()> {
     );
     loop {
         let (mut stream, _) = listener.accept().await?;
-        if let Err(e) = serve(&mut stream, &rpc, port).await {
+        let req = match tokio::time::timeout(READ_TIMEOUT, read_request(&mut stream)).await {
+            Ok(Ok(req)) => req,
+            Ok(Err(e)) => {
+                eprintln!("bad request: {e:#}");
+                let _ = error(&mut stream, 400, "bad request").await;
+                continue;
+            }
+            Err(_) => continue,
+        };
+        if let Err(e) = serve(&mut stream, req, &rpc, port).await {
             eprintln!("request failed: {e:#}");
-            let _ = respond(
-                &mut stream,
-                500,
-                "application/json",
-                &json!({"error": format!("{e:#}")}).to_string(),
-            )
-            .await;
+            let _ = error(&mut stream, 500, &format!("{e:#}")).await;
         }
     }
 }
@@ -108,8 +115,12 @@ async fn read_request(stream: &mut TcpStream) -> anyhow::Result<Request> {
     })
 }
 
-async fn serve(stream: &mut TcpStream, rpc: &SolanaRpc, port: u16) -> anyhow::Result<()> {
-    let req = read_request(stream).await?;
+async fn serve(
+    stream: &mut TcpStream,
+    req: Request,
+    rpc: &SolanaRpc,
+    port: u16,
+) -> anyhow::Result<()> {
     eprintln!("{} {}", req.method, req.path);
     // Only pages served from this address may call it: refuses DNS rebinding (wrong Host) and
     // other sites posting from the same browser (wrong Origin).
@@ -118,7 +129,12 @@ async fn serve(stream: &mut TcpStream, rpc: &SolanaRpc, port: u16) -> anyhow::Re
     if req.headers.get("host") != Some(&host)
         || (req.method == "POST" && req.headers.get("origin") != Some(&origin))
     {
-        return respond(stream, 403, "text/plain", "forbidden").await;
+        return error(
+            stream,
+            403,
+            &format!("forbidden: open http://{host} (not localhost)"),
+        )
+        .await;
     }
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/") => respond(stream, 200, "text/html; charset=utf-8", PAGE).await,
@@ -148,7 +164,7 @@ async fn serve(stream: &mut TcpStream, rpc: &SolanaRpc, port: u16) -> anyhow::Re
             let signature = body["signature"]
                 .as_str()
                 .ok_or_else(|| anyhow::anyhow!("no signature"))?;
-            let landed = verify(rpc, authority, signature).await?;
+            let landed = verify(rpc, authority, signature, body["reviewed_out"].as_u64()).await?;
             respond(
                 stream,
                 200,
@@ -157,7 +173,7 @@ async fn serve(stream: &mut TcpStream, rpc: &SolanaRpc, port: u16) -> anyhow::Re
             )
             .await
         }
-        _ => respond(stream, 404, "text/plain", "not found").await,
+        _ => error(stream, 404, "not found").await,
     }
 }
 
@@ -168,6 +184,16 @@ fn key(body: &Value, field: &str) -> anyhow::Result<Pubkey> {
         .parse()?)
 }
 
+async fn error(stream: &mut TcpStream, status: u16, message: &str) -> anyhow::Result<()> {
+    respond(
+        stream,
+        status,
+        "application/json",
+        &json!({ "error": message }).to_string(),
+    )
+    .await
+}
+
 async fn respond(
     stream: &mut TcpStream,
     status: u16,
@@ -176,6 +202,7 @@ async fn respond(
 ) -> anyhow::Result<()> {
     let reason = match status {
         200 => "OK",
+        400 => "Bad Request",
         403 => "Forbidden",
         404 => "Not Found",
         _ => "Internal Server Error",
@@ -217,11 +244,13 @@ fn render(r: &Review) -> String {
     out += "creates:\n";
     for c in &r.creates {
         out += &format!(
-            "  {} {}: {} bytes, {}\n",
+            "  {} {}: {} bytes, {} (rent-exempt minimum {})\n",
             c.name,
             c.address,
             c.bytes,
-            sol(c.lamports)
+            sol(c.lamports),
+            c.rent_exempt_minimum
+                .map_or_else(|| "unknown".into(), |m| m.to_string())
         );
     }
     if let Some(o) = r.lamports_out {

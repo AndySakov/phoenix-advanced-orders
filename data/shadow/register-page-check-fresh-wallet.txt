@@ -2,14 +2,14 @@ wallet 5tzFkiKscXHK5ZXCGbXZxdw7gTjjD1mBwuoFbhUvuAi9
   balance 66364542729 lamports (66.364543 SOL)
   trader account (pda 0, sub 0) GQg6bmcxLBaXENqkVBqSYVU7VLBfeFHWXxAZGfzrfnyS
   builder_state 6ycH322SV8Nrn1yayQPosyNoG6cQDAMemeH4kqeJ2cnq
-  blockhash 9ig1XBkyNnNfGp5Fo94CvMKJvuEuXB6sr92Q4aaeLRm9
+  blockhash cdoVsipC4nistc1SJVKkn611NeT2fVD3ZywAKc4HwnS
 instructions:
   Phoenix (EtrnLzgbS7nMMy5fbD42kXiUzGg8XQzJ972Xtk1cjWih) register_trader: max_positions 1, trader_pda_index 0, subaccount_index 0
   Flight (F1ightu9cujFYo34k9CabifLrJT8qzfDVM2Q7BqhJn2W) register_builder: fee_bps 5, trader_pda_index 0, subaccount_index 0
 creates:
-  trader account GQg6bmcxLBaXENqkVBqSYVU7VLBfeFHWXxAZGfzrfnyS: 1520 bytes, 8371840 lamports (0.008372 SOL)
-  builder_state 6ycH322SV8Nrn1yayQPosyNoG6cQDAMemeH4kqeJ2cnq: 216 bytes, 1747520 lamports (0.001748 SOL)
+  trader account GQg6bmcxLBaXENqkVBqSYVU7VLBfeFHWXxAZGfzrfnyS: 1520 bytes, 8371840 lamports (0.008372 SOL) (rent-exempt minimum 8371840)
+  builder_state 6ycH322SV8Nrn1yayQPosyNoG6cQDAMemeH4kqeJ2cnq: 216 bytes, 1747520 lamports (0.001748 SOL) (rent-exempt minimum 1747520)
 leaves the wallet: 10124360 lamports (0.010124 SOL)
   of which network fee: 5000 lamports (0.000005 SOL)
-simulation: slot 478287193, 33046 CU, ok
+simulation: slot 478290905, 33046 CU, ok
 signing offered: yes

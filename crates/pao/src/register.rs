@@ -4,19 +4,18 @@
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
+use phoenix_rise::ix::PhoenixIxError;
 use phoenix_rise::ix::flight::{
-    FLIGHT_PROGRAM_ID, FlightInstruction, RegisterBuilderParams, create_register_builder_ix,
-    get_flight_builder_state_address,
+    RegisterBuilderParams, create_register_builder_ix, get_flight_builder_state_address,
 };
 use phoenix_rise::ix::prelude::{
-    PROD_PHOENIX_PROGRAM_ID, RegisterTraderParams, create_register_trader_ix, get_trader_address,
+    RegisterTraderParams, create_register_trader_ix, get_trader_address,
 };
-use phoenix_rise::ix::{PhoenixInstruction, PhoenixIxError};
 use serde::Serialize;
 use serde_json::{Value, json};
-use solana_instruction::Instruction;
+use solana_instruction::{AccountMeta, Instruction};
 use solana_message::{Hash, Message};
-use solana_pubkey::Pubkey;
+use solana_pubkey::{Pubkey, pubkey};
 
 use crate::rpc::SolanaRpc;
 
@@ -27,7 +26,74 @@ pub const PDA: u8 = 0;
 /// `builder_state` is 216 bytes, `fee_bps` a u64 at 80.
 const BUILDER_STATE_LEN: usize = 216;
 const FEE_BPS_AT: usize = 80;
-const SYSTEM_PROGRAM: Pubkey = solana_pubkey::pubkey!("11111111111111111111111111111111");
+
+// The registration written out by hand, so `check` compares against something the SDK that
+// builds the transaction didn't produce. Read from phoenix-rise 0.17.0 and mainnet.
+pub const PHOENIX: Pubkey = pubkey!("EtrnLzgbS7nMMy5fbD42kXiUzGg8XQzJ972Xtk1cjWih");
+pub const FLIGHT: Pubkey = pubkey!("F1ightu9cujFYo34k9CabifLrJT8qzfDVM2Q7BqhJn2W");
+pub const SYSTEM: Pubkey = pubkey!("11111111111111111111111111111111");
+pub const COMPUTE_BUDGET: Pubkey = pubkey!("ComputeBudget111111111111111111111111111111");
+/// Phantom's transaction-guard program: Phantom may add its assertion instructions.
+pub const LIGHTHOUSE: Pubkey = pubkey!("L2TExMFKdjpN9kozasaurPirfHy9P8sbXoAN1qA3S95");
+const PHOENIX_LOG_AUTHORITY: Pubkey = pubkey!("GdxfTLSsdSY37G6fZoYtdGDSfgFnbT2EmRpuePZxWShS");
+const PHOENIX_GLOBAL_CONFIGURATION: Pubkey =
+    pubkey!("2zskx2iyCvb6Stg7RBZkt1f6MrF4dpYtMG3yMvKwqtUZ");
+const FLIGHT_GLOBAL_STATE: Pubkey = pubkey!("8nccjm9jfLCCLvwEsuWy9N6Afanv32FkCBSvryuZeQc5");
+const REGISTER_TRADER: [u8; 8] = [0x4b, 0xf3, 0xe0, 0xa7, 0x01, 0x05, 0x33, 0x20];
+const REGISTER_BUILDER: [u8; 8] = [0x6d, 0xc7, 0x6d, 0x24, 0x4f, 0xef, 0x68, 0xad];
+
+/// `authority`'s trader account at pda 0, sub 0: seeds ["trader", authority, [pda, sub]].
+pub fn pinned_trader_account(authority: Pubkey) -> Pubkey {
+    Pubkey::find_program_address(&[b"trader", authority.as_ref(), &[PDA, 0]], &PHOENIX).0
+}
+
+/// Seeds [Phoenix, authority, "builder_state"] against Flight.
+pub fn pinned_builder_state(authority: Pubkey) -> Pubkey {
+    Pubkey::find_program_address(
+        &[PHOENIX.as_ref(), authority.as_ref(), b"builder_state"],
+        &FLIGHT,
+    )
+    .0
+}
+
+/// [`instructions`] account by account, from the constants above.
+pub fn pinned_instructions(authority: Pubkey) -> Vec<Instruction> {
+    let trader = pinned_trader_account(authority);
+    let mut trader_data = REGISTER_TRADER.to_vec();
+    trader_data.extend(u32::try_from(MAX_POSITIONS).expect("1").to_le_bytes());
+    trader_data.extend(0u32.to_le_bytes()); // trader preference bits
+    trader_data.extend([PDA, 0]);
+    let mut builder_data = REGISTER_BUILDER.to_vec();
+    builder_data.extend([PDA, 0]);
+    builder_data.extend(FEE_BPS.to_le_bytes());
+    vec![
+        Instruction {
+            program_id: PHOENIX,
+            accounts: vec![
+                AccountMeta::new_readonly(PHOENIX, false),
+                AccountMeta::new_readonly(PHOENIX_LOG_AUTHORITY, false),
+                AccountMeta::new_readonly(PHOENIX_GLOBAL_CONFIGURATION, false),
+                AccountMeta::new(authority, true), // payer
+                AccountMeta::new_readonly(authority, false), // trader
+                AccountMeta::new(trader, false),
+                AccountMeta::new_readonly(SYSTEM, false),
+            ],
+            data: trader_data,
+        },
+        Instruction {
+            program_id: FLIGHT,
+            accounts: vec![
+                AccountMeta::new_readonly(FLIGHT_GLOBAL_STATE, false),
+                AccountMeta::new_readonly(PHOENIX, false),
+                AccountMeta::new(authority, true), // builder authority
+                AccountMeta::new(trader, false),
+                AccountMeta::new(pinned_builder_state(authority), false),
+                AccountMeta::new_readonly(SYSTEM, false),
+            ],
+            data: builder_data,
+        },
+    ]
+}
 
 pub fn register_trader(
     payer: Pubkey,
@@ -68,15 +134,23 @@ pub fn instructions(authority: Pubkey) -> Result<Vec<Instruction>, PhoenixIxErro
 /// The legacy transaction for [`instructions`], `authority` paying, one zeroed signature for
 /// the wallet to fill. Nothing else: no compute-budget instruction.
 pub fn transaction(authority: Pubkey, blockhash: Hash) -> Result<Vec<u8>, PhoenixIxError> {
-    let message =
-        Message::new_with_blockhash(&instructions(authority)?, Some(&authority), &blockhash);
+    Ok(unsigned(&instructions(authority)?, authority, blockhash))
+}
+
+/// [`transaction`] from [`pinned_instructions`].
+pub fn pinned_transaction(authority: Pubkey, blockhash: Hash) -> Vec<u8> {
+    unsigned(&pinned_instructions(authority), authority, blockhash)
+}
+
+fn unsigned(ixs: &[Instruction], payer: Pubkey, blockhash: Hash) -> Vec<u8> {
+    let message = Message::new_with_blockhash(ixs, Some(&payer), &blockhash);
     let mut tx = vec![message.header.num_required_signatures];
     tx.extend(std::iter::repeat_n(
         0u8,
         64 * usize::from(message.header.num_required_signatures),
     ));
     tx.extend(message.serialize());
-    Ok(tx)
+    tx
 }
 
 /// A legacy transaction, read back.
@@ -162,7 +236,7 @@ pub struct Checked {
     pub lines: Vec<Line>,
 }
 
-/// Accepts `tx` only if it is byte for byte [`transaction`] for `authority` at its own
+/// Accepts `tx` only if it is byte for byte [`pinned_transaction`] for `authority` at its own
 /// blockhash, with its signature slot still empty. Anything else, an extra instruction,
 /// another program, another fee or another authority, is refused with the reason.
 pub fn check(tx: &[u8], authority: Pubkey) -> Result<Checked, String> {
@@ -180,7 +254,7 @@ pub fn check(tx: &[u8], authority: Pubkey) -> Result<Checked, String> {
             d.instructions.len()
         ));
     };
-    if *trader_program != PROD_PHOENIX_PROGRAM_ID || *builder_program != FLIGHT_PROGRAM_ID {
+    if *trader_program != PHOENIX || *builder_program != FLIGHT {
         return Err(format!(
             "programs are {trader_program} and {builder_program}, not Phoenix then Flight"
         ));
@@ -191,8 +265,7 @@ pub fn check(tx: &[u8], authority: Pubkey) -> Result<Checked, String> {
     if fee != Some(FEE_BPS) {
         return Err(format!("fee_bps is {fee:?}, not {FEE_BPS}"));
     }
-    let expected = transaction(authority, d.blockhash).map_err(|e| e.to_string())?;
-    if tx != expected {
+    if tx != pinned_transaction(authority, d.blockhash) {
         return Err(format!(
             "not exactly register_trader (1 position, pda {PDA}, sub 0) and register_builder ({FEE_BPS} bps) for {authority}"
         ));
@@ -205,41 +278,36 @@ pub fn check(tx: &[u8], authority: Pubkey) -> Result<Checked, String> {
 
 fn line((program, data): &(Pubkey, Vec<u8>)) -> Line {
     let disc = data.get(..8);
-    let (program_name, name, detail) = if *program == PROD_PHOENIX_PROGRAM_ID
-        && disc == Some(&PhoenixInstruction::RegisterTrader.discriminant()[..])
-        && data.len() == 18
-    {
-        (
-            "Phoenix",
-            "register_trader",
-            format!(
-                "max_positions {}, trader_pda_index {}, subaccount_index {}",
-                u32::from_le_bytes(data[8..12].try_into().expect("4 bytes")),
-                data[16],
-                data[17]
-            ),
-        )
-    } else if *program == FLIGHT_PROGRAM_ID
-        && disc == Some(&FlightInstruction::RegisterBuilder.discriminant()[..])
-        && data.len() == 18
-    {
-        (
-            "Flight",
-            "register_builder",
-            format!(
-                "fee_bps {}, trader_pda_index {}, subaccount_index {}",
-                u64::from_le_bytes(data[10..18].try_into().expect("8 bytes")),
-                data[8],
-                data[9]
-            ),
-        )
-    } else {
-        (
-            "unknown",
-            "unknown",
-            format!("{} bytes of data", data.len()),
-        )
-    };
+    let (program_name, name, detail) =
+        if *program == PHOENIX && disc == Some(&REGISTER_TRADER[..]) && data.len() == 18 {
+            (
+                "Phoenix",
+                "register_trader",
+                format!(
+                    "max_positions {}, trader_pda_index {}, subaccount_index {}",
+                    u32::from_le_bytes(data[8..12].try_into().expect("4 bytes")),
+                    data[16],
+                    data[17]
+                ),
+            )
+        } else if *program == FLIGHT && disc == Some(&REGISTER_BUILDER[..]) && data.len() == 18 {
+            (
+                "Flight",
+                "register_builder",
+                format!(
+                    "fee_bps {}, trader_pda_index {}, subaccount_index {}",
+                    u64::from_le_bytes(data[10..18].try_into().expect("8 bytes")),
+                    data[8],
+                    data[9]
+                ),
+            )
+        } else {
+            (
+                "unknown",
+                "unknown",
+                format!("{} bytes of data", data.len()),
+            )
+        };
     Line {
         program: program_name.into(),
         program_id: program.to_string(),
@@ -255,6 +323,8 @@ pub struct Created {
     pub address: String,
     pub bytes: usize,
     pub lamports: u64,
+    /// `getMinimumBalanceForRentExemption(bytes)`: what `lamports` must be.
+    pub rent_exempt_minimum: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -369,11 +439,16 @@ pub async fn prepare(rpc: &SolanaRpc, authority: Pubkey) -> anyhow::Result<Revie
             sim.accounts.get(i + 1).cloned().flatten(),
             after_lamports(i + 1),
         ) {
+            let minimum = rpc
+                .call("getMinimumBalanceForRentExemption", json!([data.len()]))
+                .await?
+                .as_u64();
             review.creates.push(Created {
                 name: (*name).into(),
                 address: read[i + 1].to_string(),
                 bytes: data.len(),
                 lamports,
+                rent_exempt_minimum: minimum,
             });
         }
     }
@@ -398,8 +473,9 @@ pub async fn prepare(rpc: &SolanaRpc, authority: Pubkey) -> anyhow::Result<Revie
     Ok(review)
 }
 
-/// Why a simulated registration can't be offered for signing, if it can't.
-fn refusals(review: &Review, invoked: &[Pubkey]) -> Vec<String> {
+/// Why a simulated registration can't be offered for signing, if it can't: `invoked` is every
+/// program the simulation's logs show.
+pub fn refusals(review: &Review, invoked: &[Pubkey]) -> Vec<String> {
     let mut out = Vec::new();
     let Some(sim) = &review.simulation else {
         return vec!["not simulated".into()];
@@ -408,7 +484,7 @@ fn refusals(review: &Review, invoked: &[Pubkey]) -> Vec<String> {
         out.push(format!("simulation failed: {err}"));
         return out;
     }
-    let allowed = [PROD_PHOENIX_PROGRAM_ID, FLIGHT_PROGRAM_ID, SYSTEM_PROGRAM];
+    let allowed = [PHOENIX, FLIGHT, SYSTEM];
     for p in invoked.iter().filter(|p| !allowed.contains(p)) {
         out.push(format!("the simulation invoked another program, {p}"));
     }
@@ -423,6 +499,14 @@ fn refusals(review: &Review, invoked: &[Pubkey]) -> Vec<String> {
             "builder_state after the simulation has fee_bps {:?}, not {FEE_BPS}",
             review.builder_fee_bps
         ));
+    }
+    for c in &review.creates {
+        if c.rent_exempt_minimum != Some(c.lamports) {
+            out.push(format!(
+                "the {} would hold {} lamports, not its rent-exempt minimum {:?}",
+                c.name, c.lamports, c.rent_exempt_minimum
+            ));
+        }
     }
     let rent: u64 = review.creates.iter().map(|c| c.lamports).sum();
     match (review.lamports_out, review.network_fee) {
@@ -448,6 +532,38 @@ pub fn invoked_programs(logs: &[String]) -> Vec<Pubkey> {
         {
             out.push(p);
         }
+    }
+    out
+}
+
+/// What the landed transaction did beyond the reviewed one: instructions from programs other
+/// than Phoenix and Flight, and more lamports out than reviewed.
+pub fn landed_warnings(
+    programs: &[String],
+    lamports_out: Option<u64>,
+    reviewed_out: Option<u64>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for p in programs {
+        match p.parse::<Pubkey>() {
+            Ok(k) if k == PHOENIX || k == FLIGHT => {}
+            Ok(k) if k == COMPUTE_BUDGET => {
+                out.push("the wallet added a ComputeBudget instruction (a priority fee)".into());
+            }
+            Ok(k) if k == LIGHTHOUSE => out.push(
+                "the wallet added a Lighthouse instruction (Phantom's transaction guard)".into(),
+            ),
+            _ => out.push(format!("the landed transaction also called {p}")),
+        }
+    }
+    out.dedup();
+    if let (Some(landed), Some(reviewed)) = (lamports_out, reviewed_out)
+        && landed > reviewed
+    {
+        out.push(format!(
+            "{landed} lamports left the wallet, {} more than the {reviewed} reviewed",
+            landed - reviewed
+        ));
     }
     out
 }
@@ -510,6 +626,9 @@ pub struct Landed {
     pub err: Option<Value>,
     pub programs: Vec<String>,
     pub lamports_out: Option<u64>,
+    /// Programs the wallet added, and amounts above what was reviewed: shown even when
+    /// `registered`.
+    pub warnings: Vec<String>,
     pub builder_state: String,
     pub builder_state_owner: Option<String>,
     pub fee_bps: Option<u64>,
@@ -517,8 +636,14 @@ pub struct Landed {
     pub registered: bool,
 }
 
-/// Reads the sent transaction and `authority`'s `builder_state` back from chain.
-pub async fn verify(rpc: &SolanaRpc, authority: Pubkey, signature: &str) -> anyhow::Result<Landed> {
+/// Reads the sent transaction and `authority`'s `builder_state` back from chain. `reviewed_out`
+/// is the amount the page showed before signing.
+pub async fn verify(
+    rpc: &SolanaRpc,
+    authority: Pubkey,
+    signature: &str,
+    reviewed_out: Option<u64>,
+) -> anyhow::Result<Landed> {
     anyhow::ensure!(
         bs58::decode(signature)
             .into_vec()
@@ -539,6 +664,7 @@ pub async fn verify(rpc: &SolanaRpc, authority: Pubkey, signature: &str) -> anyh
         err: (!status["err"].is_null()).then(|| status["err"].clone()),
         programs: Vec::new(),
         lamports_out: None,
+        warnings: Vec::new(),
         builder_state: builder_state.to_string(),
         builder_state_owner: None,
         fee_bps: None,
@@ -570,10 +696,11 @@ pub async fn verify(rpc: &SolanaRpc, authority: Pubkey, signature: &str) -> anyh
         .as_u64()
         .zip(tx["meta"]["postBalances"][0].as_u64())
         .map(|(pre, post)| pre.saturating_sub(post));
+    landed.warnings = landed_warnings(&landed.programs, landed.lamports_out, reviewed_out);
     if let Some(state) = accounts(rpc, &[builder_state]).await?.pop().flatten() {
         landed.builder_state_owner = Some(state.owner.to_string());
         landed.fee_bps = fee_bps(&state.data);
-        landed.registered = state.owner == FLIGHT_PROGRAM_ID && landed.fee_bps == Some(FEE_BPS);
+        landed.registered = state.owner == FLIGHT && landed.fee_bps == Some(FEE_BPS);
     }
     Ok(landed)
 }

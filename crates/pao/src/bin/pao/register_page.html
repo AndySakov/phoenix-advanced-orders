@@ -26,7 +26,8 @@
 <body>
 <h1>Register a Flight builder at 5 bps</h1>
 <p class="lede">Your wallet becomes the Flight builder for Phoenix Advanced Orders. This page and its
-  local server never see your key and send nothing: your wallet signs and sends, after you approve it there.</p>
+  local server never see your key and send nothing: your wallet signs and sends, after you approve it there.
+  Open it at 127.0.0.1, not localhost.</p>
 
 <section id="connect">
   <h2>1. Connect your wallet</h2>
@@ -53,8 +54,9 @@
     <button id="sign" class="primary" hidden>Sign and send with your wallet</button>
     <button id="rebuild" hidden>Rebuild with a fresh blockhash</button>
   </p>
-  <p id="signnote" class="muted" hidden>Your wallet shows the transaction again before you approve.
-    A blockhash lasts about a minute: if the wallet says it expired, press Rebuild.</p>
+  <p id="signnote" class="muted" hidden>Your wallet shows the transaction again before you approve. It
+    may add a priority fee (ComputeBudget) or, in Phantom, Lighthouse guard instructions; anything else is
+    not part of this registration. A blockhash lasts about a minute: if the wallet says it expired, press Rebuild.</p>
 </section>
 
 <section id="result" hidden>
@@ -66,6 +68,7 @@
     <tr><th>Left your wallet</th><td id="lout"></td></tr>
     <tr><th>builder_state</th><td id="lstate"></td></tr>
   </table>
+  <div id="warnings" class="bad" hidden></div>
 </section>
 
 <script>
@@ -135,7 +138,8 @@ async function connect(w) {
 
 async function post(path, body) {
   const r = await fetch(path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
-  const j = await r.json();
+  let j;
+  try { j = await r.json(); } catch { throw new Error(`${r.status} ${r.statusText}`); }
   if (!r.ok) throw new Error(j.error || r.statusText);
   return j;
 }
@@ -163,12 +167,12 @@ async function build() {
   }));
   fill("creates", r.creates.length ? r.creates.map((c) => {
     const d = el("div");
-    d.append(el("strong", c.name), ` ${c.bytes} bytes, rent ${lamports(c.lamports)}`, el("br"), el("code", c.address, "muted"));
+    d.append(el("strong", c.name), ` ${c.bytes} bytes, rent ${lamports(c.lamports)} (rent-exempt minimum ${lamports(c.rent_exempt_minimum)})`, el("br"), el("code", c.address, "muted"));
     return d;
   }) : [el("span", "none", "muted")]);
   const rent = r.creates.reduce((s, c) => s + c.lamports, 0);
   fill("out", [el("strong", lamports(r.lamports_out)), el("br"),
-    el("span", `rent ${lamports(rent)} (refundable if the accounts are closed), network fee ${lamports(r.network_fee)}`, "muted")]);
+    el("span", `rent held in the new accounts ${lamports(rent)}, network fee ${lamports(r.network_fee)}`, "muted")]);
   $("balance").textContent = `${lamports(r.balance_before)} now, ${lamports(r.balance_after)} after`;
   $("fee").textContent = r.builder_fee_bps == null ? "no builder_state" : `${r.builder_fee_bps} bps`;
   const s = r.simulation;
@@ -217,7 +221,7 @@ $("sign").onclick = async () => {
 async function watch(signature) {
   for (let i = 0; i < 60; i++) {
     let l;
-    try { l = await post("/verify", { authority: account.address, signature }); }
+    try { l = await post("/verify", { authority: account.address, signature, reviewed_out: review.lamports_out }); }
     catch (e) { $("status").textContent = `Checking failed (${e.message}), retrying...`; await sleep(3000); continue; }
     if (l.err) { $("status").className = "bad"; $("status").textContent = `The transaction failed on chain: ${JSON.stringify(l.err)}`; return; }
     if (l.confirmation) {
@@ -227,6 +231,10 @@ async function watch(signature) {
       $("lstate").textContent = l.builder_state_owner
         ? `${l.builder_state}: owner ${l.builder_state_owner}, fee_bps ${l.fee_bps}`
         : `${l.builder_state}: not found yet`;
+      if (l.warnings.length) {
+        fill("warnings", [el("p", "Beyond what was reviewed:"), ...l.warnings.map((w) => el("div", `- ${w}`))]);
+        $("warnings").hidden = false;
+      }
       if (l.registered) {
         $("status").className = "ok";
         $("status").textContent = `Registered (${l.confirmation}): builder_state exists, owned by Flight, with fee_bps 5.`;

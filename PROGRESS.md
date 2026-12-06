@@ -596,23 +596,32 @@ Phantom or Solflare wallet.
   implement. It passes raw transaction bytes, so the page needs no web3.js and loads
   nothing from outside.
 - The server builds `register_trader` (1 position, pda 0, sub 0) and `register_builder`
-  (5 bps) for the connected key, with a fresh confirmed blockhash and no compute-budget
-  instruction. It simulates those exact bytes (`simulate_exact`: sigVerify off, blockhash
-  kept). `register::check` accepts only a byte-for-byte match with that transaction for that
-  key.
-- The simulation result must also pass these checks:
+  (5 bps) for the connected key with phoenix-rise, using a fresh confirmed blockhash and no
+  compute-budget instruction. It simulates those exact bytes (`simulate_exact`: sigVerify
+  off, blockhash kept).
+- `register::check` accepts only a byte-for-byte match with `pinned_transaction`. That is
+  the same registration written out by hand: program and account constants, PDA seeds and
+  data bytes, read from phoenix-rise 0.17.0. A change in the SDK's layout is refused rather
+  than trusted.
+- The simulation result must also pass `register::refusals`:
   - it succeeded;
   - it invoked only Phoenix, Flight and System;
-  - it created exactly the trader account and `builder_state` with fee_bps 5;
-  - the lamports leaving the wallet equal their rent plus `getFeeForMessage`.
+  - it created exactly the trader account and `builder_state`;
+  - fee_bps is 5;
+  - each new account holds exactly `getMinimumBalanceForRentExemption` for its size;
+  - the lamports leaving the wallet equal that rent plus `getFeeForMessage`.
 - Otherwise the page shows why and has no sign button. It also refuses a wallet that is
   already a builder or already has a pda-0 trader account. `Executor` names the builder's
   trader account at pda 0, so a fallback to pda 1 would register a builder our orders
   can't use.
 - After the wallet sends, `/verify` reads `getSignatureStatuses`, then `getTransaction`
-  (programs called, lamports out) and `builder_state` (owner Flight, fee_bps 5).
+  (programs called, lamports out) and `builder_state` (owner Flight, fee_bps 5). It warns
+  about ComputeBudget, Lighthouse (Phantom's guard, ID from its repo), any other program,
+  and more lamports out than reviewed.
 - The server answers only Host `127.0.0.1:<port>`, and Origin `http://127.0.0.1:<port>`
-  on POST. `SolanaRpc` still asserts it never calls `sendTransaction`.
+  on POST. It reads with a 5 s timeout and returns errors as JSON. `SolanaRpc` still
+  asserts it never calls `sendTransaction`, and its errors no longer include the RPC URL,
+  which may carry an API key.
 - `register`'s instruction builders moved into `pao::register`; the `register` bin reuses
   them (its eight cases rerun with the same results).
 
@@ -620,22 +629,30 @@ Verified (`pao register-page --check`, saved in `data/shadow/register-page-check
 
 | Wallet (public keys, stand-ins) | Result |
 |---|---|
-| funded, no Phoenix account (`5tzFki…`) | offered: 2 instructions, creates trader account 1,520 bytes / 8,371,840 and `builder_state` 216 bytes / 1,747,520, **10,124,360 lamports out**, fee 5,000, 33,046 CU |
+| funded, no Phoenix account (`5tzFki…`) | offered: 2 instructions. Creates the trader account (1,520 bytes, 8,371,840 lamports) and `builder_state` (216 bytes, 1,747,520), each exactly its rent-exempt minimum. **10,124,360 lamports out**, fee 5,000, 33,046 CU |
 | funded, has a pda-0 trader account (`FzHyfG…`) | refused: trader account exists |
 | already a builder (`E32qxm…`) | refused: `builder_state` exists |
 | empty | refused: simulation failed `InvalidAccountForFee` |
 
-`tests/register_tx.rs` (6 tests):
-- the exact instruction list, data bytes and accounts;
-- fee_bps 5;
-- the connected key as the only signer, payer, trader and builder authority;
-- the check refusing nine other transactions (another wallet, an appended transfer, a
-  compute-budget instruction, fee 6, 128 positions, another payer, a filled signature,
-  pda 1, a transfer in place of `register_trader`).
+`tests/register_tx.rs` (11 tests):
+- the whole 445-byte transaction for a fixed key and blockhash, as literal hex;
+- the SDK instructions equal to the pinned ones;
+- data bytes, fee_bps 5, and the connected key as the only signer, payer, trader and
+  builder authority;
+- `check` refusing eleven other transactions: another wallet, an appended transfer, a
+  transfer in place of `register_trader`, a compute-budget instruction, fee 6,
+  128 positions, another payer, a filled signature slot, pda 1, an added account, two
+  accounts swapped;
+- `refusals` on the mainnet review (offered) and on seven changes to it, each with its
+  literal message;
+- `landed_warnings`.
+
+Removing the rent-plus-fee guard, or the pinned comparison, now fails tests.
 
 Not verified: the page itself was not run (Temi's instruction), so neither the wallet
 connection, nor the wallet's acceptance of the bytes, nor the HTTP layer has been exercised.
-Phantom or Solflare may add a priority fee; the page reports the landed amount.
+Whether either new account's rent can be recovered: phoenix-rise has `CloseTraderAccount`,
+but no Flight instruction that closes `builder_state` was found.
 
 Next after Temi registers: point `Executor` at his wallet's key instead of
 `--stand-in-builder`.

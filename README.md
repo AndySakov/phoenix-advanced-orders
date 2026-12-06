@@ -228,19 +228,28 @@ listen on 127.0.0.1 only and never see a key:
    blockhash kept.
 3. The page lists every instruction by program and name, the accounts it creates, the
    lamports leaving the wallet (rent plus network fee) and the simulation result.
-   **Signing is offered only if** the transaction is byte for byte the registration for
-   that key, the simulation succeeds, it invokes nothing but Phoenix, Flight and the System
-   program, it creates exactly the trader account and `builder_state` with fee_bps 5, and
-   the lamports leaving the wallet equal their rent plus the fee.
+   **Signing is offered only if all of these hold:**
+   - The transaction is byte for byte the registration for that key, as written out by
+     hand in `register::pinned_instructions`: program and account constants, PDA seeds
+     and instruction data, so the comparison doesn't trust the SDK that built it.
+   - The simulation succeeds and invokes nothing but Phoenix, Flight and the System
+     program.
+   - It creates exactly the trader account and `builder_state`, with fee_bps 5, each
+     holding exactly `getMinimumBalanceForRentExemption` for its size.
+   - The lamports leaving the wallet equal that rent plus `getFeeForMessage`.
    It refuses a wallet that is already a builder or already has a trader account at pda 0
    (`Executor` expects the builder's account there).
 4. "Sign and send" hands the transaction to the wallet, where you approve it. The page then
    shows the signature and a Solscan link. It reads the transaction and `builder_state`
    back from chain until `builder_state` exists, is owned by Flight and holds fee_bps 5.
+   It flags anything the landed transaction did beyond what was reviewed: ComputeBudget
+   (a priority fee), Lighthouse (Phantom's transaction guard), any other program, and
+   more lamports out than reviewed.
 
 The server only answers pages served from `127.0.0.1:<port>`: it checks the Host header,
-and the Origin header on POST. Your wallet may add a priority fee: the amount on chain is
-what the page shows after sending. Saved `--check` runs: `data/shadow/register-page-check-*.txt`.
+and the Origin header on POST. Open it at 127.0.0.1: `localhost` gets 403. Your wallet
+may add a priority fee, and Phantom may add Lighthouse guard instructions. Both appear on
+the wallet's approval screen, and the page reports the amount that landed. Saved `--check` runs: `data/shadow/register-page-check-*.txt`.
 
 **Withdraw** (simulation only)
 
