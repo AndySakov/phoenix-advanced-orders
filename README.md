@@ -97,12 +97,11 @@ Measured in simulation with a registered builder's public key standing in for ou
 521,041 quote lots, which is `floor(0.0005 × (1,042,411,600 − 328,360))`. The fee is
 5 bps of proceeds after Phoenix's fee, not of gross notional.
 
-**Our builder is not registered.** Registering is one on-chain transaction, simulated end to
-end with `cargo run --release --bin register`: fund the builder key with about 0.0102 SOL,
-then send `register_trader` (1 position) and `register_builder` (fee 5 bps) in one
-transaction. In the simulated control case the authority paid 10,124,360 lamports: two
-accounts' rent plus the signature fee. Details and the full
-case table are in `PROGRESS.md`.
+**Our builder is not registered yet.** Registering is one on-chain transaction:
+`register_trader` (1 position) and `register_builder` (fee 5 bps), signed by the builder
+authority. It costs 10,124,360 lamports (0.0101 SOL): 8,371,840 and 1,747,520 of rent for
+the two new accounts, plus the 5,000-lamport fee. `pao register-page` (below) lets Temi do
+it from his own wallet. Details and the simulated cases are in `PROGRESS.md`.
 
 ## Signing: production design and the demo key
 
@@ -148,7 +147,7 @@ cargo build --release
 cargo test            # offline: every test reads fixtures in data/
 ```
 
-The binaries are `marks`, `scout`, `shadow`, `register` and `withdraw`: run each as
+The binaries are `pao`, `marks`, `scout`, `shadow`, `register` and `withdraw`: run each as
 `cargo run --release --bin <name> -- <args>` from the repo root (they read `data/`).
 
 **Marks**
@@ -210,6 +209,47 @@ cargo run --release --bin shadow -- cross EZZecoTQipPxYw6Ub2dN2G74oa6pgkNAzYZK75
 ```sh
 cargo run --release --bin register   # what registering our key as a 5 bps builder needs
 ```
+
+**Register page** (you sign in your own wallet; this process sends nothing)
+
+```sh
+cargo run --release --bin pao -- register-page [--port 8399]   # serve http://127.0.0.1:8399
+cargo run --release --bin pao -- register-page --check <PUBKEY> # print the review, no server
+```
+
+It registers the connected wallet as a Flight builder at 5 bps. The page and its server
+listen on 127.0.0.1 only and never see a key:
+
+1. The page finds Phantom, Solflare or any other wallet that implements the Wallet Standard,
+   and reads the connected public key.
+2. The server builds `register_trader` (1 position, pda 0, sub 0) and `register_builder`
+   (5 bps), with that key as payer, trader and builder authority and a fresh blockhash.
+   It then simulates those exact bytes against mainnet, with signature checks off and the
+   blockhash kept.
+3. The page lists every instruction by program and name, the accounts it creates, the
+   lamports leaving the wallet (rent plus network fee) and the simulation result.
+   **Signing is offered only if all of these hold:**
+   - The transaction is byte for byte the registration for that key, as written out by
+     hand in `register::pinned_instructions`: program and account constants, PDA seeds
+     and instruction data, so the comparison doesn't trust the SDK that built it.
+   - The simulation succeeds and invokes nothing but Phoenix, Flight and the System
+     program.
+   - It creates exactly the trader account and `builder_state`, with fee_bps 5, each
+     holding exactly `getMinimumBalanceForRentExemption` for its size.
+   - The lamports leaving the wallet equal that rent plus `getFeeForMessage`.
+   It refuses a wallet that is already a builder or already has a trader account at pda 0
+   (`Executor` expects the builder's account there).
+4. "Sign and send" hands the transaction to the wallet, where you approve it. The page then
+   shows the signature and a Solscan link. It reads the transaction and `builder_state`
+   back from chain until `builder_state` exists, is owned by Flight and holds fee_bps 5.
+   It flags anything the landed transaction did beyond what was reviewed: ComputeBudget
+   (a priority fee), Lighthouse (Phantom's transaction guard), any other program, and
+   more lamports out than reviewed.
+
+The server only answers pages served from `127.0.0.1:<port>`: it checks the Host header,
+and the Origin header on POST. Open it at 127.0.0.1: `localhost` gets 403. Your wallet
+may add a priority fee, and Phantom may add Lighthouse guard instructions. Both appear on
+the wallet's approval screen, and the page reports the amount that landed. Saved `--check` runs: `data/shadow/register-page-check-*.txt`.
 
 **Withdraw** (simulation only)
 

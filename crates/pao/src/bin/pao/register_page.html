@@ -1,0 +1,253 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Register a Flight builder</title>
+<style>
+  :root { color-scheme: light dark; --ok: #1a7f37; --bad: #cf222e; --muted: #6e7781; }
+  body { font: 15px/1.5 system-ui, sans-serif; max-width: 52rem; margin: 2rem auto; padding: 0 1rem; }
+  h1 { font-size: 1.4rem; margin-bottom: .2rem; }
+  p.lede { color: var(--muted); margin-top: 0; }
+  section { border: 1px solid #8884; border-radius: 8px; padding: 1rem 1.2rem; margin: 1rem 0; }
+  section h2 { font-size: 1rem; margin: 0 0 .6rem; }
+  button { font: inherit; padding: .45rem .9rem; border-radius: 6px; border: 1px solid #8888; cursor: pointer; margin: 0 .4rem .4rem 0; }
+  button.primary { background: var(--ok); color: white; border-color: var(--ok); }
+  button:disabled { opacity: .5; cursor: default; }
+  table { border-collapse: collapse; width: 100%; }
+  td, th { text-align: left; padding: .25rem .5rem .25rem 0; vertical-align: top; }
+  th { color: var(--muted); font-weight: normal; width: 13rem; }
+  code, .mono { font-family: ui-monospace, monospace; font-size: .85em; word-break: break-all; }
+  .ok { color: var(--ok); } .bad { color: var(--bad); } .muted { color: var(--muted); }
+  details pre { max-height: 18rem; overflow: auto; font-size: .78em; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<h1>Register a Flight builder at 5 bps</h1>
+<p class="lede">Your wallet becomes the Flight builder for Phoenix Advanced Orders. This page and its
+  local server never see your key and send nothing: your wallet signs and sends, after you approve it there.
+  Open it at 127.0.0.1, not localhost.</p>
+
+<section id="connect">
+  <h2>1. Connect your wallet</h2>
+  <div id="wallets"><span class="muted">Looking for Phantom, Solflare or another Solana wallet...</span></div>
+  <p id="connected" hidden>Connected: <code id="address"></code></p>
+</section>
+
+<section id="review" hidden>
+  <h2>2. Review the transaction</h2>
+  <p id="building" class="muted">Building and simulating for your key...</p>
+  <div id="details" hidden>
+    <table>
+      <tr><th>Instructions</th><td id="ixs"></td></tr>
+      <tr><th>Accounts created</th><td id="creates"></td></tr>
+      <tr><th>Leaves your wallet</th><td id="out"></td></tr>
+      <tr><th>Balance</th><td id="balance"></td></tr>
+      <tr><th>Builder fee after simulation</th><td id="fee"></td></tr>
+      <tr><th>Simulation</th><td id="sim"></td></tr>
+    </table>
+    <details><summary class="muted">Simulation logs</summary><pre id="logs"></pre></details>
+  </div>
+  <div id="refused" class="bad" hidden></div>
+  <p>
+    <button id="sign" class="primary" hidden>Sign and send with your wallet</button>
+    <button id="rebuild" hidden>Rebuild with a fresh blockhash</button>
+  </p>
+  <p id="signnote" class="muted" hidden>Your wallet shows the transaction again before you approve. It
+    may add a priority fee (ComputeBudget) or, in Phantom, Lighthouse guard instructions; anything else is
+    not part of this registration. A blockhash lasts about a minute: if the wallet says it expired, press Rebuild.</p>
+</section>
+
+<section id="result" hidden>
+  <h2>3. On chain</h2>
+  <p>Signature: <code id="sig"></code><br><a id="solscan" target="_blank" rel="noopener noreferrer">View on Solscan</a></p>
+  <p id="status" class="muted">Waiting for confirmation...</p>
+  <table id="landed" hidden>
+    <tr><th>Programs called</th><td id="lprograms"></td></tr>
+    <tr><th>Left your wallet</th><td id="lout"></td></tr>
+    <tr><th>builder_state</th><td id="lstate"></td></tr>
+  </table>
+  <div id="warnings" class="bad" hidden></div>
+</section>
+
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const CHAIN = "solana:mainnet";
+const wallets = new Map();
+let wallet = null, account = null, review = null;
+
+function lamports(n) {
+  return n == null ? "unknown" : `${n.toLocaleString("en-US")} lamports (${(n / 1e9).toFixed(6)} SOL)`;
+}
+function el(tag, text, cls) {
+  const e = document.createElement(tag);
+  if (text != null) e.textContent = text;
+  if (cls) e.className = cls;
+  return e;
+}
+function fill(id, nodes) { $(id).replaceChildren(...nodes); }
+
+const ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+function bs58(bytes) {
+  const digits = [0];
+  for (const b of bytes) {
+    let carry = b;
+    for (let i = 0; i < digits.length; i++) { carry += digits[i] << 8; digits[i] = carry % 58; carry = (carry / 58) | 0; }
+    while (carry) { digits.push(carry % 58); carry = (carry / 58) | 0; }
+  }
+  let out = "";
+  for (const b of bytes) { if (b === 0) out += "1"; else break; }
+  for (let i = digits.length - 1; i >= 0; i--) out += ALPHABET[digits[i]];
+  return out;
+}
+
+// Wallet Standard discovery: Phantom and Solflare both register this way.
+function addWallet(w) {
+  const f = w.features || {};
+  if (!f["standard:connect"] || !f["solana:signAndSendTransaction"]) return;
+  if (!(w.chains || []).includes(CHAIN)) return;
+  wallets.set(w.name, w);
+  fill("wallets", [...wallets.values()].map((w) => {
+    const b = el("button", `Connect ${w.name}`);
+    b.onclick = () => connect(w);
+    return b;
+  }));
+}
+const api = Object.freeze({ register: (...ws) => { ws.forEach(addWallet); return () => {}; } });
+window.addEventListener("wallet-standard:register-wallet", (e) => e.detail(api));
+window.dispatchEvent(new CustomEvent("wallet-standard:app-ready", { detail: api }));
+setTimeout(() => {
+  if (!wallets.size) fill("wallets", [el("span", "No Solana wallet found. Unlock Phantom or Solflare and reload.", "bad")]);
+}, 2500);
+
+async function connect(w) {
+  try {
+    const { accounts } = await w.features["standard:connect"].connect();
+    const a = accounts.find((a) => (a.chains || [CHAIN]).includes(CHAIN));
+    if (!a) throw new Error("the wallet returned no mainnet account");
+    wallet = w; account = a;
+    $("address").textContent = a.address;
+    $("connected").hidden = false;
+    await build();
+  } catch (e) {
+    fill("wallets", [el("span", `Couldn't connect: ${e.message || e}`, "bad")]);
+  }
+}
+
+async function post(path, body) {
+  const r = await fetch(path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+  let j;
+  try { j = await r.json(); } catch { throw new Error(`${r.status} ${r.statusText}`); }
+  if (!r.ok) throw new Error(j.error || r.statusText);
+  return j;
+}
+
+async function build() {
+  review = null;
+  $("review").hidden = false;
+  $("building").hidden = false;
+  for (const id of ["details", "refused", "sign", "rebuild", "signnote"]) $(id).hidden = true;
+  try {
+    review = await post("/build", { authority: account.address });
+  } catch (e) {
+    $("building").hidden = true;
+    fill("refused", [el("p", `Couldn't build: ${e.message}`)]);
+    $("refused").hidden = false;
+    $("rebuild").hidden = false;
+    return;
+  }
+  $("building").hidden = true;
+  const r = review;
+  fill("ixs", r.instructions.map((l) => {
+    const d = el("div");
+    d.append(el("strong", `${l.program} ${l.name}`), " ", el("span", l.detail), el("br"), el("code", l.program_id, "muted"));
+    return d;
+  }));
+  fill("creates", r.creates.length ? r.creates.map((c) => {
+    const d = el("div");
+    d.append(el("strong", c.name), ` ${c.bytes} bytes, rent ${lamports(c.lamports)} (rent-exempt minimum ${lamports(c.rent_exempt_minimum)})`, el("br"), el("code", c.address, "muted"));
+    return d;
+  }) : [el("span", "none", "muted")]);
+  const rent = r.creates.reduce((s, c) => s + c.lamports, 0);
+  fill("out", [el("strong", lamports(r.lamports_out)), el("br"),
+    el("span", `rent held in the new accounts ${lamports(rent)}, network fee ${lamports(r.network_fee)}`, "muted")]);
+  $("balance").textContent = `${lamports(r.balance_before)} now, ${lamports(r.balance_after)} after`;
+  $("fee").textContent = r.builder_fee_bps == null ? "no builder_state" : `${r.builder_fee_bps} bps`;
+  const s = r.simulation;
+  fill("sim", s ? [el("span", s.err ? `failed: ${JSON.stringify(s.err)}` : "succeeded", s.err ? "bad" : "ok"),
+    el("span", ` at slot ${s.slot}, ${s.units_consumed ?? "?"} compute units`, "muted")] : [el("span", "not run", "muted")]);
+  $("logs").textContent = s ? s.logs.join("\n") : "";
+  $("details").hidden = false;
+  if (r.refusals.length || !r.transaction) {
+    fill("refused", [el("p", "Signing is not offered:"), ...r.refusals.map((x) => el("div", `- ${x}`))]);
+    $("refused").hidden = false;
+    $("rebuild").hidden = false;
+    return;
+  }
+  $("sign").hidden = false;
+  $("sign").disabled = false;
+  $("rebuild").hidden = false;
+  $("signnote").hidden = false;
+}
+
+$("rebuild").onclick = () => build();
+
+$("sign").onclick = async () => {
+  if (!review || !review.transaction || review.refusals.length) return;
+  $("sign").disabled = true;
+  $("rebuild").disabled = true;
+  const tx = Uint8Array.from(atob(review.transaction), (c) => c.charCodeAt(0));
+  let signature;
+  try {
+    const [out] = await wallet.features["solana:signAndSendTransaction"].signAndSendTransaction({
+      account, chain: CHAIN, transaction: tx, options: { preflightCommitment: "confirmed" },
+    });
+    signature = bs58(out.signature);
+  } catch (e) {
+    fill("refused", [el("p", `The wallet didn't send it: ${e.message || e}`)]);
+    $("refused").hidden = false;
+    $("sign").disabled = false;
+    $("rebuild").disabled = false;
+    return;
+  }
+  $("result").hidden = false;
+  $("sig").textContent = signature;
+  $("solscan").href = `https://solscan.io/tx/${signature}`;
+  watch(signature);
+};
+
+async function watch(signature) {
+  for (let i = 0; i < 60; i++) {
+    let l;
+    try { l = await post("/verify", { authority: account.address, signature, reviewed_out: review.lamports_out }); }
+    catch (e) { $("status").textContent = `Checking failed (${e.message}), retrying...`; await sleep(3000); continue; }
+    if (l.err) { $("status").className = "bad"; $("status").textContent = `The transaction failed on chain: ${JSON.stringify(l.err)}`; return; }
+    if (l.confirmation) {
+      $("landed").hidden = false;
+      $("lprograms").textContent = l.programs.join(", ");
+      $("lout").textContent = lamports(l.lamports_out);
+      $("lstate").textContent = l.builder_state_owner
+        ? `${l.builder_state}: owner ${l.builder_state_owner}, fee_bps ${l.fee_bps}`
+        : `${l.builder_state}: not found yet`;
+      if (l.warnings.length) {
+        fill("warnings", [el("p", "Beyond what was reviewed:"), ...l.warnings.map((w) => el("div", `- ${w}`))]);
+        $("warnings").hidden = false;
+      }
+      if (l.registered) {
+        $("status").className = "ok";
+        $("status").textContent = `Registered (${l.confirmation}): builder_state exists, owned by Flight, with fee_bps 5.`;
+        return;
+      }
+      $("status").textContent = `Transaction ${l.confirmation}; waiting for builder_state...`;
+    }
+    await sleep(3000);
+  }
+  $("status").className = "bad";
+  $("status").textContent = "Not confirmed after 3 minutes. Check the Solscan link before trying again.";
+}
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+</script>
+</body>
+</html>

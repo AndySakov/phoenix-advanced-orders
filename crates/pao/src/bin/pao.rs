@@ -1,5 +1,8 @@
 //! `pao demo`: the engine on one real trader's position, as it runs, in shadow mode.
 //!
+//! `pao register-page` serves the page that registers the user's own wallet as a Flight
+//! builder: see `register_page.rs`.
+//!
 //! ```text
 //! pao demo <trader_account> <SYMBOL> [--trail BPS] [--cross "REF below|above LEVEL close PCT|stop PRICE"]...
 //!          (--replay <recording.det> [--speed N] | --live <secs>)
@@ -11,6 +14,9 @@
 //! send it, signed by the trader's position authority, and simulated against mainnet as the
 //! account is now. Nothing is signed or sent. A simulated close updates the position the
 //! demo shows, so later steps see it; the chain itself never changes.
+
+#[path = "pao/register_page.rs"]
+mod register_page;
 
 use std::collections::BTreeMap;
 use std::io::{IsTerminal, Write as _};
@@ -749,7 +755,11 @@ fn recorded(file: &str) -> anyhow::Result<Vec<(u64, MarkTick)>> {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> anyhow::Result<()> {
     pao::init_tls();
-    let args = parse(std::env::args().skip(1).collect())?;
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    if argv.first().map(String::as_str) == Some("register-page") {
+        return register_page::run(argv[1..].to_vec()).await;
+    }
+    let args = parse(argv)?;
     let style = Style {
         tty: std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none(),
     };
