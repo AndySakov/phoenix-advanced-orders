@@ -5,59 +5,16 @@
 use std::path::Path;
 
 use pao::executor::{simulate_reading, unsigned_transaction};
+use pao::register::{register_builder, register_trader};
 use pao::rpc::SolanaRpc;
-use phoenix_rise::ix::flight::{
-    RegisterBuilderParams, create_register_builder_ix, get_flight_builder_state_address,
-};
-use phoenix_rise::ix::prelude::{
-    RegisterTraderParams, create_register_trader_ix, get_trader_address,
-};
+use phoenix_rise::ix::flight::get_flight_builder_state_address;
+use phoenix_rise::ix::prelude::get_trader_address;
 use solana_instruction::Instruction;
 use solana_pubkey::Pubkey;
 
-const FEE_BPS: u64 = 5;
 /// An ordinary Phoenix trader's owner wallet holding about 15.7 SOL on 2026-12-05. Public
 /// key only: it stands in for a funded payer so a case can get past fees and rent.
 const FUNDED: Pubkey = solana_pubkey::pubkey!("FzHyfGH8cRVD8kEosWeRaJftNX2W4cCT8iJwTQCWfbBJ");
-
-fn register_trader(
-    payer: Pubkey,
-    authority: Pubkey,
-    max_positions: u64,
-) -> anyhow::Result<Instruction> {
-    register_trader_at(payer, authority, max_positions, 0)
-}
-
-fn register_trader_at(
-    payer: Pubkey,
-    authority: Pubkey,
-    max_positions: u64,
-    pda: u8,
-) -> anyhow::Result<Instruction> {
-    let params = RegisterTraderParams::builder()
-        .payer(payer)
-        .trader(authority)
-        .trader_account(get_trader_address(&authority, pda, 0))
-        .max_positions(max_positions)
-        .trader_pda_index(pda)
-        .subaccount_index(0)
-        .build()?;
-    Ok(create_register_trader_ix(params)?.into())
-}
-
-fn register_builder(authority: Pubkey) -> anyhow::Result<Instruction> {
-    register_builder_at(authority, 0)
-}
-
-fn register_builder_at(authority: Pubkey, pda: u8) -> anyhow::Result<Instruction> {
-    let params = RegisterBuilderParams::builder()
-        .trader_authority(authority)
-        .trader_account(get_trader_address(&authority, pda, 0))
-        .trader_pda_index(pda)
-        .fee_bps(FEE_BPS)
-        .build()?;
-    Ok(create_register_builder_ix(params)?.into())
-}
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> anyhow::Result<()> {
@@ -122,49 +79,55 @@ async fn main() -> anyhow::Result<()> {
         (
             "1. register_builder for our key, our key pays",
             ours,
-            vec![register_builder(ours)?],
+            vec![register_builder(ours, 0)?],
             ours,
             0,
         ),
         (
             "2. register_builder for our key, funded stand-in pays the fee only",
             FUNDED,
-            vec![register_builder(ours)?],
+            vec![register_builder(ours, 0)?],
             ours,
             0,
         ),
         (
             "3. register_trader (funded stand-in pays its rent) + register_builder for our key",
             FUNDED,
-            vec![register_trader(FUNDED, ours, 128)?, register_builder(ours)?],
+            vec![
+                register_trader(FUNDED, ours, 128, 0)?,
+                register_builder(ours, 0)?,
+            ],
             ours,
             0,
         ),
         (
             "4. register_trader only (128 positions), for our key, funded stand-in pays",
             FUNDED,
-            vec![register_trader(FUNDED, ours, 128)?],
+            vec![register_trader(FUNDED, ours, 128, 0)?],
             ours,
             0,
         ),
         (
             "4b. register_trader only (1 position), for our key, funded stand-in pays",
             FUNDED,
-            vec![register_trader(FUNDED, ours, 1)?],
+            vec![register_trader(FUNDED, ours, 1, 0)?],
             ours,
             0,
         ),
         (
             "4c. our key pays everything: register_trader (1 position) + register_builder",
             ours,
-            vec![register_trader(ours, ours, 1)?, register_builder(ours)?],
+            vec![
+                register_trader(ours, ours, 1, 0)?,
+                register_builder(ours, 0)?,
+            ],
             ours,
             0,
         ),
         (
             "5. control: register_builder for the funded wallet itself (has lamports and a trader account)",
             FUNDED,
-            vec![register_builder(FUNDED)?],
+            vec![register_builder(FUNDED, 0)?],
             FUNDED,
             0,
         ),
@@ -172,8 +135,8 @@ async fn main() -> anyhow::Result<()> {
             "6. control: the funded wallet registers a fresh 1-position trader (pda 1) and a builder on it, in one transaction",
             FUNDED,
             vec![
-                register_trader_at(FUNDED, FUNDED, 1, 1)?,
-                register_builder_at(FUNDED, 1)?,
+                register_trader(FUNDED, FUNDED, 1, 1)?,
+                register_builder(FUNDED, 1)?,
             ],
             FUNDED,
             1,

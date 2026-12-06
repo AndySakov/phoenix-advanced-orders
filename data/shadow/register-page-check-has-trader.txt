@@ -1,0 +1,8 @@
+wallet FzHyfGH8cRVD8kEosWeRaJftNX2W4cCT8iJwTQCWfbBJ
+  balance 15679462249 lamports (15.679462 SOL)
+  trader account (pda 0, sub 0) 4GA2wLAfYMK8QVE3ryJjiTcDPhNbnpqpHWC7t7SQj45b
+  builder_state 8wUmZi17MFNepfb9nDNFSjSnam12xWCpFPW92XQhmTq9
+instructions:
+creates:
+signing offered: no
+  refused: FzHyfGH8cRVD8kEosWeRaJftNX2W4cCT8iJwTQCWfbBJ already has a Phoenix trader account at pda 0 (4GA2wLAfYMK8QVE3ryJjiTcDPhNbnpqpHWC7t7SQj45b), so register_trader would fail. This page only registers a builder on a new account; using the existing one is a different transaction.

@@ -1,0 +1,8 @@
+wallet E32qxm1PAH47vF3adQZR387PcSLseEYvuE9nPEy59pfJ
+  balance 890880 lamports (0.000891 SOL)
+  trader account (pda 0, sub 0) 8yg2JR7UxPgyjkLrT35pCAtvJ5HfwsBMVLUzbqdsAvoM
+  builder_state yqxoCAMbm2QtRdXYweAFheSumzN87ERNEKFQWY3K1BC
+instructions:
+creates:
+signing offered: no
+  refused: E32qxm1PAH47vF3adQZR387PcSLseEYvuE9nPEy59pfJ is already a Flight builder: builder_state yqxoCAMbm2QtRdXYweAFheSumzN87ERNEKFQWY3K1BC exists

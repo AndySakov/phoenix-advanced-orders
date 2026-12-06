@@ -319,6 +319,25 @@ pub async fn simulate_reading(
     tx: &[u8],
     read: &[Pubkey],
 ) -> anyhow::Result<Simulation> {
+    simulate_with(rpc, tx, read, true).await
+}
+
+/// [`simulate_reading`] keeping `tx`'s own blockhash, so the bytes simulated are the bytes a
+/// wallet would sign.
+pub async fn simulate_exact(
+    rpc: &SolanaRpc,
+    tx: &[u8],
+    read: &[Pubkey],
+) -> anyhow::Result<Simulation> {
+    simulate_with(rpc, tx, read, false).await
+}
+
+async fn simulate_with(
+    rpc: &SolanaRpc,
+    tx: &[u8],
+    read: &[Pubkey],
+    replace_recent_blockhash: bool,
+) -> anyhow::Result<Simulation> {
     let keys = account_keys(tx)?;
     let addresses: Vec<String> = read.iter().map(Pubkey::to_string).collect();
     let r = rpc
@@ -327,7 +346,7 @@ pub async fn simulate_reading(
             json!([B64.encode(tx), {
                 "encoding": "base64",
                 "sigVerify": false,
-                "replaceRecentBlockhash": true,
+                "replaceRecentBlockhash": replace_recent_blockhash,
                 "commitment": "confirmed",
                 "innerInstructions": true,
                 "accounts": {"addresses": addresses, "encoding": "base64"},
