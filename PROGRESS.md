@@ -717,10 +717,35 @@ changed only in the builder's three accounts (authority, trader account, `builde
   pins both accounts' bytes (`data/accounts/`).
 
 BLOCKED: Temi: Phoenix has to onboard the builder trader account `27M9Ac…` (set
-`CAN_DEPOSIT`) before Flight can pay builder fees into it. The likely path is signing up in
-Phoenix's app with the builder wallet (`FcweyJu…`). Not verified: whether that onboards the
-existing pda-0 account, and whether an access code is needed. Until then, demos that show
-the fee use `--stand-in-builder`.
+`CAN_DEPOSIT`) before Flight can pay builder fees into it. Signing in to the app didn't do
+it (below). Until then, demos that show the fee use `--stand-in-builder`.
+
+**App sign-in (Temi, 2026-12-06 23:19 EAT), checked read-only:** it did **not** grant
+`CAN_DEPOSIT`.
+- **One transaction,** `5d44ZY1PvNQ5EzoH38J4AxpgbqV4vKYsrrbe8HNrBTdXaqWSR87tyswc8Q696MFkcfLUppFFFvbReosqYHBGSe1v`
+  (slot 478,314,019, finalized). Fee payer `HjWoAyZGTbPZz8NfdnB3dvYT8GACiPeVXt2nEb27Zj1e`
+  (60,000 lamports, not Temi's), co-signed by the builder wallet.
+- **Phoenix `UpdateTraderPreferenceBits`:** logged "PositionAuthoritySwap -> set". Byte 116
+  of `27M9Ac…` went from 2 to 0.
+- **Phoenix `DelegateTrader`:** the position authority (bytes 120..151) went from the
+  wallet itself to `2sXoHiAbH3NSw19YcF2U8tsSPayRMgSTqH4LGXK2qx4v`, presumably the app's
+  session key.
+- **Plus** ComputeBudget and Lighthouse.
+- **Nothing else changed:**
+  - same 1,520 bytes and 8,371,840 lamports;
+  - capability flags still `0x6`, `chain::can_receive_fees` false;
+  - no new trader account: of pda 0..3 × sub 0..3 for the wallet, only `27M9Ac…` exists.
+- Saved: `data/accounts/builder-trader-27M9Ac-ours-after-app-signin.b64`. The fee-capability
+  test checks it.
+- **Still missing:** `CAN_DEPOSIT` (and `CAN_WITHDRAW`, risk-increase) on `27M9Ac…`. Only
+  `onboard_trader_delegated` (Phoenix's delegated onboarding authority) or Flight's
+  `onboard_trader` (a builder's onboarder signer) set them. In the app, that likely comes
+  with completing onboarding (access code, or a first deposit), not with sign-in. Not
+  verified.
+- **Side effect to know:** the account's trades can now be signed by the app's key
+  `2sXoHi…`. Our engine never signs for this account; it is the builder, not a trader we
+  manage.
+- Demo not rerun with our builder: fees still can't be paid, so it would fail as before.
 
 ## CI (done)
 
