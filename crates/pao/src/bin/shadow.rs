@@ -1345,8 +1345,7 @@ async fn guard(
         signer: t.position_authority,
         subaccount_index: t.subaccount_index,
     };
-    let mut read_slot = slot + 1;
-    for _ in 0..3 {
+    for read_slot in (slot + 1..).take(3) {
         let steps = guard.on_positions(read_slot, &read);
         if steps.is_empty() {
             break;
@@ -1402,7 +1401,6 @@ async fn guard(
         }
         next.retain(|p| p.base_lots != 0);
         read = next;
-        read_slot += 1;
     }
     if guard.phase() != pao::orders::guard::Phase::Done {
         println!("still open after 3 rounds: {read:?}");
