@@ -1,0 +1,17 @@
+builder: ours FcweyJuwZBfkPfvvwu7gGi2LzvebgJZKvCAKnDEWaUA8 (registered, 5 bps)
+  its trader account isn't onboarded (no CAN_DEPOSIT): Flight-wrapped fills that pay the builder fail with Trader(CapabilityDenied)
+trader jEvUqWNyqSvCMP1Tj6EEDwUurwdur2Vti4GkqBP155j at slot 479062463
+  position authority 3J8fozTLeYQ6cVzpKNeDqWRDcEGoTAj2HtWh2Hquq2QW (signs; simulated, never sent)
+  SOL long 26326 lots, entry 111.7900
+recording data/marks/sol-btc-fresh-600s.det; marks are the recording's, simulations run against the account and book as they are now
+guard: close every position reduce-only when unrealized loss reaches 13150 USDC
+
+slot 478300601  SOL 61.87  unrealized PnL -13141.31 USDC from entry prices in the trader account, funding not counted; trips at -13150.00
+slot 478300844  SOL 61.83  tripped at slot 478300844: unrealized PnL -13151.84 USDC reached -13150.00; closing 1 position(s) reduce-only
+slot 478300845  close 26326 SOL lots (Long) reduce-only, limit 58.5882 (live mark 59.18 ±1%), client order id 0xb44cb5a21c4507acc40ce0f7a9eee093
+    sim at slot 479062472: FAILED at instruction 1 TraderCapabilityDenied
+slot 478300846  close 26326 SOL lots (Long) reduce-only, limit 58.5882 (live mark 59.18 ±1%), client order id 0xb44cb5a21c4507acc40ce0f7a9eee093
+    sim at slot 479062473: FAILED at instruction 1 TraderCapabilityDenied
+slot 478300847  close 26326 SOL lots (Long) reduce-only, limit 58.5882 (live mark 59.18 ±1%), client order id 0xb44cb5a21c4507acc40ce0f7a9eee093
+    sim at slot 479062474: FAILED at instruction 1 TraderCapabilityDenied
+still open after 3 rounds: [Position { asset_id: 0, base_lots: 26326, virtual_quote_lots: Some(-29429208500) }]
