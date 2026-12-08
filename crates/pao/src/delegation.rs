@@ -198,7 +198,14 @@ pub fn check(
             Some(disc) if disc == DELEGATE_TRADER => Line {
                 program: "Phoenix".into(),
                 name: "delegate_trader".into(),
-                detail: format!("position authority of {trader} -> {new}"),
+                detail: match action {
+                    Action::Delegate { .. } => format!("position authority of {trader} -> {new}"),
+                    Action::Revoke => format!(
+                        "position authority of {trader} -> {new} (your wallet). Swaps stay \
+                         disabled for a position authority; that setting never applies to \
+                         your wallet itself"
+                    ),
+                },
             },
             Some(disc) if disc == UPDATE_TRADER_PREFERENCE_BITS => Line {
                 program: "Phoenix".into(),
@@ -856,7 +863,11 @@ mod tests {
             format!("position authority of {TRADER} -> {APP}")
         );
         let tx = transaction(OWNER, TRADER, Action::Revoke, BLOCKHASH).unwrap();
-        assert_eq!(check(&tx, OWNER, TRADER, Action::Revoke).unwrap().len(), 1);
+        let revoke = check(&tx, OWNER, TRADER, Action::Revoke).unwrap();
+        assert_eq!(revoke.len(), 1);
+        assert!(revoke[0].detail.starts_with(&format!(
+            "position authority of {TRADER} -> {OWNER} (your wallet). Swaps stay disabled"
+        )));
     }
 
     #[test]
@@ -1015,6 +1026,44 @@ mod tests {
             (Some(10), Some(10)),
         );
         assert!(revoked.iter().all(|c| c.ok), "{revoked:?}");
+    }
+
+    #[test]
+    fn review_serializes_to_the_app_contract() {
+        let r = Review {
+            action: "delegate".into(),
+            owner: OWNER.to_string(),
+            trader: TRADER.to_string(),
+            new_position_authority: APP.to_string(),
+            tx_base64: None,
+            instructions: vec![Line {
+                program: "Phoenix".into(),
+                name: "delegate_trader".into(),
+                detail: "d".into(),
+            }],
+            checks: vec![Check::new("c", false, "x")],
+            simulation: SimulationView {
+                error: Some("not simulated".into()),
+                ..SimulationView::default()
+            },
+            lamports_out: None,
+            network_fee: None,
+            signable: false,
+        };
+        let v = serde_json::to_value(&r).unwrap();
+        assert_eq!(v["tx_base64"], Value::Null);
+        assert_eq!(v["instructions"][0]["program"], "Phoenix");
+        assert_eq!(v["instructions"][0]["name"], "delegate_trader");
+        assert_eq!(
+            v["checks"][0],
+            json!({"name": "c", "ok": false, "detail": "x"})
+        );
+        assert_eq!(
+            v["simulation"],
+            json!({"ok": false, "error": "not simulated", "units": null, "logs": []})
+        );
+        assert_eq!(v["lamports_out"], Value::Null);
+        assert_eq!(v["signable"], false);
     }
 
     #[test]
