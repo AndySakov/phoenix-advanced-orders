@@ -66,6 +66,7 @@ pub(crate) fn build(
     trader: &TraderInfo,
     metadata: &PhoenixMetadata,
     order_id: &str,
+    backstop_tries: Option<u32>,
 ) -> Result<Box<dyn Machine>, String> {
     let market = metadata
         .get_market(symbol)
@@ -113,6 +114,8 @@ pub(crate) fn build(
                 config,
                 live,
                 backstop_slots: *backstop_slots,
+                backstop_tries,
+                tries: 0,
                 stop: None,
                 backstop: None,
                 state: OrderState::Armed,
@@ -199,6 +202,9 @@ struct TrailingOrder {
     /// mode the chain never changes, so it stays the one to replace.
     live: Option<(u8, u64)>,
     backstop_slots: u64,
+    /// Backstop closes before giving up, if limited (the demo); `tries` made so far.
+    backstop_tries: Option<u32>,
+    tries: u32,
     stop: Option<TrailingStop>,
     backstop: Option<Backstop>,
     state: OrderState,
@@ -338,6 +344,19 @@ impl Machine for TrailingOrder {
                     let Some(&mark) = ctx.marks.get(&self.symbol) else {
                         return out;
                     };
+                    if let Some(max) = self.backstop_tries
+                        && self.tries >= max
+                    {
+                        self.backstop = None;
+                        self.state = OrderState::Error;
+                        self.detail = format!(
+                            "the backstop closed {max} times and the position is still {base_lots} lots: this demo stops retrying here (a live order keeps retrying every {} slots)",
+                            self.backstop_slots
+                        );
+                        out.push(step("error", self.detail.clone()));
+                        return out;
+                    }
+                    self.tries += 1;
                     out.push(step(
                         "backstop",
                         format!(

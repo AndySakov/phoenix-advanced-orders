@@ -171,6 +171,52 @@ impl Executor<'_> {
         symbol: &str,
         stop: NativeStop,
     ) -> anyhow::Result<Instruction> {
+        self.place_position_conditional(who, metadata, symbol, stop, None)
+    }
+
+    /// A bracket: one `PlacePositionConditionalOrder` with the stop leg and a take-profit leg
+    /// on the other side of the mark (greater-than for a long, less-than for a short), sized
+    /// together at 100% of the position. `take_profit` has the same side as `stop`.
+    pub fn place_bracket(
+        &self,
+        who: Delegation,
+        metadata: &PhoenixMetadata,
+        symbol: &str,
+        stop: NativeStop,
+        take_profit: NativeStop,
+    ) -> anyhow::Result<Instruction> {
+        anyhow::ensure!(stop.side == take_profit.side, "legs on different sides");
+        self.place_position_conditional(who, metadata, symbol, stop, Some(take_profit))
+    }
+
+    /// Re-places a bracket in one transaction: cancel the order at `index` (both legs) and
+    /// place it again, Flight-wrapped.
+    pub fn ratchet_bracket(
+        &self,
+        who: Delegation,
+        metadata: &PhoenixMetadata,
+        symbol: &str,
+        index: u8,
+        stop: NativeStop,
+        take_profit: NativeStop,
+    ) -> anyhow::Result<Vec<Instruction>> {
+        Ok(vec![
+            self.cancel_stop(who, metadata, symbol, index)?,
+            self.wrap(
+                self.place_bracket(who, metadata, symbol, stop, take_profit)?,
+                who,
+            )?,
+        ])
+    }
+
+    fn place_position_conditional(
+        &self,
+        who: Delegation,
+        metadata: &PhoenixMetadata,
+        symbol: &str,
+        stop: NativeStop,
+        take_profit: Option<NativeStop>,
+    ) -> anyhow::Result<Instruction> {
         use phoenix_rise::ix::prelude::{
             Direction, PlacePositionConditionalOrderParams, StopLossOrderKind, TriggerOrderParams,
             create_place_position_conditional_order_ix, get_conditional_orders_address,
@@ -217,6 +263,25 @@ impl Executor<'_> {
             crate::trailing::PositionSide::Long => params.less_trigger_order(trigger),
             crate::trailing::PositionSide::Short => params.greater_trigger_order(trigger),
         };
+        if let Some(tp) = take_profit {
+            let leg = |direction| {
+                TriggerOrderParams::new(
+                    direction,
+                    trade_side,
+                    StopLossOrderKind::IOC,
+                    tp.trigger_ticks,
+                    tp.execution_ticks,
+                )
+            };
+            params = match stop.side {
+                crate::trailing::PositionSide::Long => {
+                    params.greater_trigger_order(leg(Direction::GreaterThan))
+                }
+                crate::trailing::PositionSide::Short => {
+                    params.less_trigger_order(leg(Direction::LessThan))
+                }
+            };
+        }
         Ok(create_place_position_conditional_order_ix(params.build()?)?.into())
     }
 
