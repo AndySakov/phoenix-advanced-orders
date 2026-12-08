@@ -1,0 +1,8 @@
+builder: ours FcweyJuwZBfkPfvvwu7gGi2LzvebgJZKvCAKnDEWaUA8 (registered, 5 bps)
+  its trader account isn't onboarded (no CAN_DEPOSIT): Flight-wrapped fills that pay the builder fail with Trader(CapabilityDenied)
+live mark 59.16 at slot 479072557
+trader 4jFc9mvciEyVPYmtRMkvt9x935i7K75uj55GwngHvMAF at slot 479072561: SOL Long 83 base lots, entry 59.8400 (stop at 5984 ticks, 59.84)
+  position authority GQXd1bi9cQzBogjPxXGfc1PMWEDfEBmhwRCoTSDHeW1d
+  live native stops on SOL: [(1, 3544)]
+breakeven at +2% (200 bps): trigger 6104 ticks (61.04)
+mark 59.16 (5916 ticks) hasn't reached the trigger: armed, nothing to send
