@@ -132,7 +132,7 @@ wallet, at 5 bps.
 
 ## Signing: production design and the demo key
 
-Production (designed, not built):
+Production (built with Privy; see `docs/progress/privy.md`; nothing is sent tonight):
 
 ```
 User wallet (Phantom), signs once:
@@ -148,9 +148,13 @@ App fee-payer key (ours, a little SOL) pays tx fees and conditional-account rent
 ```
 
 - One Privy wallet per user, so a compromise reaches one user.
-- A Privy policy (default deny) allows only Compute Budget, Flight's plain
-  `proxy_instruction` and Phoenix cancels, matched by program id and Anchor discriminator.
-  It runs in Privy's enclave, so it holds even against our own server.
+- A Privy policy (default deny, every instruction checked) allows only Compute Budget,
+  Flight, and Phoenix's `cancel_conditional_order` and `create_conditional_orders_account`.
+  Phoenix is matched on Privy by program id and discriminator with exact args; Flight by
+  program id only, because Privy decodes instruction data only against an Anchor IDL and
+  `proxy_instruction` carries raw Phoenix bytes. Ratchet checks the Flight discriminator
+  itself before asking Privy to sign. Tested on Privy: it refuses a system transfer and a
+  Phoenix withdraw, and signs a Flight placement and a stop cancel (`pao privy proof`).
 - A separate fee payer, so the delegate key holds no SOL.
 - `DisablePositionAuthoritySwap` stops the delegate converting the user's SOL collateral.
 
