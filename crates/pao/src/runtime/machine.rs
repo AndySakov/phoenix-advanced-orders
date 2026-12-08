@@ -217,6 +217,9 @@ pub(crate) fn build(
             at_unix_ms,
             close_pct,
         } => super::orders::time_exit(symbol, side, *at_unix_ms, *close_pct, order_id),
+        OrderSpec::LiquidationBuffer { .. } | OrderSpec::FundingGuard { .. } => {
+            Err(format!("{} orders aren't in the runtime yet", spec.kind()))
+        }
         OrderSpec::DrawdownGuard { .. } => unreachable!("built before the position check"),
     }
 }
