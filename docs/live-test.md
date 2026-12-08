@@ -36,6 +36,17 @@ Until `pao app` serves the UI: `python3 -m http.server 8411 --bind 127.0.0.1 -d 
   returns a `session_id`; open `/api/stream?session=<id>` to see the tape's SOL and BTC marks.
 - http://127.0.0.1:8400/api/trader/not-a-key: 400 `trader is not a Solana address`.
 
+## [runtime]
+
+PR 1 adds the library only; it shows up at http://127.0.0.1:8400 once `pao app` calls it
+(follow-up wire-up PR). Until then, from a checkout of main:
+
+1. `cargo test -p pao --lib runtime::tests::mainnet -- --ignored --nocapture`
+2. You should see JSON events: two `order` lines (armed), a `step` "armed at mark 61.87 →
+   native stop 61.74", a `sim` with `"ok":true` and `"stop_after":61.74`, then the cross
+   firing at BTC 46100 and its closes.
+3. Failure case: the closes show `"error":"no fill: …"` (today's SOL book is far from the
+   tape's prices), and the cross order ends in `state: "error"` after 3 tries.
 ## [account]
 
 Until `/api/trader` and `/api/wallet/{owner}/traders` are served by `pao app`, check from the
