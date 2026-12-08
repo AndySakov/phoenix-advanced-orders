@@ -12,6 +12,8 @@ pub struct Health {
     pub builder_onboarded: bool,
     /// Routes that still answer with stub data, so the UI can say so.
     pub stubs: Vec<&'static str>,
+    /// "privy": each trader delegates to its own Privy wallet; "local": to `app_key`.
+    pub delegate_signer: &'static str,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
