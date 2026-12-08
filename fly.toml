@@ -1,0 +1,24 @@
+app = "ratchet-app"
+primary_region = "lhr"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  PRIVY_APP_ID = "cmxf12cji003k0hkzozft9byw"
+
+[mounts]
+  source = "ratchet_keys"
+  destination = "/app/keys"
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  auto_stop_machines = "off"
+  auto_start_machines = true
+  min_machines_running = 1
+
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "512mb"
