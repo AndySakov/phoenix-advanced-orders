@@ -128,7 +128,7 @@
       if (crossStep && crossStep.i <= cur) {
         const x = X(crossStep.i), y = YS(crossStep.stop);
         ring(x, y, C.red);
-        label("stop " + px(crossStep.stop) + " crossed", x, y + 18, C.red, g);
+        label("stop " + px(crossStep.stop) + " crossed", x, y + 20, C.red, g);
       }
       ctx.font = "500 11px " + SANS; ctx.fillStyle = C.muted; ctx.textAlign = "left";
       ctx.fillText("SOL", g.L + 4, g.T + 6); ctx.fillText("BTC", g.L + 4, g.btcT + 6);
@@ -145,7 +145,8 @@
       ctx.font = "500 11px " + SANS;
       const w = ctx.measureText(text).width;
       const tx = Math.min(Math.max(x - w / 2, g.L + 2), g.L + g.w - w - 2);
-      ctx.fillStyle = c; ctx.textAlign = "left"; ctx.fillText(text, tx, y + 0.5);
+      ctx.textAlign = "left"; ctx.lineJoin = "round"; ctx.strokeStyle = C.panel; ctx.lineWidth = 5; ctx.strokeText(text, tx, y + 0.5);
+      ctx.fillStyle = c; ctx.fillText(text, tx, y + 0.5);
     }
     function setPlaying(on) {
       playing = on;
@@ -230,7 +231,7 @@
       f.moved.textContent = d > 0 ? "+" + px(d) : "not yet";
     } else {
       f.stop.textContent = "55.80";
-      f.moved.textContent = s.trailBps ? "not yet" : "no trail";
+      f.moved.textContent = s.trailBps ? "not yet" : "off";
     }
     let out = 0;
     closes.forEach((c) => {
