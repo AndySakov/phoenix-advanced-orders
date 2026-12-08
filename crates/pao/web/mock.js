@@ -89,6 +89,19 @@ export function createMock() {
       const addr = fakeAddress(`mine${owner}`);
       return [refresh(traders.get(addr) || makeTrader(addr, owner, "SOL", "long", false))];
     }],
+    ["GET", /^\/api\/trader\/([^/]+)\/health$/, ([addr]) => {
+      const t = traders.get(addr);
+      if (!t) throw new Error("no Phoenix trader account at this address");
+      const notional = t.positions.reduce((a, p) => a + p.size * marks[p.symbol], 0);
+      const maintenance = notional * 0.025;
+      const effective = t.collateral_usdc + t.positions.reduce((a, p) => a + (p.side === "long" ? 1 : -1) * (marks[p.symbol] - p.entry_price) * p.size, 0);
+      return {
+        trader: addr, slot, effective_collateral_usdc: effective, maintenance_margin_usdc: maintenance, initial_margin_usdc: maintenance * 2,
+        margin_ratio: maintenance ? effective / maintenance : null, risk_tier: 0, is_liquidatable: maintenance > 0 && effective < maintenance,
+        positions: t.positions.map((p) => ({ symbol: p.symbol, base_lots: p.base_lots, funding_bps_per_hour: 0.15, cost_bps_per_hour: p.side === "long" ? 0.15 : -0.15, unsettled_funding_usdc: -0.12 })),
+        source: "mock: invented margin and funding",
+      };
+    }],
     ["GET", /^\/api\/trader\/([^/]+)$/, ([addr]) => {
       const t = traders.get(addr) || makeTrader(addr, fakeAddress(`o${addr}`));
       return refresh(t);
