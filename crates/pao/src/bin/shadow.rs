@@ -22,6 +22,13 @@
 //! target's mark is already through it). The simulated post-state is fed back as the next
 //! position read, which shows the order finishing without a second transaction.
 //!
+//! `shadow scale-out <trader_account> <SYMBOL> <recording.det> <PRICE:PCT>...`: take profit in
+//! chunks over recorded marks. Each level fires once when SYMBOL's recorded mark reaches it;
+//! each close is a Flight-wrapped reduce-only IOC sized from the position read, priced from
+//! today's live mark (the simulation meets today's book). Each simulation runs against the
+//! account as it is now; the engine's next read is the position less what the simulation
+//! filled.
+//!
 //! Flight transactions name our registered builder (`our_builder`, 5 bps). With
 //! `--stand-in-builder` they name someone else's registered builder instead, by public key
 //! only.
@@ -132,12 +139,16 @@ async fn main() -> anyhow::Result<()> {
             )
             .await
         }
+        (Some("scale-out"), 5..) => {
+            scale_out(args[1].parse()?, &args[2], &args[3], &args[4..], builder).await
+        }
         _ => anyhow::bail!(
             "usage: shadow close <trader> <SYMBOL> <mark|live> [percent] | \
              shadow ratchet <trader> <SYMBOL> <trail_bps> <mark|live> | \
              shadow replay <trader> <SYMBOL> <recording.det> <trail_bps> | \
              shadow cross <trader> <TARGET> <REF> <below|above> <level> <recording.det> <close PCT|stop PRICE> | \
-             shadow session <trader> <SYMBOL> <lead_minutes> [--rehearse]; \
+             shadow session <trader> <SYMBOL> <lead_minutes> [--rehearse] | \
+             shadow scale-out <trader> <SYMBOL> <recording.det> <PRICE:PCT>...; \
              add --stand-in-builder to name someone else's registered builder instead of ours"
         ),
     }
@@ -1007,6 +1018,209 @@ async fn cross(
             None => break,
         }
     }
+    Ok(())
+}
+
+async fn scale_out(
+    trader_account: Pubkey,
+    symbol: &str,
+    recording: &str,
+    levels: &[String],
+    builder: Pubkey,
+) -> anyhow::Result<()> {
+    use det::EventSource as _;
+    use pao::executor::simulate_reading;
+    use pao::orders::scale_out::{Level, ScaleOut, ScaleOutOrder, Step};
+    use pao::trailing::PositionSide;
+
+    let levels = levels
+        .iter()
+        .map(|l| {
+            let (price, pct) = l
+                .split_once(':')
+                .ok_or_else(|| anyhow::anyhow!("expected PRICE:PCT, got {l}"))?;
+            Ok(Level {
+                price_usd: price.parse()?,
+                percent: pct.parse()?,
+            })
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let exchange = std::fs::read("data/exchange/exchange.json")?;
+    let metadata = metadata_from_json(&exchange)?;
+    let store = store_from_json(&std::fs::read("data/exchange/snapshot.json")?)?;
+    let asset_id = metadata
+        .get_market(symbol)
+        .ok_or_else(|| anyhow::anyhow!("unknown {symbol}"))?
+        .asset_id;
+    let executor = Executor::new(&metadata, store, builder);
+    let rpc = SolanaRpc::from_env();
+    let t = chain::trader(&rpc, trader_account).await?;
+    let base = t
+        .positions
+        .iter()
+        .find(|(id, _)| *id == u64::from(asset_id))
+        .map(|(_, b)| *b)
+        .filter(|b| *b != 0)
+        .ok_or_else(|| anyhow::anyhow!("{trader_account} has no {symbol} position"))?;
+    let side = if base > 0 {
+        PositionSide::Long
+    } else {
+        PositionSide::Short
+    };
+    println!(
+        "trader {trader_account} at slot {}: {symbol} {side:?} {base} base lots",
+        t.slot
+    );
+    println!(
+        "  position authority {} (signs; simulated, never sent)",
+        t.position_authority
+    );
+    let order = ScaleOutOrder {
+        id: format!("{trader_account}-{symbol}-scale-out"),
+        asset: asset_id,
+        side,
+        basis_lots: base.unsigned_abs(),
+        levels,
+    };
+    let mut engine = ScaleOut::default();
+    let chunks = engine
+        .arm(order.clone())
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    let armed = engine.order(&order.id).expect("armed").levels.clone();
+    for (l, c) in armed.iter().zip(&chunks) {
+        println!(
+            "  level {} {}%: {c} lots of the {} at arming",
+            l.price_usd,
+            l.percent,
+            base.unsigned_abs()
+        );
+    }
+    let live = mark(symbol, "live").await?;
+    let (order_side, limit) = match side {
+        PositionSide::Long => (Side::Ask, live * (1.0 - SLIPPAGE)),
+        PositionSide::Short => (Side::Bid, live * (1.0 + SLIPPAGE)),
+    };
+
+    let file = std::fs::read(recording)?;
+    let wanted = symbol.to_string();
+    let ticks = std::thread::spawn(move || -> anyhow::Result<Vec<(u64, f64)>> {
+        let replay = det::Replay::new(det::file::decode_log_file(&file)?);
+        replay.config();
+        let mut events = replay.events::<pao::mark::MarkTick>();
+        let ticks = replay.clone().run(async {
+            let mut out = Vec::new();
+            while let Some(t) = events.next().await {
+                if t.symbol == wanted {
+                    out.push((t.slot, t.mark_price));
+                }
+            }
+            out
+        });
+        Ok(ticks)
+    })
+    .join()
+    .map_err(|_| anyhow::anyhow!("replay panicked"))??;
+    println!(
+        "recording {recording}: marks are the recording's; IOC limits are from today's mark {live}, \
+         simulations run against the account and book as they are now\n"
+    );
+
+    let who = Delegation {
+        trader_account,
+        signer: t.position_authority,
+        subaccount_index: t.subaccount_index,
+    };
+    // The engine's view of the position: the real one less what earlier simulations filled.
+    let mut position = base;
+    let mut transactions = 0;
+    for (slot, mark_usd) in ticks {
+        let fired = engine.on_mark(asset_id, slot, mark_usd);
+        if fired.is_empty() {
+            continue;
+        }
+        for (_, step) in &fired {
+            if let Step::Fired {
+                level_usd,
+                chunk_lots,
+                client_order_id,
+                ..
+            } = step
+            {
+                println!(
+                    "slot {slot}  fired: {symbol} {mark_usd} reached {level_usd}; {chunk_lots} lots owed; client order id {client_order_id:#034x}"
+                );
+            }
+        }
+        let mut read_slot = slot + 1;
+        for _ in 0..3 {
+            let Some(steps) = engine.on_position(&order.id, read_slot, position) else {
+                break;
+            };
+            let mut settled = false;
+            for step in steps {
+                match step {
+                    Step::Close {
+                        slot,
+                        base_lots,
+                        client_order_id,
+                    } => {
+                        let ioc = ReduceOnlyIoc {
+                            symbol: symbol.to_string(),
+                            side: order_side,
+                            base_lots,
+                            limit_price: limit,
+                            client_order_id,
+                        };
+                        let ix = executor.wrap(executor.reduce_only_ioc(who, &ioc).await?, who)?;
+                        let sim = simulate_reading(
+                            &rpc,
+                            &unsigned_transaction(&[ix], t.authority),
+                            &[trader_account],
+                        )
+                        .await?;
+                        transactions += 1;
+                        println!(
+                            "slot {slot}  close {base_lots} of {} lots reduce-only, limit {limit:.4}\n    sim at slot {}: {}",
+                            position.unsigned_abs(),
+                            sim.slot,
+                            report::fill_report(&sim, trader_account, asset_id)?
+                        );
+                        if let (None, Some(Some(after))) = (&sim.err, sim.accounts.first()) {
+                            let after = chain::base_lots(after, u64::from(asset_id))?;
+                            let filled = base.unsigned_abs().saturating_sub(after.unsigned_abs());
+                            let filled = i64::try_from(filled)?;
+                            position -= if base > 0 { filled } else { -filled };
+                            println!(
+                                "    the engine reads {position} lots next ({base} less what the simulations filled; each simulation starts from the real {base})"
+                            );
+                        }
+                        engine.close_settled(&order.id, slot + 1);
+                        read_slot = slot + 1;
+                        settled = true;
+                    }
+                    Step::Taken { slot, levels_left } => println!(
+                        "slot {slot}  taken: the position reads {position} lots; {levels_left} level(s) left"
+                    ),
+                    Step::Flat { slot } => {
+                        println!(
+                            "slot {slot}  flat: nothing left to take profit on; ladder cancelled"
+                        )
+                    }
+                    Step::Fired { .. } => unreachable!("not a position step"),
+                }
+            }
+            if !settled {
+                break;
+            }
+        }
+    }
+    let left = engine
+        .order(&order.id)
+        .map(|o| o.levels.len())
+        .unwrap_or_default();
+    println!(
+        "\n{transactions} simulated transaction(s) for {left} level(s); position at the end {position} lots (started {base}); nothing sent"
+    );
     Ok(())
 }
 
