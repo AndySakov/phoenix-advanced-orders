@@ -1278,7 +1278,6 @@ async fn a_scale_out_says_its_legs_were_only_simulated() {
     );
 }
 
-
 /// A cross closes half of the demo trader's 482-lot SOL long (entry 62.00) on the first BTC
 /// mark, and a guard at 1 USDC is armed after that. The 241 lots left keep the 62.00 entry,
 /// so the guard would only trip at or under 61.58, below anything on the tape (61.69 at
