@@ -14,3 +14,6 @@ Shadow mode: every transaction is simulated against mainnet; nothing is sent.
   CLOSE half the lots, Done, and "second clock read ... None (it fires once)". Failure case:
   without `--stand-in-builder` the close fails with `TraderCapabilityDenied`; a future UNIX_MS
   prints "not yet, fires in N min".
+- Bracket over the recorded SOL session: `cargo test -p pao --test bracket_replay` (2 pass).
+  Failure case: set the take-profit in `a_wide_trail_rides_up_to_the_take_profit` to 5720 and it
+  fails (SOL never reaches 57.20).
