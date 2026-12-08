@@ -166,6 +166,26 @@ impl<S: Shadow> World<S> {
         Ok(())
     }
 
+    /// Re-reads every trader with a live auto-protect order, so a position opened on Phoenix
+    /// after arming gets a trail at its next mark. Returns the traders it couldn't read.
+    pub async fn poll_protected(&mut self) -> Vec<String> {
+        let traders: BTreeSet<Pubkey> = self
+            .orders
+            .iter()
+            .filter(|e| {
+                !e.view.state.is_terminal() && matches!(e.view.spec, OrderSpec::AutoProtect { .. })
+            })
+            .map(|e| e.trader)
+            .collect();
+        let mut failed = Vec::new();
+        for t in traders {
+            if let Err(e) = self.refresh(t).await {
+                failed.push(e);
+            }
+        }
+        failed
+    }
+
     /// Symbols the world's open orders need marks of.
     pub fn symbols(&self) -> BTreeSet<String> {
         let mut out = BTreeSet::new();
@@ -582,6 +602,9 @@ pub(crate) async fn replay<S: Shadow>(
 }
 
 /// The runtime thread's loop: commands, live marks, and demo sessions as local tasks.
+/// How often auto-protect re-reads its traders' accounts for positions opened since arming.
+const PROTECT_POLL_SECS: u64 = 30;
+
 pub(crate) async fn drive<S: Shadow + 'static, M: MarkSource>(
     shadow: S,
     mut marks: M,
@@ -605,8 +628,22 @@ pub(crate) async fn drive<S: Shadow + 'static, M: MarkSource>(
     );
     let mut subscribed: BTreeSet<String> = BTreeSet::new();
     let mut sessions = 0u64;
+    let mut poll = tokio::time::interval(std::time::Duration::from_secs(PROTECT_POLL_SECS));
+    poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
+            _ = poll.tick() => {
+                for e in live.poll_protected().await {
+                    eprintln!("pao runtime: auto-protect poll: {e}");
+                }
+                let new: Vec<String> = live.symbols().difference(&subscribed).cloned().collect();
+                if !new.is_empty() {
+                    match marks.subscribe(&new, tick_tx.clone()) {
+                        Ok(()) => subscribed.extend(new),
+                        Err(e) => eprintln!("pao runtime: mark feed for {new:?} failed: {e}"),
+                    }
+                }
+            }
             cmd = cmds.recv() => match cmd {
                 None => break,
                 Some(Cmd::Add(order, reply)) => {

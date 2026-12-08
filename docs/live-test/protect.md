@@ -12,3 +12,5 @@
   59.84 once the mark reaches 61.04 (+2%)"; it fires only if SOL trades there.
 - Failure: same with `"kind":"breakeven","params":{"trigger_profit_pct":0}` -> 400
   `trigger_profit_pct must be over 0 and under 100`.
+- Positions opened later: with auto_protect armed on your own trader, open a position on another market in
+  Phoenix's app; within about 30 s the stream shows `guarding` for it, then `armed` with a native stop.

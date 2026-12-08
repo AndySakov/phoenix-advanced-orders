@@ -22,15 +22,15 @@
   replacing the live stop; Done on a passing simulation, Error on a failing one.
   `TraderInfo.entries` (virtual quote lots by symbol, same field as #37's) is read by
   `ChainShadow::trader`.
-  - Limit: the runtime doesn't re-read the trader account, so a position opened on Phoenix
-    after arming isn't seen until the account is read again. "Polls the account" is not done.
+  - Polling: every 30 s the runtime re-reads each trader with a live auto_protect order
+    (`World::poll_protected`, simulated closes taken off) and subscribes to any new market, so a
+    position opened on Phoenix after arming gets a trail at its next mark.
   - Live runs (mainnet, port 8437), 20:58 on #62 and 21:12 on main with #71: auto_protect armed SOL each time; first run: auto_protect 150 bps on 4jFc9m armed SOL at mark
     59.97 -> native stop 59.07, sim ok 52,017 CU; breakeven 2% read entry 59.84, trigger 61.04.
 
 ## Next
-- app-ui: render /api/templates as one-click presets (asked in a PR comment).
-- Account polling for auto_protect (runtime re-reads the trader).
-- Shadow runs in data/shadow/ for both kinds.
+- app-ui offers the presets in the order ticket (#70).
+- Shadow runs for both kinds: #52.
 
 ## Follow-ups for other streams
 - Presets for `liquidation_buffer`, `funding_guard`, `scale_out` belong with their kinds once
