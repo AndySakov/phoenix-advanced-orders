@@ -1,0 +1,499 @@
+//! The runtime: a long-running manager that holds orders across traders, drives each order's
+//! state machine from Phoenix's live mark feed (or a recording, for the demo), runs every
+//! transaction an order needs through the shadow executor, and publishes what happened on a
+//! broadcast channel in the app's event shapes.
+//!
+//! Shadow mode: every transaction is simulated against mainnet; nothing is signed or sent.
+//! A simulated close moves the position the runtime tracks, so later steps see it; the chain
+//! itself never changes.
+//!
+//! Everything that touches the executor runs on one thread of its own (a current-thread
+//! tokio runtime), so the executor and RPC client needn't be `Send`. [`Runtime`] is the
+//! handle: cheap to clone, `Send + Sync`, usable from any async context.
+
+mod chain;
+mod machine;
+mod scale_out;
+mod world;
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+
+use phoenix_rise::api::PhoenixMetadata;
+use serde::{Deserialize, Serialize};
+use solana_pubkey::Pubkey;
+use tokio::sync::{broadcast, mpsc, oneshot};
+
+pub use chain::{ChainShadow, LiveMarks};
+
+use crate::mark::MarkTick;
+use crate::trailing::PositionSide;
+
+/// The recording the demo replays.
+pub const DEMO_TAPE: &str = "data/marks/sol-btc-fresh-600s.det";
+
+/// When [`DEMO_TAPE`] was recorded.
+pub const DEMO_TAPE_RECORDED: &str = "2026-12-06";
+
+/// The demo's default trader: a public SOL long with a delegated position authority and a
+/// live native stop, used by the saved `pao demo` runs over the same recording.
+pub const DEMO_TRADER: &str = "4jFc9mvciEyVPYmtRMkvt9x935i7K75uj55GwngHvMAF";
+
+/// Milliseconds a demo waits before its first mark, so a client that starts the demo and then
+/// subscribes to its stream sees it from the start.
+pub const DEMO_LEAD_MS: u64 = 1_500;
+
+/// An order kind and its parameters, as the app posts them: `{ "kind": ..., "params": ... }`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "params", rename_all = "snake_case")]
+pub enum OrderSpec {
+    Trailing {
+        trail_bps: u32,
+        #[serde(default = "default_min_step")]
+        min_step_ticks: u64,
+        #[serde(default = "default_min_interval")]
+        min_interval_slots: u64,
+        #[serde(default = "default_backstop")]
+        backstop_slots: u64,
+    },
+    Cross {
+        ref_symbol: String,
+        direction: Direction,
+        level: f64,
+        action: CrossAction,
+    },
+    Bracket {
+        trail_bps: u32,
+        take_profit_price: f64,
+    },
+    TimeExit {
+        at_unix_ms: i64,
+        #[serde(default = "default_close_pct")]
+        close_pct: u8,
+    },
+    DrawdownGuard {
+        max_loss_usdc: f64,
+    },
+    ScaleOut {
+        levels: Vec<ScaleLevel>,
+    },
+}
+
+/// One `scale_out` level: close `pct` percent of the position (as armed) at `price`.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ScaleLevel {
+    pub price: f64,
+    pub pct: u8,
+}
+
+fn default_min_step() -> u64 {
+    5
+}
+fn default_min_interval() -> u64 {
+    25
+}
+fn default_backstop() -> u64 {
+    crate::trailing::DEFAULT_BACKSTOP_SLOTS
+}
+fn default_close_pct() -> u8 {
+    100
+}
+
+impl OrderSpec {
+    pub fn kind(&self) -> &'static str {
+        match self {
+            OrderSpec::Trailing { .. } => "trailing",
+            OrderSpec::Cross { .. } => "cross",
+            OrderSpec::Bracket { .. } => "bracket",
+            OrderSpec::TimeExit { .. } => "time_exit",
+            OrderSpec::DrawdownGuard { .. } => "drawdown_guard",
+            OrderSpec::ScaleOut { .. } => "scale_out",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Direction {
+    Below,
+    Above,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum CrossAction {
+    Close { close_pct: u8 },
+    Stop { stop_price: f64 },
+}
+
+/// `POST /api/orders`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NewOrder {
+    pub trader: String,
+    pub symbol: String,
+    #[serde(flatten)]
+    pub spec: OrderSpec,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OrderState {
+    Armed,
+    Fired,
+    Done,
+    Cancelled,
+    Error,
+}
+
+impl OrderState {
+    pub fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            OrderState::Done | OrderState::Cancelled | OrderState::Error
+        )
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OrderView {
+    pub order_id: String,
+    pub trader: String,
+    pub symbol: String,
+    #[serde(flatten)]
+    pub spec: OrderSpec,
+    pub state: OrderState,
+    pub detail: String,
+    pub created_ms: u64,
+}
+
+/// A simulated fill, in USDC.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Fill {
+    pub lots: u64,
+    pub avg_price: f64,
+    pub quote_usdc: f64,
+    pub phoenix_fee_usdc: f64,
+    pub builder_fee_usdc: f64,
+}
+
+/// One server-sent event.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Event {
+    Mark {
+        symbol: String,
+        price: f64,
+        slot: u64,
+        /// Unix milliseconds: when the mark arrived (live), or was recorded (replay).
+        ts: u64,
+    },
+    Step {
+        order_id: String,
+        kind: String,
+        step: String,
+        slot: u64,
+        detail: String,
+    },
+    Sim {
+        order_id: String,
+        ok: bool,
+        units: Option<u64>,
+        error: Option<String>,
+        fill: Option<Fill>,
+        /// The order's native stop as the simulation left it on chain, as a price.
+        stop_after: Option<f64>,
+    },
+    Order {
+        order: OrderView,
+    },
+}
+
+/// An event with who it is about: a live trader's, or a demo session's.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Published {
+    pub trader: Option<String>,
+    pub session: Option<String>,
+    pub event: Event,
+}
+
+/// What a subscriber wants: one live trader's events (and every live mark), or one demo
+/// session's.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Filter {
+    Trader(String),
+    Session(String),
+}
+
+impl Filter {
+    pub fn matches(&self, p: &Published) -> bool {
+        match self {
+            Filter::Trader(t) => p.session.is_none() && p.trader.as_ref().is_none_or(|pt| pt == t),
+            Filter::Session(s) => p.session.as_ref() == Some(s),
+        }
+    }
+}
+
+pub struct Subscription {
+    rx: broadcast::Receiver<Published>,
+    filter: Filter,
+}
+
+impl Subscription {
+    /// The next matching event; `None` once the runtime is gone. A subscriber that falls
+    /// behind skips what it missed.
+    pub async fn recv(&mut self) -> Option<Event> {
+        loop {
+            match self.rx.recv().await {
+                Ok(p) if self.filter.matches(&p) => return Some(p.event),
+                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => return None,
+            }
+        }
+    }
+}
+
+/// What the runtime needs from a trader account: who signs, who pays, positions by symbol
+/// (signed base lots) and live native stops by symbol (index, trigger ticks) on the side of
+/// the position.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TraderInfo {
+    pub trader: Pubkey,
+    pub signer: Pubkey,
+    pub fee_payer: Pubkey,
+    pub subaccount_index: u8,
+    pub positions: BTreeMap<String, i64>,
+    pub stops: BTreeMap<String, Vec<(u8, u64)>>,
+}
+
+/// A transaction an order needs.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Tx {
+    /// Place a native stop at `trigger` ticks; with `replace`, cancel the live stop at that
+    /// index in the same transaction.
+    PlaceStop {
+        symbol: String,
+        side: PositionSide,
+        trigger: u64,
+        replace: Option<u8>,
+    },
+    /// A reduce-only IOC for `base_lots`, limited 1% past `mark` ticks.
+    Close {
+        symbol: String,
+        side: PositionSide,
+        base_lots: u64,
+        mark: u64,
+        client_order_id: u128,
+    },
+}
+
+impl Tx {
+    pub fn symbol(&self) -> &str {
+        match self {
+            Tx::PlaceStop { symbol, .. } | Tx::Close { symbol, .. } => symbol,
+        }
+    }
+}
+
+/// A simulation's outcome, in lots and ticks.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct SimResult {
+    pub ok: bool,
+    pub units: Option<u64>,
+    pub error: Option<String>,
+    /// Base lots, quote lots, Phoenix fee and builder fee (quote lots) filled for the trader.
+    pub fill: Option<FillLots>,
+    /// The stop's trigger (ticks) if the simulation left it on chain.
+    pub stop_after: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct FillLots {
+    pub base_lots: u64,
+    pub quote_lots: u64,
+    pub phoenix_fee: u64,
+    pub builder_fee: u64,
+}
+
+/// Reads trader accounts and simulates transactions. [`ChainShadow`] does it against
+/// mainnet; tests use a fake.
+#[allow(async_fn_in_trait)]
+pub trait Shadow {
+    async fn trader(&self, trader: Pubkey) -> anyhow::Result<TraderInfo>;
+    async fn simulate(&self, who: &TraderInfo, tx: &Tx) -> SimResult;
+}
+
+/// Mark subscriptions.
+#[allow(async_fn_in_trait)]
+pub trait MarkSource {
+    /// Starts sending each mark of `symbols` to `out`.
+    fn subscribe(&mut self, symbols: &[String], out: mpsc::Sender<MarkTick>) -> anyhow::Result<()>;
+    /// Each of `symbols`' mark now, as far as it can tell within a few seconds (missing ones
+    /// are left out).
+    async fn latest(&mut self, symbols: &[String]) -> BTreeMap<String, f64>;
+}
+
+/// The demo's recording and default trader.
+#[derive(Clone, Debug)]
+pub struct DemoConfig {
+    /// Recorded marks, each with when it arrived (Unix milliseconds).
+    pub tape: Arc<Vec<(u64, MarkTick)>>,
+    pub trader: Pubkey,
+}
+
+enum Cmd {
+    Add(NewOrder, oneshot::Sender<Result<String, String>>),
+    Cancel(String, oneshot::Sender<Result<(), String>>),
+    Demo(Option<String>, f64, oneshot::Sender<Result<String, String>>),
+}
+
+type Views = Arc<Mutex<BTreeMap<String, OrderView>>>;
+
+/// The runtime handle.
+#[derive(Clone)]
+pub struct Runtime {
+    cmd: mpsc::UnboundedSender<Cmd>,
+    events: broadcast::Sender<Published>,
+    views: Views,
+}
+
+impl Runtime {
+    /// The runtime against mainnet: exchange fixtures from `data/exchange`, the demo tape
+    /// from [`DEMO_TAPE`], Phoenix's live mark feed, and `builder` as the Flight builder.
+    /// Run from the repository root.
+    pub fn mainnet(builder: Pubkey) -> anyhow::Result<Self> {
+        let metadata: &'static PhoenixMetadata = Box::leak(Box::new(
+            crate::executor::metadata_from_json(&std::fs::read("data/exchange/exchange.json")?)?,
+        ));
+        let snapshot = std::fs::read("data/exchange/snapshot.json")?;
+        let demo = DemoConfig {
+            tape: Arc::new(recorded_marks(&std::fs::read(DEMO_TAPE)?)?),
+            trader: DEMO_TRADER.parse()?,
+        };
+        Self::spawn(
+            move || {
+                let store = crate::executor::store_from_json(&snapshot)?;
+                Ok((
+                    ChainShadow::new(metadata, store, builder),
+                    LiveMarks::default(),
+                ))
+            },
+            metadata,
+            demo,
+        )
+    }
+
+    /// Starts the runtime thread. `make` runs on it and builds the shadow and the mark
+    /// source, which never leave it.
+    pub fn spawn<S, M>(
+        make: impl FnOnce() -> anyhow::Result<(S, M)> + Send + 'static,
+        metadata: &'static PhoenixMetadata,
+        demo: DemoConfig,
+    ) -> anyhow::Result<Self>
+    where
+        S: Shadow + 'static,
+        M: MarkSource + 'static,
+    {
+        let (cmd, cmd_rx) = mpsc::unbounded_channel();
+        let (events, _) = broadcast::channel(8192);
+        let views: Views = Arc::default();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (tx, v) = (events.clone(), views.clone());
+        std::thread::Builder::new()
+            .name("pao-runtime".into())
+            .spawn(move || {
+                let rt = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(rt) => rt,
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(anyhow::Error::from(e)));
+                        return;
+                    }
+                };
+                let local = tokio::task::LocalSet::new();
+                local.block_on(&rt, async move {
+                    let (shadow, marks) = match make() {
+                        Ok(x) => x,
+                        Err(e) => {
+                            let _ = ready_tx.send(Err(e));
+                            return;
+                        }
+                    };
+                    let _ = ready_tx.send(Ok(()));
+                    world::drive(shadow, marks, metadata, demo, cmd_rx, tx, v).await;
+                });
+            })?;
+        ready_rx
+            .recv()
+            .map_err(|_| anyhow::anyhow!("the runtime thread stopped while starting"))??;
+        Ok(Self { cmd, events, views })
+    }
+
+    /// Arms an order on a live trader. Reads the trader account first: the position decides
+    /// the side, and a trailing stop replaces the live native stop if there is one.
+    pub async fn add_order(&self, order: NewOrder) -> Result<String, String> {
+        let (reply, rx) = oneshot::channel();
+        self.send(Cmd::Add(order, reply))?;
+        rx.await.map_err(|_| stopped())?
+    }
+
+    pub async fn cancel_order(&self, order_id: &str) -> Result<(), String> {
+        let (reply, rx) = oneshot::channel();
+        self.send(Cmd::Cancel(order_id.to_string(), reply))?;
+        rx.await.map_err(|_| stopped())?
+    }
+
+    /// Live orders, oldest first; only `trader`'s if given.
+    pub fn list_orders(&self, trader: Option<&str>) -> Vec<OrderView> {
+        let views = self.views.lock().expect("views lock");
+        let mut out: Vec<OrderView> = views
+            .values()
+            .filter(|v| trader.is_none_or(|t| v.trader == t))
+            .cloned()
+            .collect();
+        out.sort_by_key(|v| (v.created_ms, v.order_id.clone()));
+        out
+    }
+
+    pub fn subscribe(&self, filter: Filter) -> Subscription {
+        Subscription {
+            rx: self.events.subscribe(),
+            filter,
+        }
+    }
+
+    /// Replays the demo recording against `trader` (the default demo trader if `None`) with
+    /// a trailing stop and a cross-market order, `speed` times faster than recorded. Returns
+    /// the session id to subscribe to; the first mark comes [`DEMO_LEAD_MS`] later.
+    pub async fn start_demo(&self, trader: Option<String>, speed: f64) -> Result<String, String> {
+        let (reply, rx) = oneshot::channel();
+        self.send(Cmd::Demo(trader, speed, reply))?;
+        rx.await.map_err(|_| stopped())?
+    }
+
+    fn send(&self, cmd: Cmd) -> Result<(), String> {
+        self.cmd.send(cmd).map_err(|_| stopped())
+    }
+}
+
+fn stopped() -> String {
+    "the runtime has stopped".into()
+}
+
+/// Recorded marks in order, each with when it arrived (Unix milliseconds).
+pub fn recorded_marks(file: &[u8]) -> anyhow::Result<Vec<(u64, MarkTick)>> {
+    use det::Recordable as _;
+    Ok(det::file::decode_log_file(file)?
+        .into_iter()
+        .filter(|r| r.source == det::Source::Event)
+        .filter_map(|r| {
+            let (&live, bytes) = r.payload.split_first()?;
+            let tick = (live == 1).then(|| MarkTick::decode(bytes)).flatten()?;
+            Some((r.arrived.unix_nanos / 1_000_000, tick))
+        })
+        .collect())
+}
+
+#[cfg(test)]
+mod tests;

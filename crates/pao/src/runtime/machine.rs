@@ -1,0 +1,581 @@
+//! Order kinds behind one trait: each turns marks and simulation results into steps and
+//! transactions. The state machines themselves are `trailing`, `cross` and friends; this is
+//! the glue that sizes and describes what they ask for.
+
+use std::collections::BTreeMap;
+
+use phoenix_rise::api::PhoenixMetadata;
+use phoenix_rise::math::quantities::Ticks;
+
+use super::{CrossAction, Direction, OrderSpec, OrderState, SimResult, TraderInfo, Tx};
+use crate::cross::{Action, CrossMarket, CrossOrder, Step as CrossStep, When};
+use crate::mark::MarkTick;
+use crate::trailing::{Backstop, PositionSide, Step, Trail, TrailConfig, TrailingStop};
+
+/// What an order sees when it runs: every market's last mark (ticks) and the
+/// trader's positions as the runtime tracks them (signed base lots by symbol).
+pub(crate) struct Ctx<'a> {
+    pub metadata: &'a PhoenixMetadata,
+    pub marks: &'a BTreeMap<String, u64>,
+    pub positions: &'a BTreeMap<String, i64>,
+}
+
+impl Ctx<'_> {
+    pub fn price(&self, symbol: &str, ticks: u64) -> String {
+        match self.metadata.get_market_calculator(symbol) {
+            Some(c) => format!("{}", c.ticks_to_price(Ticks::new(ticks))),
+            None => format!("{ticks} ticks"),
+        }
+    }
+
+    pub fn open(&self, symbol: &str, side: PositionSide) -> u64 {
+        open_lots(self.positions.get(symbol).copied().unwrap_or(0), side)
+    }
+}
+
+pub(crate) fn open_lots(base_lots: i64, side: PositionSide) -> u64 {
+    match side {
+        PositionSide::Long => base_lots.max(0).unsigned_abs(),
+        PositionSide::Short => base_lots.min(0).unsigned_abs(),
+    }
+}
+
+pub(crate) enum Intent {
+    Step { step: &'static str, detail: String },
+    Tx(Tx),
+}
+
+fn step(step: &'static str, detail: String) -> Intent {
+    Intent::Step { step, detail }
+}
+
+/// An order kind the runtime can drive.
+pub(crate) trait Machine {
+    /// A new mark of `tick.symbol`, `mark` ticks (already deduplicated and nonzero).
+    fn on_mark(&mut self, ctx: &Ctx<'_>, tick: &MarkTick, mark: u64) -> Vec<Intent>;
+    /// The simulation of a transaction this order asked for. Positions in `ctx` already
+    /// include its fill.
+    fn on_sim(&mut self, ctx: &Ctx<'_>, tx: &Tx, sim: &SimResult) -> Vec<Intent>;
+    fn state(&self) -> (OrderState, String);
+}
+
+/// Builds the machine for `spec` on `symbol` of `trader`, or says why it can't be armed.
+pub(crate) fn build(
+    spec: &OrderSpec,
+    symbol: &str,
+    trader: &TraderInfo,
+    metadata: &PhoenixMetadata,
+    order_id: &str,
+    backstop_tries: Option<u32>,
+) -> Result<Box<dyn Machine>, String> {
+    let market = metadata
+        .get_market(symbol)
+        .ok_or_else(|| format!("unknown market {symbol}"))?;
+    let lots = trader.positions.get(symbol).copied().unwrap_or(0);
+    if lots == 0 {
+        return Err(format!("{} has no {symbol} position", trader.trader));
+    }
+    let side = if lots > 0 {
+        PositionSide::Long
+    } else {
+        PositionSide::Short
+    };
+    match spec {
+        OrderSpec::Trailing {
+            trail_bps,
+            min_step_ticks,
+            min_interval_slots,
+            backstop_slots,
+        } => {
+            let config = TrailConfig {
+                side,
+                trail: Trail::Bps(*trail_bps),
+                min_step: *min_step_ticks,
+                min_interval_slots: *min_interval_slots,
+            };
+            config
+                .check()
+                .map_err(|e| format!("trailing stop refused: {e:?}"))?;
+            let live = trader.stops.get(symbol).and_then(|s| s.first().copied());
+            let detail = match live {
+                Some((i, t)) => format!(
+                    "waiting for the first {symbol} mark; will ratchet native stop #{i} (now at {})",
+                    metadata
+                        .get_market_calculator(symbol)
+                        .map_or(t as f64, |c| c.ticks_to_price(Ticks::new(t)))
+                ),
+                None => format!(
+                    "waiting for the first {symbol} mark; no native stop on chain, so the first step places one"
+                ),
+            };
+            Ok(Box::new(TrailingOrder {
+                symbol: symbol.to_string(),
+                side,
+                config,
+                live,
+                backstop_slots: *backstop_slots,
+                backstop_tries,
+                tries: 0,
+                stop: None,
+                backstop: None,
+                state: OrderState::Armed,
+                detail,
+            }))
+        }
+        OrderSpec::Cross {
+            ref_symbol,
+            direction,
+            level,
+            action,
+        } => {
+            let reference = metadata
+                .get_market(ref_symbol)
+                .ok_or_else(|| format!("unknown market {ref_symbol}"))?
+                .asset_id;
+            let action = match *action {
+                CrossAction::Close { close_pct } => Action::Close { percent: close_pct },
+                CrossAction::Stop { stop_price } => Action::Stop {
+                    trigger: metadata
+                        .get_market_calculator(symbol)
+                        .ok_or_else(|| format!("unknown market {symbol}"))?
+                        .price_to_ticks(stop_price)
+                        .map_err(|e| format!("stop price {stop_price}: {e:?}"))?
+                        .as_inner(),
+                },
+            };
+            let order = CrossOrder {
+                id: order_id.to_string(),
+                reference,
+                when: match direction {
+                    Direction::Below => When::AtOrBelow,
+                    Direction::Above => When::AtOrAbove,
+                },
+                level_usd: *level,
+                target: market.asset_id,
+                side,
+                action,
+            };
+            let mut cross = CrossMarket::default();
+            cross
+                .arm(order)
+                .map_err(|e| format!("cross order refused: {e:?}"))?;
+            let what = match action {
+                Action::Close { percent } => format!("close {percent}% of"),
+                Action::Stop { trigger } => format!("place a native stop at {trigger} ticks on"),
+            };
+            let dir = match direction {
+                Direction::Below => "at or below",
+                Direction::Above => "at or above",
+            };
+            Ok(Box::new(CrossMachine {
+                id: order_id.to_string(),
+                ref_symbol: ref_symbol.clone(),
+                reference,
+                symbol: symbol.to_string(),
+                side,
+                cross,
+                fired: None,
+                waiting: false,
+                read_slot: 0,
+                attempts: 0,
+                state: OrderState::Armed,
+                detail: format!(
+                    "when {ref_symbol} trades {dir} {level}, {what} the {symbol} position"
+                ),
+            }))
+        }
+        OrderSpec::ScaleOut { levels } => {
+            super::scale_out::build(levels, symbol, market.asset_id, lots, order_id)
+        }
+        OrderSpec::Bracket { .. }
+        | OrderSpec::TimeExit { .. }
+        | OrderSpec::DrawdownGuard { .. } => {
+            Err(format!("{} orders aren't in the runtime yet", spec.kind()))
+        }
+    }
+}
+
+/// A trailing stop on one position, and the backstop that closes what Phoenix's keeper
+/// leaves after the stop crosses.
+struct TrailingOrder {
+    symbol: String,
+    side: PositionSide,
+    config: TrailConfig,
+    /// The trader's live native stop (index, trigger): each placement replaces it. In shadow
+    /// mode the chain never changes, so it stays the one to replace.
+    live: Option<(u8, u64)>,
+    backstop_slots: u64,
+    /// Backstop closes before giving up, if limited (the demo); `tries` made so far.
+    backstop_tries: Option<u32>,
+    tries: u32,
+    stop: Option<TrailingStop>,
+    backstop: Option<Backstop>,
+    state: OrderState,
+    detail: String,
+}
+
+impl TrailingOrder {
+    fn place(&self, trigger: u64) -> Intent {
+        Intent::Tx(Tx::PlaceStop {
+            symbol: self.symbol.clone(),
+            side: self.side,
+            trigger,
+            replace: self.live.map(|(i, _)| i),
+        })
+    }
+
+    fn close(&self, base_lots: u64, mark: u64, slot: u64) -> Intent {
+        Intent::Tx(Tx::Close {
+            symbol: self.symbol.clone(),
+            side: self.side,
+            base_lots,
+            mark,
+            client_order_id: u128::from(slot),
+        })
+    }
+}
+
+impl Machine for TrailingOrder {
+    fn on_mark(&mut self, ctx: &Ctx<'_>, tick: &MarkTick, mark: u64) -> Vec<Intent> {
+        let mut out = Vec::new();
+        let p = |t: u64| ctx.price(&self.symbol, t);
+        if tick.symbol == self.symbol {
+            let steps = match self.stop.as_mut() {
+                Some(s) => s.on_mark(tick.slot, mark),
+                None => {
+                    let armed = match self.live {
+                        Some((_, live)) => {
+                            TrailingStop::arm_over(self.config, tick.slot, mark, live)
+                        }
+                        None => TrailingStop::arm(self.config, tick.slot, mark),
+                    };
+                    match armed {
+                        Ok((s, first)) => {
+                            self.stop = Some(s);
+                            vec![first]
+                        }
+                        Err(e) => {
+                            self.state = OrderState::Error;
+                            self.detail = format!("couldn't arm at mark {}: {e:?}", p(mark));
+                            return vec![step("error", self.detail.clone())];
+                        }
+                    }
+                }
+            };
+            for s in steps {
+                match s {
+                    Step::Armed { mark, stop, .. } => {
+                        self.detail = format!("native stop at {}", p(stop));
+                        out.push(step(
+                            "armed",
+                            format!(
+                                "trailing stop armed at mark {} → native stop {}",
+                                p(mark),
+                                p(stop)
+                            ),
+                        ));
+                        out.push(self.place(stop));
+                    }
+                    Step::KeptLive { mark, stop, .. } => {
+                        self.detail = format!("native stop at {} (the trader's own)", p(stop));
+                        out.push(step(
+                            "kept_live",
+                            format!(
+                                "armed at mark {}: the trader's stop {} is already tighter than the trail, so it stays; nothing to place",
+                                p(mark),
+                                p(stop)
+                            ),
+                        ));
+                    }
+                    Step::Ratcheted { from, to, .. } => {
+                        self.detail = format!("native stop at {}", p(to));
+                        out.push(step("ratcheted", format!("{} → {}", p(from), p(to))));
+                        out.push(self.place(to));
+                    }
+                    Step::RateLimited { wanted, .. } => out.push(step(
+                        "rate_limited",
+                        format!(
+                            "wants {}, waits for the next allowed slot (at most one ratchet every {} slots)",
+                            p(wanted),
+                            self.config.min_interval_slots
+                        ),
+                    )),
+                    Step::Crossed { slot, mark, stop } => {
+                        self.state = OrderState::Fired;
+                        self.detail = format!(
+                            "stop {} crossed at {}; backstop due at slot {}",
+                            p(stop),
+                            p(mark),
+                            slot + self.backstop_slots
+                        );
+                        out.push(step(
+                            "crossed",
+                            format!(
+                                "mark {} reached the stop {}: Phoenix's keeper fires the native stop (not simulated); backstop due at slot {}",
+                                p(mark),
+                                p(stop),
+                                slot + self.backstop_slots
+                            ),
+                        ));
+                        self.backstop = Some(Backstop::new(self.side, slot, self.backstop_slots));
+                    }
+                    Step::Breached { slot, mark, stop } => {
+                        self.state = OrderState::Fired;
+                        self.detail = format!("breached at {}: closing", p(mark));
+                        out.push(step(
+                            "breached",
+                            format!(
+                                "the trail wants {} but the mark is {}: placing it would fire at once, so the engine closes",
+                                p(stop),
+                                p(mark)
+                            ),
+                        ));
+                        let open = ctx.open(&self.symbol, self.side);
+                        if open > 0 {
+                            out.push(self.close(open, mark, slot));
+                        }
+                        self.backstop = Some(Backstop::new(self.side, slot, self.backstop_slots));
+                    }
+                    Step::NewHigh { .. } | Step::Backstop { .. } | Step::Closed { .. } => {}
+                }
+            }
+        }
+        if let Some(b) = self.backstop.as_mut() {
+            let position = ctx.positions.get(&self.symbol).copied().unwrap_or(0);
+            match b.on_position(tick.slot, position) {
+                Some(Step::Backstop { slot, base_lots }) => {
+                    let Some(&mark) = ctx.marks.get(&self.symbol) else {
+                        return out;
+                    };
+                    if let Some(max) = self.backstop_tries
+                        && self.tries >= max
+                    {
+                        self.backstop = None;
+                        self.state = OrderState::Error;
+                        self.detail = format!(
+                            "the backstop closed {max} times and the position is still {base_lots} lots: this demo stops retrying here (a live order keeps retrying every {} slots)",
+                            self.backstop_slots
+                        );
+                        out.push(step("error", self.detail.clone()));
+                        return out;
+                    }
+                    self.tries += 1;
+                    out.push(step(
+                        "backstop",
+                        format!(
+                            "the position is still {base_lots} lots {} slots after the crossing: the engine closes it reduce-only at mark {}",
+                            self.backstop_slots,
+                            ctx.price(&self.symbol, mark)
+                        ),
+                    ));
+                    out.push(self.close(base_lots, mark, slot));
+                }
+                Some(Step::Closed { .. }) => {
+                    self.backstop = None;
+                    self.state = OrderState::Done;
+                    self.detail = "position flat".into();
+                    out.push(step(
+                        "closed",
+                        "position flat: nothing left to close".into(),
+                    ));
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    fn on_sim(&mut self, _: &Ctx<'_>, _: &Tx, _: &SimResult) -> Vec<Intent> {
+        Vec::new()
+    }
+
+    fn state(&self) -> (OrderState, String) {
+        (self.state, self.detail.clone())
+    }
+}
+
+/// Closes made per firing before a cross order gives up, as `pao demo` does.
+const CROSS_CLOSE_TRIES: u32 = 3;
+
+/// One cross-market order. A firing before the target market's first mark waits for it.
+struct CrossMachine {
+    id: String,
+    ref_symbol: String,
+    reference: u32,
+    symbol: String,
+    side: PositionSide,
+    cross: CrossMarket,
+    fired: Option<u128>,
+    /// Fired, waiting for the target's first mark.
+    waiting: bool,
+    /// The slot the next position read is taken at.
+    read_slot: u64,
+    attempts: u32,
+    state: OrderState,
+    detail: String,
+}
+
+impl CrossMachine {
+    fn read(&mut self, ctx: &Ctx<'_>) -> Vec<Intent> {
+        let Some(&target_mark) = ctx.marks.get(&self.symbol) else {
+            self.waiting = true;
+            return Vec::new();
+        };
+        let position = ctx.positions.get(&self.symbol).copied().unwrap_or(0);
+        let Some(steps) = self
+            .cross
+            .on_position(&self.id, self.read_slot, position, target_mark)
+        else {
+            return Vec::new();
+        };
+        let p = |t: u64| ctx.price(&self.symbol, t);
+        let mut out = Vec::new();
+        for s in steps {
+            match s {
+                CrossStep::Close {
+                    base_lots,
+                    client_order_id,
+                    ..
+                } => {
+                    out.push(step(
+                        "close",
+                        format!(
+                            "{base_lots} of {} lots reduce-only at mark {}",
+                            ctx.open(&self.symbol, self.side),
+                            p(target_mark)
+                        ),
+                    ));
+                    out.push(Intent::Tx(Tx::Close {
+                        symbol: self.symbol.clone(),
+                        side: self.side,
+                        base_lots,
+                        mark: target_mark,
+                        client_order_id,
+                    }));
+                }
+                CrossStep::PlaceStop { trigger, .. } => {
+                    out.push(step("place_stop", format!("native stop at {}", p(trigger))));
+                    out.push(Intent::Tx(Tx::PlaceStop {
+                        symbol: self.symbol.clone(),
+                        side: self.side,
+                        trigger,
+                        replace: None,
+                    }));
+                }
+                CrossStep::Breached { mark, trigger, .. } => out.push(step(
+                    "breached",
+                    format!(
+                        "{} mark {} is already through the stop {}: closing instead",
+                        self.symbol,
+                        p(mark),
+                        p(trigger)
+                    ),
+                )),
+                CrossStep::Done { .. } => {
+                    self.state = OrderState::Done;
+                    self.detail = format!(
+                        "done: the {} position is at or under what the order leaves",
+                        self.symbol
+                    );
+                    out.push(step("done", self.detail.clone()));
+                }
+                CrossStep::Flat { .. } => {
+                    self.state = OrderState::Done;
+                    self.detail = format!(
+                        "nothing to act on: the {} position is flat or flipped",
+                        self.symbol
+                    );
+                    out.push(step("flat", self.detail.clone()));
+                }
+                CrossStep::Fired { .. } => {}
+            }
+        }
+        out
+    }
+}
+
+impl Machine for CrossMachine {
+    fn on_mark(&mut self, ctx: &Ctx<'_>, tick: &MarkTick, _: u64) -> Vec<Intent> {
+        let mut out = Vec::new();
+        if tick.symbol == self.ref_symbol && self.fired.is_none() {
+            for (_, s) in self
+                .cross
+                .on_mark(self.reference, tick.slot, tick.mark_price)
+            {
+                if let CrossStep::Fired {
+                    slot,
+                    mark_usd,
+                    level_usd,
+                    client_order_id,
+                } = s
+                {
+                    self.fired = Some(client_order_id);
+                    self.read_slot = slot;
+                    self.state = OrderState::Fired;
+                    self.detail = format!("{} {mark_usd} crossed {level_usd}", self.ref_symbol);
+                    out.push(step(
+                        "fired",
+                        format!(
+                            "{} {mark_usd} crossed {level_usd} · client order id {client_order_id:#034x}",
+                            self.ref_symbol
+                        ),
+                    ));
+                    self.waiting = true;
+                }
+            }
+        }
+        if self.waiting && ctx.marks.contains_key(&self.symbol) {
+            self.waiting = false;
+            out.extend(self.read(ctx));
+        }
+        out
+    }
+
+    fn on_sim(&mut self, ctx: &Ctx<'_>, tx: &Tx, sim: &SimResult) -> Vec<Intent> {
+        match tx {
+            Tx::Close { .. } => {
+                self.attempts += 1;
+                self.cross.close_settled(&self.id, self.read_slot + 1);
+                self.read_slot += 1;
+                if self.attempts < CROSS_CLOSE_TRIES {
+                    return self.read(ctx);
+                }
+                let mut out = self.read(ctx);
+                if out.iter().any(|i| matches!(i, Intent::Tx(_))) {
+                    out.retain(|i| !matches!(i, Intent::Tx(_)));
+                    self.state = OrderState::Error;
+                    self.detail = format!(
+                        "{CROSS_CLOSE_TRIES} closes didn't bring the position down to what the order leaves; last: {}",
+                        sim.error.as_deref().unwrap_or("no fill")
+                    );
+                    out.retain(|i| !matches!(i, Intent::Step { step: "close", .. }));
+                    out.push(step("error", self.detail.clone()));
+                }
+                out
+            }
+            Tx::PlaceStop { .. } => {
+                if sim.ok {
+                    match self.cross.stop_placed(&self.id, self.read_slot, true) {
+                        Some(CrossStep::Done { .. }) => {
+                            self.state = OrderState::Done;
+                            self.detail = "done: the native stop is placed".into();
+                            vec![step("done", self.detail.clone())]
+                        }
+                        _ => Vec::new(),
+                    }
+                } else {
+                    self.state = OrderState::Error;
+                    self.detail = format!(
+                        "the stop placement failed in simulation: {}",
+                        sim.error.as_deref().unwrap_or("unknown error")
+                    );
+                    vec![step("error", self.detail.clone())]
+                }
+            }
+        }
+    }
+
+    fn state(&self) -> (OrderState, String) {
+        (self.state, self.detail.clone())
+    }
+}
