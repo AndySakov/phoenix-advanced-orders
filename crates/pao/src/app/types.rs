@@ -120,6 +120,9 @@ pub fn validate(spec: &OrderSpec) -> Result<(), String> {
         OrderSpec::DrawdownGuard { max_loss_usdc } => {
             positive(*max_loss_usdc).ok_or("max_loss_usdc must be positive")?
         }
+        OrderSpec::ScaleOut { levels } => (!levels.is_empty())
+            .then_some(())
+            .ok_or("levels is empty")?,
     }
     Ok(())
 }
