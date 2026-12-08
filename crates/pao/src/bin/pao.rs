@@ -773,6 +773,9 @@ async fn main() -> anyhow::Result<()> {
     if argv.first().map(String::as_str) == Some("fees") {
         return pao::fees::run(argv[1..].to_vec()).await;
     }
+    if argv.first().map(String::as_str) == Some("report") {
+        return pao::runs::run(argv[1..].to_vec());
+    }
     let args = parse(argv)?;
     let style = Style {
         tty: std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none(),
