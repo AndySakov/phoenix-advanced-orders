@@ -28,6 +28,8 @@ pub const CHALLENGE_TTL_MS: u64 = 5 * 60_000;
 pub const SESSION_TTL_MS: u64 = 30 * 60_000;
 /// Outstanding challenges and live sessions, each; past that, new ones are refused.
 const MAX_PENDING: usize = 10_000;
+/// Outstanding challenges for one owner and trader, from different clients.
+const MAX_PER_TRADER: usize = 8;
 
 /// Reads a trader account's owner wallet from chain; `None`: no such trader.
 pub type OwnerOf =
@@ -38,6 +40,8 @@ pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
 struct Challenge {
     owner: Pubkey,
     trader: Pubkey,
+    /// Who asked: a new challenge replaces only the same client's.
+    client: String,
     message: String,
     expires_ms: u64,
 }
@@ -134,6 +138,7 @@ impl Auth {
     async fn challenge(
         &self,
         domain: &str,
+        client: &str,
         owner: Pubkey,
         trader: Pubkey,
     ) -> Result<ChallengeView, ApiError> {
@@ -143,9 +148,22 @@ impl Auth {
         let expires_ms = now + CHALLENGE_TTL_MS;
         let message = message(domain, owner, trader, &nonce, now, expires_ms);
         let mut challenges = self.challenges.lock().expect("unpoisoned");
-        // One outstanding challenge per owner and trader: a new one replaces the last, so
-        // filling the cap takes that many real traders, each checked on chain.
-        challenges.retain(|_, c| c.expires_ms > now && (c.owner, c.trader) != (owner, trader));
+        // A client's new challenge replaces its last for this trader; nobody else's is touched,
+        // so another client can't void the nonce the owner's wallet is signing.
+        challenges.retain(|_, c| {
+            c.expires_ms > now && (c.owner, c.trader, c.client.as_str()) != (owner, trader, client)
+        });
+        if challenges
+            .values()
+            .filter(|c| (c.owner, c.trader) == (owner, trader))
+            .count()
+            >= MAX_PER_TRADER
+        {
+            return Err(ApiError(
+                StatusCode::TOO_MANY_REQUESTS,
+                "too many sign-ins in progress for this trader: try again in a few minutes".into(),
+            ));
+        }
         if challenges.len() >= MAX_PENDING {
             return Err(ApiError(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -157,6 +175,7 @@ impl Auth {
             Challenge {
                 owner,
                 trader,
+                client: client.to_string(),
                 message: message.clone(),
                 expires_ms,
             },
@@ -312,6 +331,7 @@ pub fn router<S: Clone + Send + Sync + 'static>(auth: Arc<Auth>) -> Router<S> {
 
 async fn challenge(
     State(auth): State<Arc<Auth>>,
+    axum::Extension(client): axum::Extension<super::limit::Client>,
     headers: HeaderMap,
     Json(req): Json<ChallengeRequest>,
 ) -> Result<Json<ChallengeView>, ApiError> {
@@ -322,7 +342,9 @@ async fn challenge(
         .get(axum::http::header::HOST)
         .and_then(|h| h.to_str().ok())
         .unwrap_or("ratchet-app.teminife.com");
-    Ok(Json(auth.challenge(domain, owner, trader).await?))
+    Ok(Json(
+        auth.challenge(domain, &client.0, owner, trader).await?,
+    ))
 }
 
 async fn session(

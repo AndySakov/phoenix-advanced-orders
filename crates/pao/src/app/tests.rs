@@ -1350,12 +1350,38 @@ async fn live_all_makes_owners_live_and_the_kill_switch_overrides_it() {
 }
 
 #[tokio::test]
-async fn a_new_challenge_replaces_the_last_one_for_that_owner_and_trader() {
+async fn another_client_cant_void_the_owners_challenge() {
     let (app, _) = signed_app();
-    let (_, first) = challenge(&app, &owner().pubkey().to_string()).await;
-    let (_, second) = challenge(&app, &owner().pubkey().to_string()).await;
-    let (status, _) = sign_in(&app, &owner(), &first).await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
-    let (status, _) = sign_in(&app, &owner(), &second).await;
-    assert_eq!(status, StatusCode::OK);
+    let ask = |ip: &'static str| {
+        let app = app.clone();
+        async move {
+            call_with(
+                &app,
+                "POST",
+                "/api/auth/challenge",
+                Some(json!({ "owner": owner().pubkey().to_string(), "trader": TRADER })),
+                &[("cf-connecting-ip", ip), NO_SESSION],
+            )
+            .await
+        }
+    };
+    let (_, owners) = ask("198.51.100.1").await;
+    // Someone else asks over and over: the owner's challenge stands, and theirs stop at 8.
+    let mut refused = 0;
+    for i in 0..20 {
+        let ip: &'static str = Box::leak(format!("203.0.113.{i}").into_boxed_str());
+        let (status, _) = ask(ip).await;
+        refused += usize::from(status == StatusCode::TOO_MANY_REQUESTS);
+    }
+    assert_eq!(refused, 13);
+    let (status, body) = sign_in(&app, &owner(), &owners).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // The same client asking again replaces its own last challenge.
+    let (_, first) = ask("198.51.100.1").await;
+    let (_, second) = ask("198.51.100.1").await;
+    assert_eq!(
+        sign_in(&app, &owner(), &first).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(sign_in(&app, &owner(), &second).await.0, StatusCode::OK);
 }
