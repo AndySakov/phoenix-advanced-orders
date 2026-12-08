@@ -27,7 +27,7 @@ export function chart(el, { marks, stops, native, symbol }) {
   const X = (slot) => pad.l + ((slot - x0) / (x1 - x0)) * (W - pad.l - pad.r);
   const Y = (p) => pad.t + (1 - (p - lo) / (hi - lo)) * (H - pad.t - pad.b);
 
-  const svg = s("svg", { viewBox: `0 0 ${W} ${H}`, width: W, height: H, role: "img", "aria-label": `${symbol} mark and stop by slot` });
+  const svg = s("svg", { viewBox: `0 0 ${W} ${H}`, width: W, height: H, role: "img", "aria-label": `${symbol} price and stops over time` });
   const dp = Math.min(6, Math.max(2, Math.ceil(-Math.log10((hi - lo) / 4))));
   for (let i = 0; i <= 4; i++) {
     const p = lo + ((hi - lo) * i) / 4, y = Y(p);
@@ -36,9 +36,6 @@ export function chart(el, { marks, stops, native, symbol }) {
     t.textContent = p.toLocaleString("en-US", { minimumFractionDigits: dp, maximumFractionDigits: dp });
     svg.append(t);
   }
-  const sl = s("text", { x: pad.l, y: H - 6, class: "axis" });
-  sl.textContent = `slot ${x0.toLocaleString("en-US")} to ${marks[marks.length - 1].slot.toLocaleString("en-US")}`;
-  svg.append(sl);
 
   for (const p of near) {
     const y = Y(p);
