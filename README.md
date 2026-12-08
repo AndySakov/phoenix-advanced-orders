@@ -316,7 +316,8 @@ Cloudflare Tunnel, pass the public name: `pao app --public-host app.ratchet.temi
 on `https://ratchet.teminife.com`, `https://andysakov.github.io`, each public host and localhost
 may call it from a browser; a state-changing request from any other site is refused. Public
 clients (by `CF-Connecting-IP`) get 600 reads a minute and 60 changes, streams or chain
-reads a minute; at most 4 demos and 200 streams run at once, bodies are capped at 16 KiB.
+reads a minute, one demo, 8 streams and 20 live orders each (4 demos and 200 streams in
+all); bodies are capped at 16 KiB.
 
 Run it from the repo root (it reads `data/`). Routes are listed in
 `crates/pao/src/app/types.rs` and `docs/progress/app-server.md`. Routes still answering with

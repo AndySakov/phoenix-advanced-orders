@@ -1,11 +1,28 @@
-//! Per-client rate limits for public traffic. Behind the Cloudflare Tunnel every request
-//! carries `CF-Connecting-IP` (Cloudflare sets it; a client can't), so that is the client.
-//! A request without it came straight to the socket from this machine (or the LAN with
-//! `--bind`) and shares one bucket.
+//! Per-client rate limits and caps for public traffic.
+//!
+//! Behind the Cloudflare Tunnel every request reaches the socket from cloudflared on this
+//! machine and carries `CF-Connecting-IP` (Cloudflare sets it; a client can't), so that is
+//! the client. A peer that isn't loopback (the LAN, with `--bind`) is keyed by its own
+//! address, whatever it claims. A loopback request without the header is "direct".
 
 use std::collections::HashMap;
-use std::sync::Mutex;
-use std::time::Instant;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// Who a request is from, for limits and caps.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Client(pub String);
+
+impl Client {
+    /// `peer` is `None` only when a test drives the router without a socket.
+    pub fn of(peer: Option<SocketAddr>, cf_connecting_ip: Option<&str>) -> Self {
+        Self(match peer {
+            Some(p) if !p.ip().is_loopback() => p.ip().to_string(),
+            _ => cf_connecting_ip.unwrap_or("direct").to_string(),
+        })
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Class {
@@ -42,10 +59,18 @@ impl Class {
 }
 
 const MAX_CLIENTS: usize = 10_000;
+/// New clients share this bucket while the table is full of active ones.
+const OVERFLOW: &str = "overflow";
 
 #[derive(Default)]
 pub struct Limiter {
-    buckets: Mutex<HashMap<(String, Class), (f64, Instant)>>,
+    buckets: Mutex<Buckets>,
+}
+
+#[derive(Default)]
+struct Buckets {
+    map: HashMap<(String, Class), (f64, Instant)>,
+    pruned: Option<Instant>,
 }
 
 impl Limiter {
@@ -54,17 +79,29 @@ impl Limiter {
     pub fn take(&self, client: &str, class: Class, now: Instant) -> Result<(), u64> {
         let (burst, per_min) = class.rate();
         let per_sec = per_min / 60.0;
-        let mut buckets = self.buckets.lock().expect("unpoisoned");
-        if buckets.len() >= MAX_CLIENTS {
-            // Drop clients whose buckets have refilled: they lose nothing.
-            buckets.retain(|(_, c), (tokens, at)| {
-                let (b, m) = c.rate();
-                *tokens + now.duration_since(*at).as_secs_f64() * m / 60.0 < b
+        let mut b = self.buckets.lock().expect("unpoisoned");
+        let key = (client.to_string(), class);
+        let mut key = if b.map.contains_key(&key) || b.map.len() < MAX_CLIENTS {
+            key
+        } else {
+            (OVERFLOW.to_string(), class)
+        };
+        if key.0 == OVERFLOW
+            && b.pruned
+                .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(1))
+        {
+            // Drop clients whose buckets have refilled: they lose nothing. At most once a
+            // second, so a full table doesn't cost a scan per request.
+            b.pruned = Some(now);
+            b.map.retain(|(c, class), (tokens, at)| {
+                let (burst, m) = class.rate();
+                c == OVERFLOW || *tokens + now.duration_since(*at).as_secs_f64() * m / 60.0 < burst
             });
+            if b.map.len() < MAX_CLIENTS {
+                key.0 = client.to_string();
+            }
         }
-        let (tokens, at) = buckets
-            .entry((client.to_string(), class))
-            .or_insert((burst, now));
+        let (tokens, at) = b.map.entry(key).or_insert((burst, now));
         *tokens = (*tokens + now.duration_since(*at).as_secs_f64() * per_sec).min(burst);
         *at = now;
         if *tokens >= 1.0 {
@@ -72,6 +109,67 @@ impl Limiter {
             Ok(())
         } else {
             Err(((1.0 - *tokens) / per_sec).ceil() as u64)
+        }
+    }
+}
+
+/// A capped resource (streams, demos): at most `per_client` held by one client and `total`
+/// by everyone. A [`Slot`] gives its place back when dropped.
+pub struct Slots {
+    per_client: usize,
+    total: usize,
+    held: Mutex<(usize, HashMap<String, usize>)>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Refused {
+    Client,
+    Everyone,
+}
+
+impl Slots {
+    pub fn new(per_client: usize, total: usize) -> Arc<Self> {
+        Arc::new(Self {
+            per_client,
+            total,
+            held: Mutex::default(),
+        })
+    }
+
+    pub fn take(self: &Arc<Self>, client: &Client) -> Result<Slot, Refused> {
+        let mut held = self.held.lock().expect("unpoisoned");
+        let (all, by) = &mut *held;
+        let mine = by.get(&client.0).copied().unwrap_or(0);
+        if mine >= self.per_client {
+            return Err(Refused::Client);
+        }
+        if *all >= self.total {
+            return Err(Refused::Everyone);
+        }
+        *all += 1;
+        by.insert(client.0.clone(), mine + 1);
+        Ok(Slot {
+            slots: self.clone(),
+            client: client.0.clone(),
+        })
+    }
+}
+
+pub struct Slot {
+    slots: Arc<Slots>,
+    client: String,
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let mut held = self.slots.held.lock().expect("unpoisoned");
+        let (all, by) = &mut *held;
+        *all -= 1;
+        if let Some(n) = by.get_mut(&self.client) {
+            *n -= 1;
+            if *n == 0 {
+                by.remove(&self.client);
+            }
         }
     }
 }
@@ -99,6 +197,48 @@ mod tests {
             l.take("1.2.3.4", Class::Heavy, t0 + Duration::from_secs(1)),
             Err(1)
         );
+    }
+
+    #[test]
+    fn a_full_table_sends_new_clients_to_one_shared_bucket() {
+        let l = Limiter::default();
+        let t0 = Instant::now();
+        for i in 0..MAX_CLIENTS {
+            l.take(&format!("c{i}"), Class::Heavy, t0).unwrap();
+        }
+        // Every bucket is partly spent, so nothing can be pruned: newcomers share.
+        for _ in 0..20 {
+            assert_eq!(l.take("new-a", Class::Heavy, t0), Ok(()));
+        }
+        assert_eq!(l.take("new-b", Class::Heavy, t0), Err(1));
+        assert_eq!(l.buckets.lock().unwrap().map.len(), MAX_CLIENTS + 1);
+        // A minute on, the old buckets have refilled and are pruned.
+        let later = t0 + Duration::from_secs(60);
+        assert_eq!(l.take("new-b", Class::Heavy, later), Ok(()));
+        assert!(l.buckets.lock().unwrap().map.len() <= 3);
+    }
+
+    #[test]
+    fn slots_cap_each_client_and_everyone_and_come_back_when_dropped() {
+        let s = Slots::new(1, 2);
+        let a = s.take(&Client("a".into())).unwrap();
+        assert_eq!(s.take(&Client("a".into())).err(), Some(Refused::Client));
+        let _b = s.take(&Client("b".into())).unwrap();
+        assert_eq!(s.take(&Client("c".into())).err(), Some(Refused::Everyone));
+        drop(a);
+        assert!(s.take(&Client("c".into())).is_ok());
+    }
+
+    #[test]
+    fn only_a_loopback_peer_is_believed_about_who_it_is_for() {
+        let local: SocketAddr = "127.0.0.1:50000".parse().unwrap();
+        let lan: SocketAddr = "192.168.1.9:50000".parse().unwrap();
+        assert_eq!(
+            Client::of(Some(local), Some("203.0.113.9")).0,
+            "203.0.113.9"
+        );
+        assert_eq!(Client::of(Some(local), None).0, "direct");
+        assert_eq!(Client::of(Some(lan), Some("203.0.113.9")).0, "192.168.1.9");
     }
 
     #[test]
