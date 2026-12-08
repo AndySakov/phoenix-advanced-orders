@@ -11,6 +11,7 @@ pub mod delegation;
 pub mod events;
 pub mod executor;
 pub mod feed;
+pub mod fees;
 pub mod mark;
 pub mod orders;
 pub mod recording;
