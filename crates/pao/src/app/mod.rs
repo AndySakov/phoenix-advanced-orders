@@ -73,6 +73,8 @@ pub struct AppState {
     ledger: Arc<Mutex<crate::fees::Ledger>>,
     builder: Arc<crate::fees::StatusCache>,
     taker_fees: Arc<BTreeMap<String, f64>>,
+    /// Per-trader Privy wallets as delegate keys; `None`: the local key for every trader.
+    privy: Option<Arc<crate::privy::Privy>>,
 }
 
 /// Who may call: the `Host` values this server answers to (anything else is DNS
@@ -152,6 +154,22 @@ impl AppState {
             limiter: Arc::default(),
             demos: limit::Slots::new(MAX_DEMOS_PER_CLIENT, MAX_DEMOS),
             streams: limit::Slots::new(MAX_STREAMS_PER_CLIENT, MAX_STREAMS),
+            privy: None,
+        }
+    }
+
+    /// Delegate to each trader's own Privy wallet instead of the local key.
+    pub fn with_privy(mut self, privy: Option<crate::privy::Privy>) -> Self {
+        self.privy = privy.map(Arc::new);
+        self
+    }
+
+    /// The key `trader` delegates to: its Privy wallet if it has one (Privy on), else the
+    /// local key.
+    async fn app_key_for(&self, trader: Pubkey) -> Option<Pubkey> {
+        match &self.privy {
+            Some(p) => p.known(trader).await.and_then(|w| w.pubkey().ok()),
+            None => self.app_key.parse().ok(),
         }
     }
 
@@ -315,10 +333,22 @@ pub async fn serve(config: Config) -> anyhow::Result<()> {
     let app_key = crate::delegate::delegate_pubkey(std::path::Path::new("keys"))?;
     let access = Access::new(config.bind, config.port, &config.public_hosts);
     let runtime = crate::runtime::Runtime::mainnet(crate::executor::our_builder())?;
-    let state = AppState::new(app_key, access, runtime).with_fees(
-        crate::rpc::SolanaRpc::from_env(),
-        &std::fs::read("data/exchange/snapshot.json")?,
-    )?;
+    let privy = crate::privy::Privy::from_env(std::path::Path::new("keys"))?;
+    match &privy {
+        Some(p) => println!(
+            "Delegate keys: one Privy wallet per trader (app {})",
+            p.client().app_id()
+        ),
+        None => println!(
+            "Delegate key: local {app_key} (set PRIVY_APP_ID and PRIVY_APP_SECRET for Privy)"
+        ),
+    }
+    let state = AppState::new(app_key, access, runtime)
+        .with_fees(
+            crate::rpc::SolanaRpc::from_env(),
+            &std::fs::read("data/exchange/snapshot.json")?,
+        )?
+        .with_privy(privy);
     // The first sample scan takes about 30 s on public RPC: start it now so it's cached by the
     // time someone opens the read-only demo.
     tokio::spawn(async {
@@ -376,6 +406,11 @@ async fn health(State(state): State<AppState>) -> Json<Health> {
         builder: crate::executor::our_builder().to_string(),
         builder_onboarded: state.builder.get().await.is_some_and(|s| s.onboarded),
         stubs: Vec::new(),
+        delegate_signer: if state.privy.is_some() {
+            "privy"
+        } else {
+            "local"
+        },
     })
 }
 
@@ -391,9 +426,19 @@ async fn wallet_traders(
     let owner = pubkey(&owner, "owner")?;
     let metadata = crate::account::exchange_metadata().map_err(upstream)?;
     let rpc = crate::rpc::SolanaRpc::from_env();
-    let views = crate::account::read_wallet(&rpc, metadata, owner, state.app_key.parse().ok())
+    let local = state
+        .privy
+        .is_none()
+        .then(|| state.app_key.parse().ok())
+        .flatten();
+    let mut views = crate::account::read_wallet(&rpc, metadata, owner, local)
         .await
         .map_err(upstream)?;
+    if state.privy.is_some() {
+        for v in &mut views {
+            v.delegated_to_app = state.app_key_for(v.trader).await == Some(v.position_authority);
+        }
+    }
     Ok(Json(views.into_iter().map(Into::into).collect()))
 }
 
@@ -404,7 +449,7 @@ async fn trader(
     let trader = pubkey(&trader, "trader")?;
     let metadata = crate::account::exchange_metadata().map_err(upstream)?;
     let rpc = crate::rpc::SolanaRpc::from_env();
-    crate::account::read_trader(&rpc, metadata, trader, state.app_key.parse().ok())
+    crate::account::read_trader(&rpc, metadata, trader, state.app_key_for(trader).await)
         .await
         .map_err(upstream)?
         .map(|v| Json(v.into()))
@@ -440,12 +485,33 @@ async fn delegate(
 ) -> Result<Json<crate::delegation::Review>, ApiError> {
     let owner = pubkey(&req.owner, "owner")?;
     let trader = pubkey(&req.trader, "trader")?;
-    let app_key = pubkey(&state.app_key, "app key")?;
+    let local = pubkey(&state.app_key, "app key")?;
     let rpc = crate::rpc::SolanaRpc::from_env();
-    crate::delegation::prepare_delegate(&rpc, owner, trader, app_key)
+    let wallet =
+        match &state.privy {
+            // A Privy wallet only for a Phoenix trader `owner` owns; otherwise the review's own
+            // checks refuse it.
+            Some(p)
+                if crate::delegation::owner_of(&rpc, trader)
+                    .await
+                    .map_err(rpc_failed)?
+                    == Some(owner) =>
+            {
+                Some(p.wallet_for(trader).await.map_err(|e| {
+                    ApiError(StatusCode::BAD_GATEWAY, format!("Privy failed: {e:#}"))
+                })?)
+            }
+            _ => None,
+        };
+    let app_key = match &wallet {
+        Some(w) => pubkey(&w.address, "Privy wallet")?,
+        None => local,
+    };
+    let mut review = crate::delegation::prepare_delegate(&rpc, owner, trader, app_key)
         .await
-        .map(Json)
-        .map_err(rpc_failed)
+        .map_err(rpc_failed)?;
+    review.privy = wallet;
+    Ok(Json(review))
 }
 
 async fn revoke(Json(req): Json<OwnerTrader>) -> Result<Json<crate::delegation::Review>, ApiError> {
@@ -476,7 +542,10 @@ async fn verify_delegation(
     let trader = pubkey(&req.trader, "trader")?;
     let action = match req.action.as_str() {
         "delegate" => crate::delegation::Action::Delegate {
-            app_key: pubkey(&state.app_key, "app key")?,
+            app_key: state
+                .app_key_for(trader)
+                .await
+                .ok_or_else(|| bad(format!("no delegate key for {trader}")))?,
         },
         "revoke" => crate::delegation::Action::Revoke,
         other => return Err(bad(format!("action is delegate or revoke, not {other}"))),

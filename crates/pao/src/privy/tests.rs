@@ -53,9 +53,7 @@ fn policy_body_allows_three_programs_by_id() {
 }
 
 fn trader() -> Pubkey {
-    "27M9AcMzK8p6S5T5kJtyiPRDGaNT8pVxBjmbe3r4cYLD"
-        .parse()
-        .unwrap_or_else(|_| Pubkey::new_unique())
+    crate::register::pinned_trader_account(crate::executor::our_builder())
 }
 
 /// A Flight-wrapped native stop on SOL for `trader()`, signed by `wallet` as position
@@ -355,5 +353,20 @@ async fn a_changed_policy_moves_existing_wallets_onto_it() {
             .policy_ids,
         [b.policy_id]
     );
+    assert_eq!(f.wallet_count(), 1);
+}
+
+#[tokio::test]
+async fn wallet_creation_stops_at_the_cap_but_known_traders_still_work() {
+    let (f, p) = fake_privy(&tmp("cap")).await;
+    let p = p.with_new_wallet_cap(1);
+    let a = p.wallet_for(trader()).await.unwrap();
+    let e = p
+        .wallet_for(Pubkey::new_unique())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("quota"), "{e}");
+    assert_eq!(p.wallet_for(trader()).await.unwrap().wallet_id, a.wallet_id);
     assert_eq!(f.wallet_count(), 1);
 }
