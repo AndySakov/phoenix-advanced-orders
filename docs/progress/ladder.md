@@ -47,4 +47,8 @@
 - How Phoenix sizes a leg once the position is smaller than `max_size`.
 
 ## Next
-- Wire `scale_out` into the runtime and `POST /api/orders` once the runtime merges.
+- Cancel a ladder's remaining legs when it ends or is cancelled (needs an async cancel hook in
+  `World::cancel`; wait for the [runtime] reland of #62 so the two don't collide).
+- When #62 relands: the app's `validate` needs the `ScaleOut` arm (branch `ladder/validate`).
+- Refuse, at arming, levels the live mark has already passed if the app wants a warning rather
+  than an immediate take-profit (app-ui's preview already warns).
