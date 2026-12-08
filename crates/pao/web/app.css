@@ -307,4 +307,5 @@ summary:hover { color: var(--text); }
 @media (prefers-reduced-motion: reduce) {
   .plate, input, select, .seg span { transition: none; }
 }
+.presets { display: grid; gap: 6px; padding-bottom: 12px; border-bottom: 1px solid var(--line); }
 input[type="checkbox"] { width: auto; min-height: 0; accent-color: var(--green); }
