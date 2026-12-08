@@ -57,6 +57,7 @@ impl Fake {
                 positions: BTreeMap::from([("SOL".to_string(), 482)]),
                 stops: BTreeMap::from([("SOL".to_string(), vec![(1, 5893)])]),
                 entries: BTreeMap::new(),
+                conditional_orders: true,
             }),
             fills,
             max_fill: None,

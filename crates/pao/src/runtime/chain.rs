@@ -91,7 +91,12 @@ impl ChainShadow {
         tx: &Tx,
     ) -> anyhow::Result<Vec<Instruction>> {
         let d = delegation(who);
-        Ok(match tx {
+        let mut ixs = match tx {
+            Tx::Close { .. } => Vec::new(),
+            _ if who.conditional_orders => Vec::new(),
+            _ => vec![self.executor.create_conditional_orders(d)?],
+        };
+        ixs.extend(match tx {
             Tx::PlaceStop {
                 symbol,
                 side,
@@ -161,7 +166,8 @@ impl ChainShadow {
                 })
                 .collect::<anyhow::Result<Vec<_>>>()?,
             Tx::Close { .. } => vec![self.close_ix(who, tx).await?.0],
-        })
+        });
+        Ok(ixs)
     }
 
     /// The most `tx`'s fills could be worth in USDC, with `held` base lots in the position: a
@@ -277,6 +283,59 @@ impl ChainShadow {
         Ok(crate::live::prepare(&mut gate, &live.wire, &attempt)
             .await
             .map(|ticket| (ticket, attempt.ixs.clone(), wallet)))
+    }
+
+    /// The trader as [`Shadow::trader`] reads it, from its account's bytes and its
+    /// conditional-orders account's (`None`: no such account).
+    pub fn trader_info(
+        &self,
+        trader: Pubkey,
+        data: &[u8],
+        co_data: Option<&[u8]>,
+    ) -> anyhow::Result<TraderInfo> {
+        let t = crate::chain::trader_view(trader, data, 0)?;
+        let mut positions = BTreeMap::new();
+        for (asset_id, lots) in &t.positions {
+            if *lots != 0
+                && let Some(symbol) = self.symbol_of(*asset_id)
+            {
+                positions.insert(symbol, *lots);
+            }
+        }
+        let mut stops = BTreeMap::new();
+        if let Some(data) = co_data {
+            let orders = ConditionalOrders::try_from_account_bytes(data)?;
+            for (symbol, lots) in &positions {
+                let side = if *lots > 0 {
+                    PositionSide::Long
+                } else {
+                    PositionSide::Short
+                };
+                let asset_id = self.metadata.get_market(symbol).map_or(0, |m| m.asset_id);
+                let live = crate::report::live_stops(&orders, asset_id, side);
+                if !live.is_empty() {
+                    stops.insert(symbol.clone(), live);
+                }
+            }
+        }
+        let mut entries = BTreeMap::new();
+        for p in crate::orders::guard::positions_from_account(data)? {
+            if let (Some(symbol), Some(vq)) = (self.symbol_of(p.asset_id), p.virtual_quote_lots)
+                && positions.contains_key(&symbol)
+            {
+                entries.insert(symbol, (p.base_lots, vq));
+            }
+        }
+        Ok(TraderInfo {
+            trader,
+            signer: t.position_authority,
+            fee_payer: t.authority,
+            subaccount_index: t.subaccount_index,
+            positions,
+            stops,
+            entries,
+            conditional_orders: co_data.is_some(),
+        })
     }
 
     fn symbol_of(&self, asset_id: u64) -> Option<String> {
@@ -497,51 +556,12 @@ fn delegation(who: &TraderInfo) -> Delegation {
 
 impl Shadow for ChainShadow {
     async fn trader(&self, trader: Pubkey) -> anyhow::Result<TraderInfo> {
-        let t = crate::chain::trader(&self.rpc, trader).await?;
-        let mut positions = BTreeMap::new();
-        for (asset_id, lots) in &t.positions {
-            if *lots != 0
-                && let Some(symbol) = self.symbol_of(*asset_id)
-            {
-                positions.insert(symbol, *lots);
-            }
-        }
-        let mut stops = BTreeMap::new();
+        let data = crate::chain::account_data(&self.rpc, trader)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("no account {trader}"))?;
         let co = get_conditional_orders_address(&trader)?;
-        if let Some(data) = crate::chain::account_data(&self.rpc, co).await? {
-            let orders = ConditionalOrders::try_from_account_bytes(&data)?;
-            for (symbol, lots) in &positions {
-                let side = if *lots > 0 {
-                    PositionSide::Long
-                } else {
-                    PositionSide::Short
-                };
-                let asset_id = self.metadata.get_market(symbol).map_or(0, |m| m.asset_id);
-                let live = crate::report::live_stops(&orders, asset_id, side);
-                if !live.is_empty() {
-                    stops.insert(symbol.clone(), live);
-                }
-            }
-        }
-        let mut entries = BTreeMap::new();
-        if let Some(data) = crate::chain::account_data(&self.rpc, trader).await? {
-            for p in crate::orders::guard::positions_from_account(&data)? {
-                if let (Some(symbol), Some(vq)) = (self.symbol_of(p.asset_id), p.virtual_quote_lots)
-                    && positions.contains_key(&symbol)
-                {
-                    entries.insert(symbol, (p.base_lots, vq));
-                }
-            }
-        }
-        Ok(TraderInfo {
-            trader,
-            signer: t.position_authority,
-            fee_payer: t.authority,
-            subaccount_index: t.subaccount_index,
-            positions,
-            stops,
-            entries,
-        })
+        let co_data = crate::chain::account_data(&self.rpc, co).await?;
+        self.trader_info(trader, &data, co_data.as_deref())
     }
 
     async fn simulate(&self, who: &TraderInfo, tx: &Tx) -> SimResult {
@@ -728,6 +748,7 @@ pub async fn simulate_live(
         return Ok(LiveSim {
             error: Some(e.to_string()),
             units: sim.units_consumed,
+            logs: sim.logs,
             ..LiveSim::default()
         });
     }
@@ -754,6 +775,7 @@ pub async fn simulate_live(
         units: sim.units_consumed,
         position_after,
         fill_usdc,
+        logs: sim.logs,
     })
 }
 
@@ -873,6 +895,144 @@ mod tests {
         assert!(sim.ok, "{sim:?}");
         assert_eq!(sim.fill.map(|f| f.base_lots), Some(1), "{sim:?}");
         assert!(sim.live.is_none());
+    }
+
+    fn recorded(name: &str) -> Vec<u8> {
+        use base64::Engine as _;
+        let root = crate::runtime::testing::ROOT;
+        let text = std::fs::read_to_string(format!("{root}/data/accounts/{name}.b64")).unwrap();
+        base64::engine::general_purpose::STANDARD
+            .decode(text.trim())
+            .unwrap()
+    }
+
+    fn recorded_shadow() -> ChainShadow {
+        let root = crate::runtime::testing::ROOT;
+        let store = crate::executor::store_from_json(
+            &std::fs::read(format!("{root}/data/exchange/snapshot.json")).unwrap(),
+        )
+        .unwrap();
+        ChainShadow::new(
+            crate::runtime::testing::metadata(),
+            store,
+            crate::executor::our_builder(),
+        )
+    }
+
+    fn every_kind(side: PositionSide, lots: u64) -> Vec<Tx> {
+        let symbol = "SOL".to_string();
+        let (stop, take_profit) = match side {
+            PositionSide::Long => (4_200, 7_800),
+            PositionSide::Short => (7_800, 4_200),
+        };
+        vec![
+            Tx::PlaceStop {
+                symbol: symbol.clone(),
+                side,
+                trigger: stop,
+                replace: None,
+            },
+            Tx::PlaceBracket {
+                symbol: symbol.clone(),
+                side,
+                stop,
+                take_profit,
+                replace: None,
+            },
+            Tx::PlaceTakeProfits {
+                symbol: symbol.clone(),
+                side,
+                legs: vec![(take_profit, lots)],
+            },
+            Tx::Close {
+                symbol,
+                side,
+                base_lots: lots,
+                mark: 6_000,
+                client_order_id: 1,
+            },
+        ]
+    }
+
+    /// 27M9Ac (recorded 9 Dec, after Temi opened a 16-lot SOL short and delegated to the
+    /// Privy wallet) is our builder's own trader account and has never held a stop. Every
+    /// live transaction failed simulation: Phoenix found no conditional-orders account
+    /// (InvalidAccountData), and the close's builder fee was a transfer from the account to
+    /// itself (Custom 263, AccountDuplicate).
+    #[tokio::test]
+    async fn the_builders_own_account_without_stops_creates_the_account_and_pays_no_fee() {
+        use crate::privy::{
+            CREATE_CONDITIONAL_ORDERS_ACCOUNT, PROXY_INSTRUCTION_WITH_FEE_OVERRIDE,
+            ZERO_FEE_OVERRIDE,
+        };
+        use crate::register::{FLIGHT, PHOENIX};
+        let shadow = recorded_shadow();
+        let trader: Pubkey = "27M9AcPRL32UngegXPuCDvW72m3dx43xRK42X4S9BpUh"
+            .parse()
+            .unwrap();
+        let wallet: Pubkey = "DfpXHBRdaejDj1ybZGwujFuAbpZ2EYA1KUP4gJ8qhuHP"
+            .parse()
+            .unwrap();
+        let co: Pubkey = "5KsPPCseWHXJTWCgN1B7pAAYThSfvkGfe2ihvkedS8aS"
+            .parse()
+            .unwrap();
+        let who = shadow
+            .trader_info(trader, &recorded("trader-27M9Ac"), None)
+            .unwrap();
+        assert_eq!(who.signer, wallet);
+        assert_eq!(who.positions, BTreeMap::from([("SOL".to_string(), -16)]));
+        assert!(!who.conditional_orders);
+
+        let txs = every_kind(PositionSide::Short, 16);
+        for tx in &txs[..3] {
+            let ixs = shadow.instructions(&who, tx).await.unwrap();
+            let create = &ixs[0];
+            assert_eq!(create.program_id, PHOENIX, "{tx:?}");
+            assert_eq!(
+                create.data,
+                [&CREATE_CONDITIONAL_ORDERS_ACCOUNT[..], &[8]].concat()
+            );
+            assert_eq!(create.accounts[3].pubkey, wallet, "payer");
+            assert_eq!(create.accounts[6].pubkey, co, "conditional orders");
+            assert_eq!(ixs[1].program_id, FLIGHT);
+        }
+        let close = shadow.instructions(&who, &txs[3]).await.unwrap();
+        assert_eq!(close.len(), 1);
+        assert_eq!(close[0].data[..8], PROXY_INSTRUCTION_WITH_FEE_OVERRIDE);
+        assert_eq!(close[0].data[8..17], ZERO_FEE_OVERRIDE);
+
+        for tx in &txs {
+            let ixs = shadow.instructions(&who, tx).await.unwrap();
+            let bytes = crate::landing::wire(&crate::live::live_transaction(
+                &ixs,
+                wallet,
+                solana_message::Hash::new_from_array([9; 32]),
+            ));
+            crate::live::market_orders(&bytes).unwrap_or_else(|e| panic!("{tx:?}: {e}"));
+        }
+    }
+
+    #[tokio::test]
+    async fn another_trader_with_stops_gets_neither() {
+        use crate::privy::PROXY_INSTRUCTION;
+        let shadow = recorded_shadow();
+        let trader: Pubkey = "4jFc9mvciEyVPYmtRMkvt9x935i7K75uj55GwngHvMAF"
+            .parse()
+            .unwrap();
+        let who = shadow
+            .trader_info(
+                trader,
+                &recorded("trader-4jFc9m"),
+                Some(&recorded("co-4jFc9m")),
+            )
+            .unwrap();
+        assert!(who.conditional_orders);
+        for tx in every_kind(PositionSide::Long, 1) {
+            let ixs = shadow.instructions(&who, &tx).await.unwrap();
+            assert_eq!(ixs.len(), 1, "{tx:?}");
+            assert_eq!(ixs[0].program_id, crate::register::FLIGHT);
+            assert_eq!(ixs[0].data[..8], PROXY_INSTRUCTION, "{tx:?}");
+        }
     }
 
     #[test]

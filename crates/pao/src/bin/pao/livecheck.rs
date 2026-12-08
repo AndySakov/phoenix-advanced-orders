@@ -8,10 +8,13 @@
 //! at most. Nothing is sent.
 //!
 //! ```text
-//! pao live check <trader_account>
+//! pao live check <trader_account> [--logs] [--sim-only]
 //! ```
 //!
-//! Needs `PRIVY_APP_ID` and `PRIVY_APP_SECRET`. Never creates a Privy wallet or policy: the
+//! `--logs` prints each simulation's program logs. `--sim-only` builds and simulates with the
+//! trader's position authority as signer and skips Privy.
+//!
+//! Needs `PRIVY_APP_ID` and `PRIVY_APP_SECRET`, except with `--sim-only`. Never creates a Privy wallet or policy: the
 //! trader must already be delegated to its wallet.
 
 use base64::Engine as _;
@@ -27,7 +30,7 @@ use serde_json::json;
 use solana_message::Hash;
 use solana_pubkey::Pubkey;
 
-const USAGE: &str = "usage: pao live check <trader_account>";
+const USAGE: &str = "usage: pao live check <trader_account> [--logs] [--sim-only]";
 
 /// Stops and take-profits sit this far from the mark, so nothing built here could trigger.
 const DISTANCE: f64 = 0.3;
@@ -202,14 +205,24 @@ fn plan(
 }
 
 pub async fn run(args: Vec<String>) -> anyhow::Result<()> {
-    let ["check", trader] = &args.iter().map(String::as_str).collect::<Vec<_>>()[..] else {
+    let mut args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let mut flag = |name: &str| {
+        let had = args.contains(&name);
+        args.retain(|a| *a != name);
+        had
+    };
+    let (logs, sim_only) = (flag("--logs"), flag("--sim-only"));
+    let ["check", trader] = args[..] else {
         anyhow::bail!("{USAGE}");
     };
     let trader: Pubkey = trader.parse()?;
-    let client = privy::Client::new(
-        privy::Config::from_env()
-            .ok_or_else(|| anyhow::anyhow!("PRIVY_APP_ID and PRIVY_APP_SECRET must be set"))?,
-    );
+    let client = if sim_only {
+        None
+    } else {
+        Some(privy::Client::new(privy::Config::from_env().ok_or_else(
+            || anyhow::anyhow!("PRIVY_APP_ID and PRIVY_APP_SECRET must be set"),
+        )?))
+    };
     // The cap the server would use; the allowlist is this trader, as if listed.
     let config = LiveConfig::from_vars(
         None,
@@ -227,23 +240,36 @@ pub async fn run(args: Vec<String>) -> anyhow::Result<()> {
     let shadow = ChainShadow::new(metadata, store, builder);
 
     let who = shadow.trader(trader).await?;
-    let wallet = client
-        .find_wallet(&privy::external_id(trader))
-        .await?
-        .ok_or_else(|| {
-            anyhow::anyhow!("no Privy wallet for {trader}: press Enable trading in the app")
-        })?;
-    let address = wallet.pubkey()?;
-    anyhow::ensure!(
-        who.signer == address,
-        "{trader}'s position authority is {}, not its Privy wallet {address}: press Enable trading in the app",
-        who.signer
-    );
     println!("trader  {trader}");
-    println!(
-        "wallet  {address} (Privy {}, policies {:?})",
-        wallet.id, wallet.policy_ids
-    );
+    let wallet = match &client {
+        None => {
+            println!(
+                "signer  {} (the position authority; Privy skipped)",
+                who.signer
+            );
+            None
+        }
+        Some(client) => {
+            let wallet = client
+                .find_wallet(&privy::external_id(trader))
+                .await?
+                .ok_or_else(|| {
+                    anyhow::anyhow!("no Privy wallet for {trader}: press Enable trading in the app")
+                })?;
+            let address = wallet.pubkey()?;
+            anyhow::ensure!(
+                who.signer == address,
+                "{trader}'s position authority is {}, not its Privy wallet {address}: press Enable trading in the app",
+                who.signer
+            );
+            println!(
+                "wallet  {address} (Privy {}, policies {:?})",
+                wallet.id, wallet.policy_ids
+            );
+            Some(wallet)
+        }
+    };
+    let address = who.signer;
     let marks = pao::runtime::LiveMarks::default()
         .latest(&pao::live::LIVE_SYMBOLS.map(String::from))
         .await;
@@ -301,6 +327,11 @@ pub async fn run(args: Vec<String>) -> anyhow::Result<()> {
                         .map_or_else(|| "ok".into(), |e| format!("FAILED {e}")),
                     sim.units.unwrap_or(0)
                 );
+                if logs {
+                    for l in &sim.logs {
+                        println!("    | {l}");
+                    }
+                }
                 if sim.error.is_none()
                     && let Ok(orders) = &decoded
                 {
@@ -324,7 +355,10 @@ pub async fn run(args: Vec<String>) -> anyhow::Result<()> {
             }
             Err(e) => println!("  simulation   couldn't run: {e}"),
         }
-        match ask(&client, &wallet.id, &bytes).await? {
+        let (Some(client), Some(wallet)) = (&client, &wallet) else {
+            continue;
+        };
+        match ask(client, &wallet.id, &bytes).await? {
             Answer::Signed(s) => {
                 signed += 1;
                 println!("  Privy        ALLOWED (signed, not sent)");
@@ -333,6 +367,10 @@ pub async fn run(args: Vec<String>) -> anyhow::Result<()> {
             Answer::Refused(why) => println!("  Privy        REFUSED: {why}"),
             Answer::Altered => println!("  Privy        signed a different message"),
         }
+    }
+    if client.is_none() {
+        println!("\nPrivy skipped (--sim-only). Nothing was sent.");
+        return Ok(());
     }
     println!(
         "\nPrivy signed {signed} of {}. Nothing was sent.",
@@ -399,6 +437,7 @@ mod tests {
             positions: BTreeMap::from([("SOL".into(), 70)]),
             stops: BTreeMap::new(),
             entries: BTreeMap::new(),
+            conditional_orders: true,
         };
         let shadow = shadow();
         let mut out = Vec::new();

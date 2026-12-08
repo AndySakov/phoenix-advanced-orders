@@ -15,6 +15,10 @@ fn discriminators_match_the_sdk() {
         FlightInstruction::ProxyInstruction.discriminant()
     );
     assert_eq!(
+        PROXY_INSTRUCTION_WITH_FEE_OVERRIDE,
+        FlightInstruction::ProxyInstructionWithFeeOverride.discriminant()
+    );
+    assert_eq!(
         CANCEL_CONDITIONAL_ORDER,
         PhoenixInstruction::CancelConditionalOrder.discriminant()
     );
@@ -420,4 +424,32 @@ async fn an_adopted_older_wallet_is_reused_instead_of_a_second_one() {
     let v = elsewhere.wallet_for(trader()).await.unwrap();
     assert_eq!(v.wallet_id, older);
     assert_eq!(f.wallet_count(), 1);
+}
+
+#[test]
+fn a_fee_override_other_than_zero_is_refused() {
+    let wallet = Pubkey::new_from_array([5; 32]);
+    let budget =
+        solana_compute_budget_interface::ComputeBudgetInstruction::set_compute_unit_limit(1);
+    let place = |fee: &[u8]| Instruction {
+        program_id: FLIGHT,
+        accounts: vec![AccountMeta::new(wallet, true)],
+        data: [
+            &PROXY_INSTRUCTION_WITH_FEE_OVERRIDE[..],
+            fee,
+            &PLACE_MARKET_ORDER[..],
+            &[0; 4],
+        ]
+        .concat(),
+    };
+    let tx = |fee: &[u8]| unsigned_transaction(&[budget.clone(), place(fee)], wallet);
+    check(&tx(&ZERO_FEE_OVERRIDE)).unwrap();
+    let mut five = ZERO_FEE_OVERRIDE;
+    five[1] = 5;
+    assert!(check(&tx(&five)).is_err());
+    assert!(check(&tx(&[0])).is_err(), "no override at all");
+    assert_eq!(
+        proxied(&place(&ZERO_FEE_OVERRIDE).data).map(|d| d[..8].to_vec()),
+        Some(PLACE_MARKET_ORDER.to_vec())
+    );
 }
