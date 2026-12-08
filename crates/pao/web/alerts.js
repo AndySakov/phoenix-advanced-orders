@@ -45,8 +45,15 @@ function topicFromHash() {
   return null;
 }
 
-const qs = (t) => new URLSearchParams(t.session ? { session: t.session } : { trader: t.trader }).toString();
-const body = (t) => (t.session ? { session: t.session } : { trader: t.trader });
+// The server returns a registration's token once; only this browser can then read, change or remove it.
+const tokenKey = (t) => `ratchet.alerts.token.${t.session ? `s:${t.session}` : `t:${t.trader}`}`;
+const token = (t) => localStorage.getItem(tokenKey(t));
+const body = (t) => ({ ...(t.session ? { session: t.session } : { trader: t.trader }), token: token(t) });
+const qs = (t, withToken = true) => {
+  const p = new URLSearchParams(t.session ? { session: t.session } : { trader: t.trader });
+  if (withToken && token(t)) p.set("token", token(t));
+  return p.toString();
+};
 
 const toggle = el("button", { type: "button", class: "al-toggle", "aria-expanded": "false", "aria-controls": "al-panel", onclick: () => setOpen(panel.hidden) }, "Alerts");
 const badge = el("span", { class: "al-badge", hidden: true });
@@ -92,11 +99,12 @@ function render() {
     save.disabled = true;
     try {
       S.reg = await req("POST", "/api/alerts", { ...body(S.topic), webhook_url: url.value.trim() || null });
+      if (S.reg?.token) localStorage.setItem(tokenKey(S.topic), S.reg.token);
       render();
     } catch (e) { say(`Not saved: ${e.message}`, "small bad"); save.disabled = false; }
   } }, S.reg ? "Update" : "Save");
   const remove = S.reg && el("button", { type: "button", class: "plate plate-sm plate-line", onclick: async () => {
-    try { await req("DELETE", `/api/alerts?${qs(S.topic)}`); S.reg = null; render(); } catch (e) { say(e.message, "small bad"); }
+    try { await req("DELETE", `/api/alerts?${qs(S.topic)}`); localStorage.removeItem(tokenKey(S.topic)); S.reg = null; render(); } catch (e) { say(e.message, "small bad"); }
   } }, "Remove");
   const test = el("button", { type: "button", class: "plate plate-sm plate-red", onclick: async () => {
     test.disabled = true;
@@ -112,7 +120,7 @@ function render() {
     setTimeout(() => { test.disabled = false; }, 3000);
   } }, "Send test alert");
   const w = S.reg?.webhook;
-  panel.replaceChildren(
+  panel.replaceChildren(...[
     el("h2", {}, "Alerts"),
     el("p", { class: "small muted" }, `Order events on ${what}: armed, stop ratcheted, fired, simulated fill, done, cancelled, errors. Shadow mode: these describe simulations; nothing is sent on chain.`),
     el("div", { class: "al-row" },
@@ -121,6 +129,7 @@ function render() {
     el("label", { class: "al-row small" },
       el("input", { type: "checkbox", checked: S.ratchets, onchange: (e) => { S.ratchets = e.target.checked; localStorage.setItem("ratchet.alerts.ratchets", S.ratchets ? "1" : "0"); } }),
       " Also notify on every stop ratchet"),
+    S.foreign && el("p", { class: "small muted" }, "A webhook for this was set up from another browser. Browser notifications here still work."),
     el("label", { class: "al-label small", for: "al-url" }, "Webhook (POSTs each alert as JSON; https, public hosts only)"),
     el("div", { class: "al-row" }, Object.assign(url, { id: "al-url" }), save, remove),
     w && S.reg.webhook_url && el("p", { class: "small muted" }, `Webhook: ${w.delivered} delivered, ${w.failed} failed${w.dropped ? `, ${w.dropped} dropped` : ""}${w.last ? `. Last: ${fmtOutcome(w.last)}` : ""}`),
@@ -132,12 +141,13 @@ function render() {
         el("time", {}, new Date(a.ts_ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })), " ",
         el("strong", {}, a.title), a.detail ? el("span", { class: "muted" }, ` ${a.detail}`) : null)))
       : el("p", { class: "small muted" }, "None yet. Arm an order, or send a test alert."),
-  );
+  ].filter(Boolean));
 }
 
 async function refresh() {
   if (!S.topic) return;
-  try { S.reg = await req("GET", `/api/alerts?${qs(S.topic)}`); } catch { S.reg = null; }
+  S.foreign = false;
+  try { S.reg = await req("GET", `/api/alerts?${qs(S.topic)}`); } catch (e) { S.reg = null; S.foreign = /another browser/.test(e.message); }
   if (!panel.hidden) render();
 }
 
@@ -166,7 +176,7 @@ function follow() {
   badge.hidden = true;
   wrap.hidden = !t;
   if (!t) { setOpen(false); return; }
-  S.src = new EventSource(`${BASE}/api/alerts/stream?${qs(t)}`);
+  S.src = new EventSource(`${BASE}/api/alerts/stream?${qs(t, false)}`);
   S.src.onmessage = (m) => { try { onAlert(JSON.parse(m.data)); } catch { /* skip */ } };
   refresh();
   render();
