@@ -20,3 +20,9 @@ PR 1 adds the library only; it shows up at http://127.0.0.1:8400 once `pao app` 
   You should see one order after with both legs (less-than = stop, greater-than = 61.5), then
   the keeper rehearsal leaving no active legs and the position at 0. Failure case: a take-profit
   below a long's mark (`... SOL 80 50 live`) stops with "the take-profit is at or through the mark".
+- In the app (once [runtime] and [app-server] wire `POST /api/orders` to the runtime): watch a
+  trader with a SOL position, arm `bracket` (trail 20 bps, take-profit a little above the mark).
+  You should see a step "bracket armed at mark X → one native order: stop leg S, take-profit leg
+  T" and a sim with `ok: true`. A take-profit below a long's mark shows the order in `error`:
+  "the take-profit is at or through the mark". A `time_exit` a minute ahead shows "fired" then
+  "close N of M lots" at that time, once.

@@ -67,6 +67,12 @@ impl Shadow for Fake {
     async fn simulate(&self, _: &TraderInfo, tx: &Tx) -> SimResult {
         self.sims.borrow_mut().push(tx.clone());
         match tx {
+            Tx::PlaceBracket { stop, .. } => SimResult {
+                ok: true,
+                units: Some(52_860),
+                stop_after: Some(*stop),
+                ..SimResult::default()
+            },
             Tx::PlaceStop { trigger, .. } => SimResult {
                 ok: true,
                 units: Some(52_235),
@@ -509,4 +515,164 @@ async fn mainnet_demo_simulates_against_the_live_account() {
             break;
         }
     }
+}
+
+async fn run_world(fake: Fake, orders: Vec<OrderSpec>) -> (Vec<Published>, Vec<Tx>) {
+    let (tx, mut rx) = broadcast::channel(1 << 16);
+    let shadow = Rc::new(fake);
+    let mut world = World::new(
+        shadow.clone(),
+        metadata(),
+        Publisher {
+            tx,
+            session: Some("demo-1".into()),
+            views: None,
+        },
+        "o",
+    );
+    for spec in orders {
+        let order = NewOrder {
+            trader: DEMO_TRADER.into(),
+            symbol: "SOL".into(),
+            spec,
+        };
+        world.add(order, 0).await.unwrap();
+    }
+    for (arrived, tick) in tape() {
+        world.on_tick(&tick, arrived).await;
+    }
+    let mut out = Vec::new();
+    while let Ok(p) = rx.try_recv() {
+        out.push(p);
+    }
+    let sims = shadow.sims.borrow().clone();
+    (out, sims)
+}
+
+/// When the demo tape's first mark arrived (2026-12-06 19:31:48.680 UTC).
+const TAPE_START_MS: i64 = 1_796_585_508_680;
+
+#[tokio::test]
+async fn a_bracket_takes_profit_then_the_backstop_closes_and_its_legs_are_cancelled() {
+    let bracket = OrderSpec::Bracket {
+        trail_bps: 20,
+        take_profit_price: 61.88,
+    };
+    let (events, sims) = run_world(Fake::new(true), vec![bracket]).await;
+    assert_eq!(
+        render(&events),
+        [
+            "o1 order Armed: waiting for the first SOL mark; take-profit at 61.88, replacing native stop #1",
+            "o1 step armed @478300601: bracket armed at mark 61.87 → one native order: stop leg 61.74, take-profit leg 61.88",
+            "o1 sim ok=true fill=None stop_after=Some(61.74) error=None",
+            "o1 order Armed: stop leg 61.74, take-profit leg 61.88",
+            "o1 step take_profit @478300609: mark 61.88 reached the take-profit leg 61.88: Phoenix's keeper fires it and retires the stop leg (not simulated); backstop due at slot 478300629",
+            "o1 order Fired: take-profit leg 61.88 reached at 61.88",
+            "o1 step backstop @478300629: the position is still 482 lots 20 slots after the leg fired: the engine closes it reduce-only at mark 61.88",
+            "o1 sim ok=true fill=Some(482) stop_after=None error=None",
+            "o1 step cancel_legs @478300629: position flat: the engine cancels any leg still active (shadow mode: the bracket never landed, so nothing to send)",
+            "o1 step closed @478300629: position flat: the bracket is done",
+            "o1 order Done: position flat",
+        ]
+    );
+    assert_eq!(
+        sims[0],
+        Tx::PlaceBracket {
+            symbol: "SOL".into(),
+            side: PositionSide::Long,
+            stop: 6174,
+            take_profit: 6188,
+            replace: Some(1),
+        }
+    );
+    assert_eq!(sims.len(), 2);
+}
+
+#[tokio::test]
+async fn a_bracket_whose_stop_crosses_first_never_takes_profit() {
+    let bracket = OrderSpec::Bracket {
+        trail_bps: 20,
+        take_profit_price: 62.5,
+    };
+    let (events, _) = run_world(Fake::new(true), vec![bracket]).await;
+    let lines = render(&events);
+    assert!(
+        lines.contains(&"o1 step crossed @478301912: mark 61.73 reached the stop leg 61.74: Phoenix's keeper fires it and retires the take-profit leg (not simulated); backstop due at slot 478301932".to_string()),
+        "{lines:#?}"
+    );
+    assert!(!lines.iter().any(|l| l.contains("step take_profit")));
+    assert_eq!(lines.last().unwrap(), "o1 order Done: position flat");
+}
+
+#[tokio::test]
+async fn a_bracket_with_its_take_profit_below_a_longs_mark_is_an_error_at_the_first_mark() {
+    let bracket = OrderSpec::Bracket {
+        trail_bps: 20,
+        take_profit_price: 61.0,
+    };
+    let (events, sims) = run_world(Fake::new(true), vec![bracket]).await;
+    assert!(sims.is_empty());
+    assert!(render(&events).contains(
+        &"o1 order Error: couldn't arm at mark 61.87: the take-profit is at or through the mark"
+            .to_string()
+    ));
+}
+
+#[tokio::test]
+async fn a_time_exit_closes_its_share_once_at_its_time() {
+    let exit = OrderSpec::TimeExit {
+        at_unix_ms: TAPE_START_MS + 60_000,
+        close_pct: 50,
+    };
+    let (events, sims) = run_world(Fake::new(true), vec![exit]).await;
+    assert_eq!(
+        render(&events),
+        [
+            "o1 order Armed: closes 50% reduce-only at 2026-12-06 19:32:48 UTC",
+            "o1 step fired @478300881: it is 2026-12-06 19:32:48 UTC: close 50% of the SOL position reduce-only, client order id 0x3a2fe802871ce3c10ed802661bd7da44",
+            "o1 step close @478300881: close 241 of 482 lots reduce-only at mark 61.85",
+            "o1 sim ok=true fill=Some(241) stop_after=None error=None",
+            "o1 order Fired: fired at 2026-12-06 19:32:48 UTC",
+            "o1 step done @478300882: done: closed 50%",
+            "o1 order Done: done: closed 50%",
+        ]
+    );
+    assert_eq!(
+        sims,
+        [Tx::Close {
+            symbol: "SOL".into(),
+            side: PositionSide::Long,
+            base_lots: 241,
+            mark: 6185,
+            client_order_id: 0x3a2f_e802_871c_e3c1_0ed8_0266_1bd7_da44,
+        }]
+    );
+}
+
+#[tokio::test]
+async fn a_time_exit_whose_closes_fail_gives_up_after_three() {
+    let exit = OrderSpec::TimeExit {
+        at_unix_ms: TAPE_START_MS + 60_000,
+        close_pct: 50,
+    };
+    let (events, sims) = run_world(Fake::new(false), vec![exit]).await;
+    assert_eq!(sims.len(), 3);
+    assert_eq!(
+        render(&events).last().unwrap(),
+        "o1 order Error: 3 closes didn't fill; last: FAILED at instruction 1 TraderCapabilityDenied"
+    );
+}
+
+#[tokio::test]
+async fn a_time_exit_after_the_tape_never_fires() {
+    let exit = OrderSpec::TimeExit {
+        at_unix_ms: TAPE_START_MS + 3_600_000,
+        close_pct: 100,
+    };
+    let (events, sims) = run_world(Fake::new(true), vec![exit]).await;
+    assert!(sims.is_empty());
+    assert_eq!(
+        render(&events),
+        ["o1 order Armed: closes 100% reduce-only at 2026-12-06 20:31:48 UTC"]
+    );
 }

@@ -13,6 +13,7 @@
 
 mod chain;
 mod machine;
+mod orders;
 mod world;
 
 use std::collections::BTreeMap;
@@ -261,6 +262,16 @@ pub enum Tx {
         trigger: u64,
         replace: Option<u8>,
     },
+    /// A bracket: one native conditional order with the stop leg at `stop` and the
+    /// take-profit leg at `take_profit` ticks; with `replace`, cancel the order at that index
+    /// in the same transaction.
+    PlaceBracket {
+        symbol: String,
+        side: PositionSide,
+        stop: u64,
+        take_profit: u64,
+        replace: Option<u8>,
+    },
     /// A reduce-only IOC for `base_lots`, limited 1% past `mark` ticks.
     Close {
         symbol: String,
@@ -274,7 +285,9 @@ pub enum Tx {
 impl Tx {
     pub fn symbol(&self) -> &str {
         match self {
-            Tx::PlaceStop { symbol, .. } | Tx::Close { symbol, .. } => symbol,
+            Tx::PlaceStop { symbol, .. }
+            | Tx::PlaceBracket { symbol, .. }
+            | Tx::Close { symbol, .. } => symbol,
         }
     }
 }

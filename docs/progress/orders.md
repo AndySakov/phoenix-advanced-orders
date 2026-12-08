@@ -36,7 +36,17 @@
 - Sizing follows `cross`: the first read after the firing fixes how much the exit leaves, one
   close out at a time, retries sized from reads after the last settle.
 
+## In the runtime (`runtime/orders.rs`, stacked on [runtime] #31)
+- `BracketMachine`: arms at the first mark over the trader's live stop, places
+  `Tx::PlaceBracket` (cancel + Flight-wrapped two-leg place, simulated by `ChainShadow`), ratchets
+  the stop leg with the take-profit carried, reports which leg fired, runs the backstop, ends
+  `Done` when flat. A take-profit through the mark ends `Error` at the first mark.
+- `TimeExitMachine`: the clock is the mark's arrival time (`Ctx::now_ms`: wall clock live, the
+  recorded arrival time in a replay). Fires once, closes its share, gives up after 3 closes that
+  don't fill (as the cross order does).
+
 ## Log
 - 2026-12-08 19:40 EAT: state machines, unit tests, `Executor::place_bracket` and
   `ratchet_bracket`.
 - 19:55 EAT: `shadow bracket` with a keeper rehearsal; three saved runs.
+- 20:30 EAT: bracket and time exit in the runtime, 6 det-replay tests.

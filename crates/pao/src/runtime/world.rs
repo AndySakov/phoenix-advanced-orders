@@ -63,6 +63,8 @@ pub(crate) struct World<S> {
     in_flight: BTreeSet<(Pubkey, String)>,
     next_id: u64,
     id_prefix: String,
+    /// The last mark's arrival time (Unix milliseconds).
+    now_ms: u64,
 }
 
 impl<S: Shadow> World<S> {
@@ -83,6 +85,7 @@ impl<S: Shadow> World<S> {
             in_flight: BTreeSet::new(),
             next_id: 1,
             id_prefix: id_prefix.to_string(),
+            now_ms: 0,
         }
     }
 
@@ -197,6 +200,7 @@ impl<S: Shadow> World<S> {
         }
         self.last.insert(tick.symbol.clone(), at);
         self.marks.insert(tick.symbol.clone(), mark);
+        self.now_ms = ts;
         self.out.send(
             None,
             Event::Mark {
@@ -216,6 +220,7 @@ impl<S: Shadow> World<S> {
                     metadata: self.metadata,
                     marks: &self.marks,
                     positions: &self.traders[&e.trader].positions,
+                    now_ms: self.now_ms,
                 };
                 e.machine.on_mark(&ctx, tick, mark)
             };
@@ -276,6 +281,7 @@ impl<S: Shadow> World<S> {
                             metadata: self.metadata,
                             marks: &self.marks,
                             positions: &self.traders[&trader].positions,
+                            now_ms: self.now_ms,
                         };
                         e.machine.on_sim(&ctx, &tx, &sim)
                     };
