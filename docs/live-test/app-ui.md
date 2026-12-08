@@ -8,7 +8,7 @@ Open http://127.0.0.1:8400/. For invented data without the server: `python3 -m h
 - Phone width: chart, ticket and orders come first; tables scroll sideways.
 
 ## Start screen
-- "Replay the recorded tape" card. While the server lists `demo_engine` as a stub it says the replay streams marks only.
+- "Play the demo" card: one line and a white "Play the demo" button.
 - "Watch a public trader" lists sample traders; Watch opens one. Placeholder rows carry a "placeholder" chip.
 - Paste `abc` and press Open: "That isn't a Solana address". (failure)
 - `/?api=https://example.com`: the footer says the `?api` was ignored. (failure)
@@ -20,8 +20,8 @@ Open http://127.0.0.1:8400/. For invented data without the server: `python3 -m h
 - Transactions: a failed simulation shows its whole error, wrapped. (failure)
 - Builder fees: "What would a close pay?" 10000 USDC of SOL shows Phoenix's fee and the builder's 5 bps of the rest; without the fees route it says "the server returned no estimate". (failure)
 
-## Replay
-- "Play the replay": marks stream for SOL and BTC. Once the runtime drives it, an "About this replay" box says how the tape was rebased onto today's marks.
+## Demo
+- "Play the demo": marks stream for SOL and BTC. Once the runtime drives it, an "About this demo" box says how the recorded marks were rebased onto today's. The heading reads "Demo", the crumb "Accounts / Demo", the stream state "playing".
 
 ## Wallet
 - With a Solana wallet unlocked, "Connect wallet" appears top right (with the wallet's icon, never its name); your traders list (takes a few seconds on public RPC).
@@ -47,3 +47,15 @@ Open http://127.0.0.1:8400/. For invented data without the server: `python3 -m h
 1. http://127.0.0.1:8400/, watch trader PFaQCgKcY7Zq46Svam4GPveopudgUUD8cTvTXjjpibG, arm a Trailing stop.
 2. Restart `pao app`. The stream reads "reconnecting..." then "streaming", and the Orders table reloads: the order the server forgot is gone.
 3. Failure case: if a Cancel is refused (for example the order is already gone), a toast reads "Couldn't cancel: …", the button works again and the table shows what the server has.
+
+## Account page (terminal layout)
+At https://ratchet-app.teminife.com, Watch trader PFaQCgKcY7Zq46Svam4GPveopudgUUD8cTvTXjjpibG.
+1. Header: "Trader PFaQ…pibG", the owner, and on the right "Viewing read-only". No delegation pill or paragraphs.
+2. Summary strip under it, no card: Equity, Unrealized PnL (red when negative), Margin ratio with a small bar (green; red under 1.20×), Available, Funding (muted). Hover a label for its definition.
+3. Under the chart: tabs Positions 1 | Open orders | Alerts | Transactions. No Events, Builder fees or "What would a close pay?" cards.
+4. Positions: one row for SOL with a green "Long" pill, size "3.02 SOL", entry, mark, uPnL in USDC and %, funding in bps/h, TP / SL "– / –". Hover the row: "TP/SL" and "Trail" appear on the right; each points the order ticket at SOL (Bracket, Trailing stop).
+5. Arm a Trailing stop. A chip "Trail 0.80% · <stop>" appears in the TP / SL cell, "Open orders 1" lists it (Market, Type, Trigger, Status, Created, Cancel), and Transactions lists the armed step and stop moves with time, market and price. Cancel it from Open orders: the count goes away.
+6. Owner wallet connected (4oHE…zYMZ): the header shows a white "Enable trading" button that opens the delegate Review. Once delegated it reads "Trading enabled" with Revoke in its menu.
+7. 390 px wide: summary in two columns, the tabs scroll, each position is a stacked block with labelled figures, and the positions panel comes before the chart.
+8. Failure case: open `#/trader/` with an address that isn't a Phoenix trader. The header reads "Couldn't read trader …" with Try again, the summary strip is gone, and Positions reads "Positions unavailable." If only Phoenix's margin read fails, the summary shows "unavailable" (hover for the reason).
+9. Wording: nowhere in the app says "replay" or "tape". Start page card "Play the demo"; with a wallet that has no trader, the card says "watch a public trader or play the demo".
