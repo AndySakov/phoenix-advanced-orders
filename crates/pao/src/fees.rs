@@ -158,6 +158,8 @@ impl FillLots {
 pub struct LedgerEntry {
     pub order_id: String,
     pub trader: String,
+    /// The demo session the fill came from; `None` for a live order.
+    pub session: Option<String>,
     pub symbol: String,
     pub ts_ms: u64,
     pub fill: Fill,
@@ -650,6 +652,7 @@ mod tests {
         LedgerEntry {
             order_id: order.into(),
             trader: "t".into(),
+            session: None,
             symbol: "SOL".into(),
             ts_ms: 2,
             fill: fill(builder),
