@@ -11,7 +11,14 @@ Owner: `pao::account` (`crates/pao/src/account.rs`).
   conditional-orders account), marks from Phoenix's public `/v1/market/{symbol}/mark-price`.
   `read_wallet` finds a wallet's traders with `getProgramAccounts` filtered on the header's
   `authority`, and keeps only accounts that are the PDA of (owner, pda_index, subaccount).
-- `pao account trader|wallet|save` CLI for live checks and fixtures.
+- `pao account trader|wallet|samples|save` CLI for live checks and fixtures.
+- `sample_traders(rpc, metadata, symbol, max)`: delegated traders (position authority not
+  the owner) holding a position in `symbol`, those with a native stop-loss leg first. Scans
+  trader headers with a narrow `dataSlice` (authority through position_authority), reads
+  traders 100 at a time until it has 3 x `max` holders, and reads conditional orders only
+  for holders. About 27 s cold on public RPC (was 72 s before the narrow slice), then
+  cached 5 minutes per (symbol, max). Concurrent callers wait on one scan.
+  Suggestion for app-server: call it once at startup so the first click is cached.
 
 ## How the numbers are derived
 - Entry price: Phoenix's effective entry, `|virtual quote lots| / |base lots|`.
