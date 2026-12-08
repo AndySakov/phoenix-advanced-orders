@@ -48,6 +48,7 @@ impl Fake {
                 subaccount_index: 0,
                 positions: BTreeMap::from([("SOL".to_string(), 482)]),
                 stops: BTreeMap::from([("SOL".to_string(), vec![(1, 5893)])]),
+                entries: BTreeMap::new(),
             }),
             fills,
             sims: RefCell::default(),
@@ -65,6 +66,12 @@ impl Shadow for Fake {
     async fn simulate(&self, _: &TraderInfo, tx: &Tx) -> SimResult {
         self.sims.borrow_mut().push(tx.clone());
         match tx {
+            Tx::PlaceBracket { stop, .. } => SimResult {
+                ok: true,
+                units: Some(52_860),
+                stop_after: Some(*stop),
+                ..SimResult::default()
+            },
             Tx::PlaceStop { trigger, .. } => SimResult {
                 ok: true,
                 units: Some(52_235),
