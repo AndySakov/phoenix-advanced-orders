@@ -303,13 +303,21 @@ its trader account. Two saved runs over `data/marks/sol-btc-fresh-600s.det` (rec
 
 ### App server
 
-`pao app` serves the app's JSON API and its UI (`crates/pao/web/`) on this machine, in
+`pao app` serves Ratchet, the app (its JSON API and its UI from `crates/pao/web/`) on this machine, in
 shadow mode: every transaction is simulated against mainnet and nothing is sent from it.
 Delegate and revoke return an unsigned transaction for the user's own wallet to sign.
 
 ```
-pao app [--port 8400] [--bind 127.0.0.1] [--web DIR]
+pao app [--port 8400] [--bind 127.0.0.1] [--web DIR] [--public-host NAME]...
 ```
+
+By default it answers only to `127.0.0.1:<port>` and `localhost:<port>`. Behind a
+Cloudflare Tunnel, pass the public name: `pao app --public-host ratchet-app.teminife.com`. Pages
+on `https://ratchet.teminife.com`, `https://andysakov.github.io`, each public host and localhost
+may call it from a browser; a state-changing request from any other site is refused. Public
+clients (by `CF-Connecting-IP`) get 600 reads a minute and 60 changes, streams or chain
+reads a minute, one demo, 8 streams and 20 live orders each (4 demos and 200 streams in
+all); bodies are capped at 16 KiB.
 
 Run it from the repo root (it reads `data/`). Routes are listed in
 `crates/pao/src/app/types.rs` and `docs/progress/app-server.md`. Routes still answering with

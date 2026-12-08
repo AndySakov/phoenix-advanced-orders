@@ -6,7 +6,7 @@ Static UI in `crates/pao/web/` (index.html, app.css, app.js, api.js, wallet.js, 
 
 - API base: same origin, or `?api=<base>` for a gh-pages build. `?mock=1` runs a contract mock in the browser (all data invented, labeled on screen); `&empty=1` makes the mock wallet have no trader.
 - Wallet: Wallet Standard discovery and `signAndSendTransaction`, same as `pao register-page`. The page only hands the server's unsigned `tx_base64` to the wallet when the Review is `signable`, every check passes and the simulation succeeded.
-- Screens: start (your accounts, public traders, paste address, replay), trader view (delegation status and Delegate/Revoke review, positions and native stops, live chart of mark and stop staircase, order ticket for the five kinds with plain-language preview, orders with cancel, simulated transactions with fills and fees, events, builder fees).
+- Screens: start (your accounts, public traders, paste address, replay), trader view (delegation status and Delegate/Revoke review, positions and native stops, live chart of mark and stop staircase, order ticket for the five kinds with plain-language preview, orders with cancel, transactions with fills and fees, events, builder fees).
 
 ## Needs from app-server
 - Serve the whole `crates/pao/web/` directory at `/` (not only index.html): app.js, api.js, wallet.js, chart.js, mock.js, app.css, fonts/*.woff2.
@@ -20,9 +20,10 @@ Static UI in `crates/pao/web/` (index.html, app.css, app.js, api.js, wallet.js, 
 ## Open
 - Where app.ratchet.teminife.com gets its API: same origin if `pao app` is hosted there, else `?api=http://127.0.0.1:8400` to a local server (allowed). The server's CORS must then allow that origin.
 
-## Status (20:15 EAT)
-- Merged: #28 (the app), #39 (trail range, replay copy from `health.stubs`, no mark, stop kinds, fee estimate).
-- Open: #41 (replay "About this replay" note from the runtime's `demo`/`source` step, full sim errors, txcheck tests on real `pao delegation` bytes).
-- Held: branch `ui/scale-out`, the ticket for `scale_out` (#40). PR once `POST /api/orders` accepts the kind.
-- Checked in headless Chrome with a fake Wallet Standard wallet on the mock: connect, accounts list, owner view, delegate Review with server and page checks, signing withheld when a check fails.
-- Not verified: the Sign button with a real wallet and a real signable Review (needs the delegation routes wired into `pao app`, and only Temi signs).
+## Status (20:40 EAT)
+- Merged: #28 (the app), #39, #41, #44.
+- Open: #53 (near-black palette, Inter Tight, Inter, JetBrains Mono). Next PR: one "Simulation" chip in the header replaces every shadow-mode banner, label and footnote (Temi's call); the chart follows the trader's first position, not SOL by default.
+- Held: branch `ui/scale-out-2`, the scale-out ticket, until #54 accepts `scale_out` in `POST /api/orders`.
+- Checked on the live server: the page's own decode passes on the real delegate Review served by #45 (`signable: true`, every server check ok). Real account data from #36 renders: several markets, a stop on a market with no position, duplicate stop entries.
+- Not verified: the Sign button with a real wallet (only Temi signs).
+- Follow-up: the tunnel host from #32 is `ratchet-app.teminife.com`, outside the `?api=` allowlist (`*.ratchet.teminife.com`). Same-origin use there works; only a cross-origin `?api=` pointing at it would be refused.
