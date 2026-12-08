@@ -1,0 +1,352 @@
+//! The runtime's glue for [`crate::orders::scale_out`]. On the first mark it places one native
+//! take-profit leg per level not yet reached, sized in base lots, in one transaction. When a
+//! level with a leg crosses, Phoenix's keeper fills it (not simulated); after the backstop
+//! delay the runtime's position is read and a reduce-only IOC closes only what the keeper left.
+//! Levels already reached at the first mark, and every level if the legs can't be placed, are
+//! taken with IOCs at once.
+
+use phoenix_rise::api::PhoenixMetadata;
+
+use super::machine::{Ctx, Intent, Machine};
+use super::{OrderState, ScaleLevel, SimResult, Tx};
+use crate::mark::MarkTick;
+use crate::orders::scale_out::{Level, ScaleOut, ScaleOutOrder, Step};
+use crate::trailing::{DEFAULT_BACKSTOP_SLOTS, PositionSide};
+
+/// Closes per firing before the order gives up and says why.
+const CLOSE_TRIES: u32 = 3;
+
+#[derive(Clone, Debug, PartialEq)]
+enum Native {
+    /// Waiting for the first mark.
+    Unplaced,
+    /// The placement is out; these level indexes have legs in it.
+    Placing(Vec<usize>),
+    /// These level indexes have legs on chain.
+    Placed(Vec<usize>),
+    /// No legs: every level is taken with IOCs.
+    Off,
+}
+
+pub(crate) struct ScaleOutMachine {
+    id: String,
+    symbol: String,
+    asset: u32,
+    side: PositionSide,
+    /// Trigger ticks per level, nearest-first.
+    triggers: Vec<u64>,
+    engine: ScaleOut,
+    native: Native,
+    backstop_due: Option<u64>,
+    read_slot: u64,
+    attempts: u32,
+    state: OrderState,
+    detail: String,
+}
+
+pub(crate) fn build(
+    levels: &[ScaleLevel],
+    symbol: &str,
+    metadata: &PhoenixMetadata,
+    position: i64,
+    order_id: &str,
+) -> Result<Box<dyn Machine>, String> {
+    let asset = metadata
+        .get_market(symbol)
+        .ok_or_else(|| format!("unknown market {symbol}"))?
+        .asset_id;
+    let calc = metadata
+        .get_market_calculator(symbol)
+        .ok_or_else(|| format!("unknown market {symbol}"))?;
+    let side = if position > 0 {
+        PositionSide::Long
+    } else {
+        PositionSide::Short
+    };
+    let mut engine = ScaleOut::default();
+    let chunks = engine
+        .arm(ScaleOutOrder {
+            id: order_id.to_string(),
+            asset,
+            side,
+            basis_lots: position.unsigned_abs(),
+            levels: levels
+                .iter()
+                .map(|l| Level {
+                    price_usd: l.price,
+                    percent: l.pct,
+                })
+                .collect(),
+        })
+        .map_err(|e| format!("scale-out refused: {e:?}"))?;
+    let armed = engine.order(order_id).expect("armed").levels.clone();
+    let triggers = armed
+        .iter()
+        .map(|l| {
+            calc.price_to_ticks(l.price_usd)
+                .map(|t| t.as_inner())
+                .map_err(|e| format!("level {}: {e:?}", l.price_usd))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let ladder = armed
+        .iter()
+        .zip(&chunks)
+        .map(|(l, c)| format!("{c} lots at {}", l.price_usd))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Ok(Box::new(ScaleOutMachine {
+        id: order_id.to_string(),
+        symbol: symbol.to_string(),
+        asset,
+        side,
+        triggers,
+        engine,
+        native: Native::Unplaced,
+        backstop_due: None,
+        read_slot: 0,
+        attempts: 0,
+        state: OrderState::Armed,
+        detail: format!(
+            "take profit on the {symbol} {} of {} lots: {ladder}",
+            match side {
+                PositionSide::Long => "long",
+                PositionSide::Short => "short",
+            },
+            position.unsigned_abs()
+        ),
+    }))
+}
+
+impl ScaleOutMachine {
+    fn read(&mut self, ctx: &Ctx<'_>) -> Vec<Intent> {
+        let Some(&mark) = ctx.marks.get(&self.symbol) else {
+            return Vec::new();
+        };
+        let position = ctx.positions.get(&self.symbol).copied().unwrap_or(0);
+        let Some(steps) = self.engine.on_position(&self.id, self.read_slot, position) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for s in steps {
+            match s {
+                Step::Close {
+                    base_lots,
+                    client_order_id,
+                    ..
+                } => {
+                    out.push(Intent::Step {
+                        step: "close",
+                        detail: format!(
+                            "{base_lots} of {} lots reduce-only at mark {}",
+                            ctx.open(&self.symbol, self.side),
+                            ctx.price(&self.symbol, mark)
+                        ),
+                    });
+                    out.push(Intent::Tx(Tx::Close {
+                        symbol: self.symbol.clone(),
+                        side: self.side,
+                        base_lots,
+                        mark,
+                        client_order_id,
+                    }));
+                }
+                Step::Taken { levels_left, .. } => {
+                    self.attempts = 0;
+                    let lots = ctx.open(&self.symbol, self.side);
+                    if levels_left == 0 {
+                        self.state = OrderState::Done;
+                        self.detail =
+                            format!("done: every level taken; {lots} {} lots left", self.symbol);
+                    } else {
+                        self.detail = format!(
+                            "level taken; {levels_left} level(s) left; {lots} {} lots open",
+                            self.symbol
+                        );
+                    }
+                    out.push(Intent::Step {
+                        step: if levels_left == 0 { "done" } else { "taken" },
+                        detail: self.detail.clone(),
+                    });
+                }
+                Step::Flat { .. } => {
+                    self.state = OrderState::Done;
+                    self.detail = format!(
+                        "the {} position is flat or flipped: the rest of the ladder is cancelled",
+                        self.symbol
+                    );
+                    out.push(Intent::Step {
+                        step: "flat",
+                        detail: self.detail.clone(),
+                    });
+                }
+                Step::Fired { .. } => {}
+            }
+        }
+        out
+    }
+
+    /// Legs for the levels not yet fired, nearest-first; a zero-lot chunk gets none.
+    fn legs(&self) -> (Vec<usize>, Vec<(u64, u64)>) {
+        self.engine
+            .unfired(&self.id)
+            .into_iter()
+            .filter(|&(_, _, lots)| lots > 0)
+            .map(|(k, _, lots)| (k, (self.triggers[k], lots)))
+            .unzip()
+    }
+}
+
+impl Machine for ScaleOutMachine {
+    fn on_mark(&mut self, ctx: &Ctx<'_>, tick: &MarkTick, _: u64) -> Vec<Intent> {
+        if tick.symbol != self.symbol || self.state.is_terminal() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let mut read_now = false;
+        for (_, s) in self.engine.on_mark(self.asset, tick.slot, tick.mark_price) {
+            let Step::Fired {
+                slot,
+                level,
+                mark_usd,
+                level_usd,
+                chunk_lots,
+                client_order_id,
+            } = s
+            else {
+                continue;
+            };
+            self.read_slot = self.read_slot.max(slot);
+            self.state = OrderState::Fired;
+            self.detail = format!(
+                "level {} at {level_usd} fired: {chunk_lots} lots owed",
+                level + 1
+            );
+            out.push(Intent::Step {
+                step: "fired",
+                detail: format!(
+                    "{} {mark_usd} reached level {} at {level_usd}: {chunk_lots} lots owed · client order id {client_order_id:#034x}",
+                    self.symbol,
+                    level + 1
+                ),
+            });
+            let has_leg = matches!(&self.native, Native::Placed(k) | Native::Placing(k) if k.contains(&level));
+            if has_leg {
+                let due = slot + DEFAULT_BACKSTOP_SLOTS;
+                self.engine
+                    .keeper_fills(&self.id, ctx.open(&self.symbol, self.side), due);
+                self.backstop_due = Some(due);
+                out.push(Intent::Step {
+                    step: "crossed",
+                    detail: format!(
+                        "Phoenix's keeper fills the native leg for level {} (not simulated); backstop due at slot {due}",
+                        level + 1
+                    ),
+                });
+            } else {
+                read_now = true;
+            }
+        }
+        if read_now {
+            out.extend(self.read(ctx));
+        }
+        if self.native == Native::Unplaced && !self.state.is_terminal() {
+            let (levels, legs) = self.legs();
+            if legs.is_empty() {
+                self.native = Native::Off;
+            } else {
+                out.push(Intent::Step {
+                    step: "place_legs",
+                    detail: legs
+                        .iter()
+                        .map(|&(t, lots)| format!("{lots} lots at {}", ctx.price(&self.symbol, t)))
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                });
+                self.native = Native::Placing(levels);
+                out.push(Intent::Tx(Tx::PlaceTakeProfits {
+                    symbol: self.symbol.clone(),
+                    side: self.side,
+                    legs,
+                }));
+            }
+        }
+        if let Some(due) = self.backstop_due
+            && tick.slot >= due
+        {
+            self.backstop_due = None;
+            self.read_slot = self.read_slot.max(tick.slot);
+            out.push(Intent::Step {
+                step: "backstop",
+                detail: format!(
+                    "{} slots after the crossing: closing what the keeper left, reduce-only",
+                    DEFAULT_BACKSTOP_SLOTS
+                ),
+            });
+            out.extend(self.read(ctx));
+        }
+        out
+    }
+
+    fn on_sim(&mut self, ctx: &Ctx<'_>, tx: &Tx, sim: &SimResult) -> Vec<Intent> {
+        match tx {
+            Tx::PlaceTakeProfits { legs, .. } => {
+                let Native::Placing(levels) = std::mem::replace(&mut self.native, Native::Off)
+                else {
+                    return Vec::new();
+                };
+                if sim.ok {
+                    self.native = Native::Placed(levels);
+                    if self.state == OrderState::Armed {
+                        self.detail = format!(
+                            "{} native take-profit leg(s) on chain; Phoenix's keeper fills each at its level",
+                            legs.len()
+                        );
+                    }
+                    vec![Intent::Step {
+                        step: "placed",
+                        detail: format!("{} native take-profit leg(s) placed", legs.len()),
+                    }]
+                } else {
+                    // A level that crossed while the placement was out has no leg: its lots
+                    // are owed and the next read closes them with an IOC.
+                    self.backstop_due = None;
+                    let mut out = vec![Intent::Step {
+                        step: "legs_refused",
+                        detail: format!(
+                            "the native legs failed in simulation ({}): taking profit with IOCs at each level instead",
+                            sim.error.as_deref().unwrap_or("unknown error")
+                        ),
+                    }];
+                    out.extend(self.read(ctx));
+                    out
+                }
+            }
+            Tx::Close { .. } => {
+                self.attempts += 1;
+                self.engine.close_settled(&self.id, self.read_slot + 1);
+                self.read_slot += 1;
+                let mut out = self.read(ctx);
+                if self.attempts >= CLOSE_TRIES && out.iter().any(|i| matches!(i, Intent::Tx(_))) {
+                    out.retain(|i| {
+                        !matches!(i, Intent::Tx(_) | Intent::Step { step: "close", .. })
+                    });
+                    self.state = OrderState::Error;
+                    self.detail = format!(
+                        "{CLOSE_TRIES} closes didn't take the level's lots; last: {}",
+                        sim.error.as_deref().unwrap_or("no fill")
+                    );
+                    out.push(Intent::Step {
+                        step: "error",
+                        detail: self.detail.clone(),
+                    });
+                }
+                out
+            }
+            Tx::PlaceStop { .. } => Vec::new(),
+        }
+    }
+
+    fn state(&self) -> (OrderState, String) {
+        (self.state, self.detail.clone())
+    }
+}
