@@ -246,7 +246,10 @@ fn cors(access: Arc<Access>) -> CorsLayer {
             origin.to_str().is_ok_and(|o| access.origin_ok(o))
         }))
         .allow_methods([Method::GET, Method::POST, Method::DELETE])
-        .allow_headers([header::CONTENT_TYPE])
+        .allow_headers([
+            header::CONTENT_TYPE,
+            header::HeaderName::from_static(alerts::TOKEN_HEADER),
+        ])
 }
 
 const USAGE: &str =
