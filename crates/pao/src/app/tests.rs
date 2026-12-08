@@ -809,3 +809,29 @@ async fn a_demo_s_simulated_closes_land_in_the_fees_ledger() {
     }
     panic!("no fill reached the ledger within 10 s");
 }
+
+#[tokio::test]
+async fn health_says_which_delegate_signer_is_on() {
+    let (_, body) = call(&app(), "GET", "/api/health", None).await;
+    assert_eq!(body["delegate_signer"], "local");
+
+    let f = crate::privy::fake::Fake::new("app-test", "secret-test");
+    let url = f.spawn().await.unwrap();
+    let dir = std::env::temp_dir().join(format!("pao-app-privy-{}", std::process::id()));
+    let privy = crate::privy::Privy::new(
+        crate::privy::Config::new("app-test".into(), "secret-test".into(), url),
+        &dir,
+    )
+    .unwrap();
+    let app = router(
+        AppState::new(
+            APP_KEY.parse().unwrap(),
+            Access::new([127, 0, 0, 1].into(), 8400, &[PUBLIC.into()]),
+            crate::runtime::testing::spawn_runtime().0,
+        )
+        .with_privy(Some(privy)),
+        std::path::Path::new("/nonexistent"),
+    );
+    let (_, body) = call(&app, "GET", "/api/health", None).await;
+    assert_eq!(body["delegate_signer"], "privy");
+}
