@@ -1,0 +1,10 @@
+builder: ours FcweyJuwZBfkPfvvwu7gGi2LzvebgJZKvCAKnDEWaUA8 (registered, 5 bps)
+  its trader account isn't onboarded (no CAN_DEPOSIT): Flight-wrapped fills that pay the builder fail with Trader(CapabilityDenied)
+trader 4jFc9mvciEyVPYmtRMkvt9x935i7K75uj55GwngHvMAF at slot 479063567: SOL Long 83 base lots
+time exit: close 50% reduce-only at 2026-12-08 16:43:51.116 UTC · client order id 0x7a7095258ed1e4d74605d8854fdd9fe7
+now 2026-12-08 16:43:53.089 UTC: FIRED
+live mark 59.04 at slot 479063572
+CLOSE 41 of 83 lots, limit 58.4496, signed by position authority GQXd1bi9cQzBogjPxXGfc1PMWEDfEBmhwRCoTSDHeW1d (simulated, never sent)
+    sim at slot 479063574: FAILED at instruction 1 TraderCapabilityDenied
+  the close didn't land in simulation; a live engine retries from the next read
+second clock read at 2026-12-08 16:43:54.856 UTC: None (it fires once)
