@@ -70,6 +70,25 @@ pub fn templates() -> Vec<Template> {
             scope: Scope::Account,
             params: json!({ "max_loss_usdc": 100.0 }),
         },
+        Template {
+            id: "liquidation-buffer",
+            name: "Stay clear of liquidation",
+            description: "While the account's margin ratio (collateral over maintenance margin) \
+                          is under 1.5, trim the position 25% at a time, reduce-only. Phoenix \
+                          can liquidate under 1.0.",
+            kind: "liquidation_buffer",
+            scope: Scope::Position,
+            params: json!({ "min_margin_ratio": 1.5, "trim_pct": 25.0 }),
+        },
+        Template {
+            id: "funding-guard",
+            name: "Cut expensive funding",
+            description: "If the position pays more than 1 bp (0.01%) an hour in funding for an \
+                          hour straight, close half of it, reduce-only.",
+            kind: "funding_guard",
+            scope: Scope::Position,
+            params: json!({ "max_funding_bps_per_hour": 1.0, "sustain_minutes": 60.0, "close_pct": 50.0 }),
+        },
     ]
 }
 
@@ -84,6 +103,8 @@ mod tests {
             "breakeven" => &["trigger_profit_pct"],
             "trailing" => &["trail_bps"],
             "drawdown_guard" => &["max_loss_usdc"],
+            "liquidation_buffer" => &["min_margin_ratio", "trim_pct"],
+            "funding_guard" => &["max_funding_bps_per_hour", "sustain_minutes", "close_pct"],
             other => panic!("template uses a kind with no contract here: {other}"),
         }
     }
