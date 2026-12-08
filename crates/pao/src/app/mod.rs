@@ -26,6 +26,7 @@ use futures::Stream;
 use serde::Deserialize;
 use serde_json::json;
 use solana_pubkey::Pubkey;
+use tokio::sync::broadcast;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::services::ServeDir;
@@ -70,6 +71,42 @@ pub struct AppState {
     limiter: Arc<limit::Limiter>,
     demos: Arc<limit::Slots>,
     streams: Arc<limit::Slots>,
+    /// The runtime's events by who they are about, for alerts.
+    events: broadcast::Sender<(Topic, Event)>,
+}
+
+/// Who an event is about: a live trader, or a demo session.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Topic {
+    Trader(String),
+    Session(String),
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+/// Re-publishes the runtime's events by topic. Marks belong to every trader (no topic) and
+/// are left out: alerts don't use them.
+async fn bridge(
+    mut rx: broadcast::Receiver<crate::runtime::Published>,
+    out: broadcast::Sender<(Topic, Event)>,
+) {
+    loop {
+        let p = match rx.recv().await {
+            Ok(p) => p,
+            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+            Err(broadcast::error::RecvError::Closed) => return,
+        };
+        let topic = match (p.session, p.trader) {
+            (Some(s), _) => Topic::Session(s),
+            (None, Some(t)) => Topic::Trader(t),
+            (None, None) => continue,
+        };
+        let _ = out.send((topic, p.event));
+    }
 }
 
 /// Who may call: the `Host` values this server answers to (anything else is DNS
@@ -132,7 +169,10 @@ struct Inner {
 
 impl AppState {
     /// `runtime` holds and runs the orders and demos.
+    /// Starts the alerts bridge on the current tokio runtime.
     pub fn new(app_key: Pubkey, access: Access, runtime: crate::runtime::Runtime) -> Self {
+        let events = broadcast::channel(1024).0;
+        tokio::spawn(bridge(runtime.published(), events.clone()));
         Self {
             inner: Arc::default(),
             runtime,
@@ -141,6 +181,7 @@ impl AppState {
             limiter: Arc::default(),
             demos: limit::Slots::new(MAX_DEMOS_PER_CLIENT, MAX_DEMOS),
             streams: limit::Slots::new(MAX_STREAMS_PER_CLIENT, MAX_STREAMS),
+            events,
         }
     }
 }
