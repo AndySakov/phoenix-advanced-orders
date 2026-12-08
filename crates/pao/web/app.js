@@ -567,20 +567,13 @@ function traderView(traderAddr, sessionId) {
           continue;
         }
         if (v.err) { say("bad", `The transaction failed on chain: ${typeof v.err === "string" ? v.err : JSON.stringify(v.err)}`); return; }
-        const l = landed();
-        if (l && v.confirmation) {
-          l.replaceChildren(h("table.kv",
-            h("tr", h("th", "Confirmation"), h("td", v.confirmation)),
-                        h("tr", h("th", "Left your wallet"), h("td.mono", sol(v.lamports_out))),
-            h("tr", h("th", "Who can trade now"), h("td", v.position_authority ? addr(v.position_authority) : "–")),
-            (v.warnings || []).length ? h("tr", h("th", "Beyond what was reviewed"), h("td.bad", v.warnings.map((w) => h("div", w)))) : null,
-          ));
-        }
         if (v.done) {
           await loadTrader();
-          say("ok", want ? "Done: Ratchet can now place and move stops on this account. It can't withdraw." : "Done: trading is off. Only your wallet can trade this account.");
+          els.review.replaceChildren(landedPanel(v, sig, want, reviewedOut, () => els.review.replaceChildren()));
           return;
         }
+        const l = landed();
+        if (l && v.confirmation && (v.warnings || []).length) l.replaceChildren(landedExtras(v, reviewedOut));
         if (v.confirmation) say("muted", "Confirmed. Waiting for the account to show it...");
         continue;
       }
@@ -1226,6 +1219,42 @@ function privyLines(p) {
   ];
 }
 function short(a) { return a && a.length > 12 ? `${a.slice(0, 4)}…${a.slice(-4)}` : a; }
+// Wallets add a priority fee and their own guard; those are expected. Anything else is not.
+function landedExtras(v, reviewedOut) {
+  const added = [], odd = [];
+  let fee = false;
+  for (const w of v.warnings || []) {
+    if (/ComputeBudget/.test(w)) added.push("a priority fee");
+    else if (/Lighthouse/.test(w)) added.push("its own safety check");
+    else if (/lamports left the wallet/.test(w)) fee = true;
+    else if (/also called (\w+)/.test(w)) odd.push(`Your wallet also ran a program this review didn't include (${/also called (\w+)/.exec(w)[1]}). Check it on Solscan.`);
+    else if (/wasn't paid by/.test(w)) odd.push("The transaction was paid by a different wallet than the one connected.");
+    else odd.push(plain(w));
+  }
+  const extra = v.lamports_out != null && reviewedOut != null && v.lamports_out > reviewedOut ? v.lamports_out - reviewedOut : null;
+  if (fee && !added.length && !odd.length) added.push("fees");
+  if (odd.length && extra != null) odd.push(`${sol(extra)} more left your wallet than this review showed.`);
+  const known = added.length
+    ? h("p.small.muted", `Your wallet added ${added.join(" and ")}${extra != null && !odd.length ? ` (${sol(extra)})` : ""}. That's normal.`)
+    : null;
+  return h("div", known, odd.map((o) => h("p.bad", o)));
+}
+
+function landedPanel(v, sig, want, reviewedOut, onClose) {
+  const odd = (v.warnings || []).some((w) => !/ComputeBudget|Lighthouse|lamports left the wallet/.test(w));
+  return h("section.panel.review.landed-ok",
+    h("div.panelhead", h("h2.ok", want ? "Trading enabled" : "Trading turned off"),
+      h("button.plate.plate-sm.plate-line", { type: "button", onclick: onClose }, "Close")),
+    h("p", want ? "Ratchet can place and move stops on this account. It can't withdraw." : "Only your wallet can trade this account now."),
+    h("table.kv",
+      want && v.position_authority ? h("tr", h("th", "Trading wallet"), h("td", addr(v.position_authority))) : null,
+      v.lamports_out != null ? h("tr", h("th", "Left your wallet"), h("td", `${sol(v.lamports_out)} in total${odd ? "" : ", all of it fees"}`)) : null,
+    ),
+    landedExtras(v, reviewedOut),
+    h("a", { href: `https://solscan.io/tx/${sig}`, target: "_blank", rel: "noopener noreferrer", title: sig }, "View on Solscan"),
+  );
+}
+
 function reviewPanel(r, which, trader, { onRebuild, onClose, onSent }) {
   const sim = r.simulation || {};
   const failed = (r.checks || []).filter((c) => !c.ok);
@@ -1252,6 +1281,7 @@ function reviewPanel(r, which, trader, { onRebuild, onClose, onSent }) {
     sign.disabled = true;
     try {
       const sig = await W.signAndSend(S.session, r.tx_base64);
+      sign.closest(".review")?.querySelectorAll(":scope > table.kv, :scope > details, :scope > .row, :scope > p.small.muted").forEach((e) => { e.hidden = true; });
       status.replaceChildren(h("p", "Sent by your wallet. ", h("a", { href: `https://solscan.io/tx/${sig}`, target: "_blank", rel: "noopener noreferrer", title: sig }, "View on Solscan")),
         h("p.sigstatus.muted", "Waiting for confirmation..."), h("div.landed"));
       onSent(sig);

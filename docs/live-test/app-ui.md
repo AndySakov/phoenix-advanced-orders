@@ -92,3 +92,9 @@ At https://ratchet-app.teminife.com, Watch trader PFaQCgKcY7Zq46Svam4GPveopudgUU
 2. A market with no traders reads "No traders with an open LINK position right now…". A failed scan shows Retry for that market only.
 3. Watch a BTC trader (e.g. 134fCUtQ6MTvFYgnXwWoGS4zBBrzc44Sa7my2yzw7yuQ): summary strip filled, positions row in BTC, chart titled for BTC, ticket previews quote the BTC mark, Alerts → New alert offers BTC with the BTC mark prefilled.
 4. Back to the start page: the BTC chip is still pressed.
+
+## After Enable trading is sent
+1. Owner wallet, Enable trading, sign. While waiting, the Sign button, checks and wallet note are hidden; only "Sent by your wallet. View on Solscan" and the waiting line show.
+2. Once it lands the review becomes one block: green "Trading enabled", "Ratchet can place and move stops on this account. It can't withdraw.", Trading wallet (e.g. DfpX…huHP), "Left your wallet 0.000047 SOL in total, all of it fees", and View on Solscan.
+3. If the wallet added a priority fee or its guard, one muted line: "Your wallet added a priority fee and its own safety check (0.000042 SOL). That's normal."
+4. Red only for the unexpected: a program the review didn't include, a different payer, or extra SOL alongside one of those.
