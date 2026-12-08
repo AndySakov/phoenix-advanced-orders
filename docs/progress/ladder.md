@@ -22,4 +22,5 @@
   sized take-profit legs on a real position and decide.
 
 ## Next
+- `shadow scale-out` over a recording with a saved run in `data/shadow/`.
 - Wire `scale_out` into the runtime and `POST /api/orders` once the runtime merges.
