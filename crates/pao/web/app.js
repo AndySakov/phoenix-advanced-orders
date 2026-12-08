@@ -62,13 +62,13 @@ async function loadHealth() {
     S.health = await api.health();
     const hb = S.health;
     const stubs = hb.stubs || [];
-    $("#health").replaceChildren(
+    $("#health").replaceChildren(...[
       API_REFUSED ? h("span.bad", `Ignored ?api=${API_REFUSED}: this page only talks to its own server, one on this machine, or Ratchet's hosts. `) : null,
       h("span", `Server ${MOCK ? "(mock)" : BASE || location.host}: ${hb.mode} mode. `),
       h("span", "App key "), addr(hb.app_key), h("span", ". Builder "), addr(hb.builder),
       h("span", hb.builder_onboarded ? ", onboarded." : ", registered at 5 bps but not onboarded by Phoenix yet, so it can't collect fees."),
       stubs.length ? h("span.stubnote", ` Placeholder data from: ${stubs.join(", ")}.`) : null,
-    );
+    ].filter(Boolean));
   } catch (e) {
     S.health = null;
     $("#health").replaceChildren(h("span.bad", `Server unreachable: ${e.message}. `),
@@ -517,7 +517,7 @@ function describeParams(o) {
     case "trailing": return `${fmt.pct(p.trail_bps)} behind the best mark`;
     case "cross": return `${p.ref_symbol} ${p.direction} ${fmt.price(p.level)}: ${p.action?.close_pct != null ? `close ${p.action.close_pct}%` : `stop at ${fmt.price(p.action?.stop_price)}`}`;
     case "bracket": return `trail ${fmt.pct(p.trail_bps)}, take profit ${fmt.price(p.take_profit_price)}`;
-    case "time_exit": return `close ${p.close_pct ?? 100}% at ${new Date(p.at_unix_ms).toLocaleString()}`;
+    case "time_exit": return `close ${p.close_pct ?? 100}% at ${new Date(p.at_unix_ms).toLocaleString([], { weekday: "short", hour: "2-digit", minute: "2-digit" })}`;
     case "drawdown_guard": return `close all at a ${fmt.usd(p.max_loss_usdc)} USDC loss`;
     default: return "";
   }
@@ -584,7 +584,7 @@ function ticket(V, { onArmed, isReplay }) {
         const ref = others[0];
         f = [sel("ref_symbol", "When market", others.map((o) => [o, o]), ref),
           sel("direction", "Goes", [["below", "below"], ["above", "above"]], long ? "below" : "above"),
-          num("level", "Level", m ? nice((mark(ref) ?? 0) * (long ? 0.99 : 1.01)) : "", { min: 0 }),
+          num("level", "Level", mark(ref) ? nice(mark(ref) * (long ? 0.99 : 1.01)) : "", { min: 0 }),
           sel("action", "Then", [["close", "close a share of the position"], ["stop", "place a native stop"]], "close"),
           num("close_pct", "Close (%)", 50, { min: 1, max: 100, step: 1 }),
           num("stop_price", "Stop price", m ? nice(m * (long ? 0.98 : 1.02)) : "", { min: 0 })];
@@ -626,7 +626,7 @@ function ticket(V, { onArmed, isReplay }) {
       }
       case "cross": {
         const level = n("level");
-        if (!(level > 0)) return { error: "Set a level above zero." };
+        if (!(level > 0)) return { error: mark(v("ref_symbol")) == null ? `Set a level: ${v("ref_symbol")} has no mark yet, so there's no default.` : "Set a level above zero." };
         const action = v("action") === "close" ? { close_pct: Math.round(n("close_pct")) } : { stop_price: n("stop_price") };
         if (action.close_pct != null && !(action.close_pct >= 1 && action.close_pct <= 100)) return { error: "Close 1 to 100%." };
         if (action.stop_price != null && !(action.stop_price > 0)) return { error: "Set a stop price above zero." };
