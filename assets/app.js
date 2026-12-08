@@ -175,10 +175,7 @@
       cursor = tape.length - 1;
       if (scrub) scrub.max = tape.length - 1;
       size();
-      play.addEventListener("click", () => {
-        if (reduceMotion && !playing) { cursor = tape.length - 1; render(); }
-        setPlaying(!playing);
-      });
+      play.addEventListener("click", () => setPlaying(!playing));
       if (scrub) scrub.addEventListener("input", () => { if (playing) setPlaying(false); seek(Number(scrub.value)); });
       let dragging = false;
       const fromPointer = (e) => {
@@ -253,14 +250,14 @@
       fee += 0.0005 * (c.lots / 100) * (price / 100) * (1 - PHOENIX_FEE_RATE);
     });
     f.fee.textContent = "$" + usd(fee, 3);
-    f.feeNote.textContent = real ? "simulated against mainnet" : "estimated in your browser";
+    f.feeNote.textContent = real ? "from the real run" : "estimate";
   }
   const tryBoard = Board($("#try-board"), trySettings, tryRender);
   function changed() {
     f.trailOut.textContent = (f.trail.value / 100).toFixed(2) + "%";
     preset = matchPreset(trySettings());
     f.mode.textContent = preset
-      ? "These settings match a real run: every step was built and simulated against mainnet on a real trader's position."
+      ? "These settings match a real run on a real trader's position."
       : "Your settings replay in your browser with the engine's exact rules. The real runs are 0.80% trail on its own, or BTC ≤ 45,700 closing half.";
     f.reset.hidden = preset === "trail";
     tryBoard.recompute();
