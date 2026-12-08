@@ -42,3 +42,8 @@ Open http://127.0.0.1:8400/. For invented data without the server: `python3 -m h
 - Ticket "Scale out": up to four levels of price and %. The sentence lists them in the order they'd fill, says each becomes a native take-profit leg with a reduce-only close for what the keeper leaves, and names any level the mark has already passed.
 - Failures: no level filled, two levels at one price, or more than 100% in total each show their own message and disable Arm; anything the server still refuses shows its text.
 
+
+## Cancel after a server restart
+1. http://127.0.0.1:8400/, watch trader PFaQCgKcY7Zq46Svam4GPveopudgUUD8cTvTXjjpibG, arm a Trailing stop.
+2. Restart `pao app`. The stream reads "reconnecting..." then "streaming", and the Orders table reloads: the order the server forgot is gone.
+3. Failure case: if a Cancel is refused (for example the order is already gone), a toast reads "Couldn't cancel: …", the button works again and the table shows what the server has.
