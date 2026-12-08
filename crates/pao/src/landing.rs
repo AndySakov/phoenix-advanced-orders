@@ -339,6 +339,11 @@ fn check_signed(
     Ok(signed.signatures[0])
 }
 
+/// Reads wire bytes (legacy or v0, signed or with zeroed slots) back into a transaction.
+pub fn from_wire(bytes: &[u8]) -> anyhow::Result<VersionedTransaction> {
+    wincode::deserialize_exact(bytes).map_err(|e| anyhow::anyhow!("not a transaction: {e}"))
+}
+
 /// The transaction's wire bytes.
 pub fn wire(tx: &VersionedTransaction) -> Vec<u8> {
     let mut out = Vec::new();

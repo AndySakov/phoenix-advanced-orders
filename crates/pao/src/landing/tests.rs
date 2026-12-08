@@ -781,3 +781,80 @@ fn landing_with_the_http_client_can_be_spawned() {
         land(&Rpc::new("http://127.0.0.1:9/"), &signer, build).await
     });
 }
+
+#[test]
+fn from_wire_reads_back_what_live_mode_builds() {
+    let unsigned = crate::executor::unsigned_transaction(
+        &[Instruction::new_with_bytes(
+            PROGRAM,
+            &[9],
+            vec![AccountMeta::new(PAYER, true)],
+        )],
+        PAYER,
+    );
+    let tx = from_wire(&unsigned).unwrap();
+    assert_eq!(tx.signatures, vec![Signature::default()]);
+    assert_eq!(wire(&tx), unsigned);
+    let mut signed = tx.clone();
+    signed.signatures = vec![Signature::from([5; 64])];
+    assert_eq!(from_wire(&wire(&signed)).unwrap(), signed);
+    assert!(from_wire(&unsigned[..unsigned.len() - 1]).is_err());
+    let mut trailing = unsigned.clone();
+    trailing.push(0);
+    assert!(from_wire(&trailing).is_err());
+}
+
+/// Read-only calls against a real RPC (`RPC`, or public mainnet). Sends nothing. Run with
+/// `PAO_MAINNET_SMOKE=1 cargo test -p pao --lib landing::tests::mainnet_smoke -- --ignored --nocapture`.
+#[tokio::test]
+#[ignore = "reads mainnet; set PAO_MAINNET_SMOKE=1"]
+async fn mainnet_smoke() {
+    if std::env::var("PAO_MAINNET_SMOKE").as_deref() != Ok("1") {
+        eprintln!("PAO_MAINNET_SMOKE is not 1: skipped");
+        return;
+    }
+    crate::init_tls();
+    let rpc = Rpc::from_env();
+
+    let (blockhash, last_valid) = rpc.latest_blockhash().await.unwrap();
+    let height = rpc.block_height().await.unwrap();
+    eprintln!("blockhash {blockhash}, valid to {last_valid}, finalized height {height}");
+    assert_ne!(blockhash, Hash::default());
+    assert!(last_valid > height && last_valid - height < 400);
+
+    // Phoenix's global configuration: written by every Phoenix trade.
+    let phoenix: Pubkey = "2zskx2iyCvb6Stg7RBZkt1f6MrF4dpYtMG3yMvKwqtUZ"
+        .parse()
+        .unwrap();
+    let tx = build(blockhash);
+    let fees = rpc.recent_fees(&[phoenix]).await.unwrap();
+    let nonzero = fees.iter().filter(|f| **f > 0).count();
+    eprintln!("{} slots of fees on Phoenix, {nonzero} nonzero", fees.len());
+    assert!(!fees.is_empty());
+    let price = cap_price(pick_price(&fees), compute_limit(&tx.message));
+    eprintln!("price {price} micro-lamports/CU, for 200k CU");
+    assert!(price * 200_000 <= MAX_PRIORITY_FEE_LAMPORTS * 1_000_000);
+
+    let recent = rpc
+        .call(
+            "getSignaturesForAddress",
+            json!([COMPUTE_BUDGET.to_string(), {"limit": 1, "commitment": "finalized"}]),
+        )
+        .await
+        .unwrap();
+    let signature: Signature = recent[0]["signature"].as_str().unwrap().parse().unwrap();
+    let s = rpc
+        .signature_status(&signature, true)
+        .await
+        .unwrap()
+        .unwrap();
+    eprintln!("{signature}: {s:?}");
+    assert_ne!(s.confirmation, Confirmation::Processed);
+    assert!(s.slot > 0);
+    let landed = landed(&signature, &s).unwrap();
+    assert_eq!(landed.signature, signature.to_string());
+
+    let never = Signature::from([7; 64]);
+    assert_eq!(rpc.signature_status(&never, false).await.unwrap(), None);
+    assert_eq!(rpc.signature_status(&never, true).await.unwrap(), None);
+}
