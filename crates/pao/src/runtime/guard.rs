@@ -16,7 +16,7 @@ const GUARD_CLOSE_TRIES: u32 = 3;
 
 pub(crate) struct GuardMachine {
     guard: DrawdownGuard,
-    /// Base lots and virtual quote lots per symbol when armed, for the entry price.
+    /// Base lots and virtual quote lots per symbol from one account read, for the entry price.
     entries: BTreeMap<String, (i64, i64)>,
     /// Symbol and tick size by asset id, and asset id by symbol.
     markets: BTreeMap<u64, (String, u64)>,
@@ -55,11 +55,7 @@ pub(crate) fn build(
             asset.insert(symbol.clone(), u64::from(m.asset_id));
         }
     }
-    let entries = trader
-        .entries
-        .iter()
-        .filter_map(|(s, vq)| Some((s.clone(), (*trader.positions.get(s)?, *vq))))
-        .collect();
+    let entries = trader.entries.clone();
     let open = trader.positions.values().filter(|l| **l != 0).count();
     Ok(Box::new(GuardMachine {
         guard,
