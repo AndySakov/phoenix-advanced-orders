@@ -46,7 +46,7 @@
 
   <div class="board" id="board" aria-labelledby="board-title">
     <div class="board-head">
-      <h2 id="board-title" class="board-title">SOL long, 18.11 SOL, your own stop at 55.80</h2>
+      <div><h2 id="board-title" class="board-title">SOL long, 18.11 SOL, your own stop at 55.80</h2><p class="prov">Phoenix's recorded SOL and BTC marks, 5 December 2026, 10 minutes</p></div>
       <p class="stamp" id="stamp" aria-live="polite">Real run, simulated against mainnet</p>
     </div>
 
@@ -157,11 +157,11 @@
         <tr><th scope="col"></th><th scope="col">Phoenix TP/SL</th><th scope="col">Watching the screen</th><th scope="col" class="us">Phoenix Advanced Orders</th></tr>
       </thead>
       <tbody>
-        <tr><th scope="row">Stop follows the price up</th><td>No, a fixed trigger</td><td>If you're awake</td><td class="us">Yes, ratchets the native stop</td></tr>
-        <tr><th scope="row">Acts on another market's price</th><td>No, its own market only</td><td>If you're watching both</td><td class="us">Yes, fires once</td></tr>
-        <tr><th scope="row">If our engine stops</th><td>n/a</td><td>n/a</td><td class="us">Last native stop stays live; Phoenix's keeper executes it</td></tr>
-        <tr><th scope="row">Can the signing key withdraw?</th><td>You sign</td><td>You sign</td><td class="us">No: IncorrectAuthority, on five real traders</td></tr>
-        <tr><th scope="row">Cost</th><td>Phoenix's fee</td><td>Phoenix's fee</td><td class="us">Phoenix's fee plus 5 bps builder fee</td></tr>
+        <tr><th scope="row">Stop follows the price up</th><td data-label="Phoenix TP/SL">No, a fixed trigger</td><td data-label="Watching the screen">If you're awake</td><td class="us" data-label="Phoenix Advanced Orders">Yes, ratchets the native stop</td></tr>
+        <tr><th scope="row">Acts on another market's price</th><td data-label="Phoenix TP/SL">No, its own market only</td><td data-label="Watching the screen">If you're watching both</td><td class="us" data-label="Phoenix Advanced Orders">Yes, fires once</td></tr>
+        <tr><th scope="row">If our engine stops</th><td data-label="Phoenix TP/SL">n/a</td><td data-label="Watching the screen">n/a</td><td class="us" data-label="Phoenix Advanced Orders">Last native stop stays live; Phoenix's keeper executes it</td></tr>
+        <tr><th scope="row">Can the signing key withdraw?</th><td data-label="Phoenix TP/SL">You sign</td><td data-label="Watching the screen">You sign</td><td class="us" data-label="Phoenix Advanced Orders">No: IncorrectAuthority, on five real traders</td></tr>
+        <tr><th scope="row">Cost</th><td data-label="Phoenix TP/SL">Phoenix's fee</td><td data-label="Watching the screen">Phoenix's fee</td><td class="us" data-label="Phoenix Advanced Orders">Phoenix's fee plus 5 bps builder fee</td></tr>
       </tbody>
     </table>
   </div>
@@ -177,11 +177,11 @@
       <caption><code>WithdrawFunds</code>, simulated against mainnet on five delegated traders</caption>
       <thead><tr><th scope="col">Trader</th><th scope="col">Delegate signs, to its own account</th><th scope="col">Delegate signs, to the owner's account</th><th scope="col">Owner signs (control)</th></tr></thead>
       <tbody>
-        <tr><th scope="row"><code>Bhbopn…</code></th><td class="no">IncorrectAuthority</td><td class="no">IncorrectAuthority</td><td class="yes">ok</td></tr>
-        <tr><th scope="row"><code>78uctj…</code></th><td class="no">IncorrectAuthority</td><td class="no">IncorrectAuthority</td><td class="yes">ok</td></tr>
-        <tr><th scope="row"><code>GaGxr2…</code> isolated</th><td class="no">IncorrectAuthority</td><td class="no">IncorrectAuthority</td><td class="yes">ok</td></tr>
-        <tr><th scope="row"><code>56Hy5d…</code> isolated</th><td class="no">IncorrectAuthority</td><td class="no">IncorrectAuthority</td><td class="yes">ok</td></tr>
-        <tr><th scope="row"><code>EqnDH7…</code></th><td class="no">IncorrectAuthority</td><td class="no">IncorrectAuthority</td><td>no free collateral</td></tr>
+        <tr><th scope="row"><code>Bhbopn…</code></th><td class="no" data-label="Delegate signs, to its own account">IncorrectAuthority</td><td class="no" data-label="Delegate signs, to the owner's account">IncorrectAuthority</td><td class="yes" data-label="Owner signs (control)">ok</td></tr>
+        <tr><th scope="row"><code>78uctj…</code></th><td class="no" data-label="Delegate signs, to its own account">IncorrectAuthority</td><td class="no" data-label="Delegate signs, to the owner's account">IncorrectAuthority</td><td class="yes" data-label="Owner signs (control)">ok</td></tr>
+        <tr><th scope="row"><code>GaGxr2…</code> isolated</th><td class="no" data-label="Delegate signs, to its own account">IncorrectAuthority</td><td class="no" data-label="Delegate signs, to the owner's account">IncorrectAuthority</td><td class="yes" data-label="Owner signs (control)">ok</td></tr>
+        <tr><th scope="row"><code>56Hy5d…</code> isolated</th><td class="no" data-label="Delegate signs, to its own account">IncorrectAuthority</td><td class="no" data-label="Delegate signs, to the owner's account">IncorrectAuthority</td><td class="yes" data-label="Owner signs (control)">ok</td></tr>
+        <tr><th scope="row"><code>EqnDH7…</code></th><td class="no" data-label="Delegate signs, to its own account">IncorrectAuthority</td><td class="no" data-label="Delegate signs, to the owner's account">IncorrectAuthority</td><td data-label="Owner signs (control)">no free collateral</td></tr>
       </tbody>
     </table>
   </div>
@@ -216,12 +216,15 @@
       <p>Phoenix does not dedupe orders by <code>client_order_id</code>. The same 905-lot close, sent twice in one transaction, filled twice and left 1 lot of a 1,811-lot long. So each close waits for the last to settle.</p>
     </article>
   </div>
-  <dl class="tx">
-    <div><dt>Flight-wrapped ratchet, cancel and place</dt><dd>47,298 CU</dd><dd>935 of 1,232 bytes</dd></div>
-    <div><dt>Reduce-only close, 905 of 1,811 lots</dt><dd>191,059 CU</dd><dd>builder fee paid in the same transaction</dd></div>
-    <div><dt>The same close twice, no guard</dt><dd>373,212 CU</dd><dd>filled twice</dd></div>
-  </dl>
-  <p class="tx-note">From the saved simulations of trader <code>EZZeco…</code>, 5 December 2026.</p>
+  <div class="tx">
+    <h3>What the transactions cost</h3>
+    <dl>
+      <div><dt>Flight-wrapped ratchet, cancel and place</dt><dd class="n">47,298 CU</dd><dd>935 of 1,232 bytes</dd></div>
+      <div><dt>Reduce-only close, 905 of 1,811 lots</dt><dd class="n">191,059 CU</dd><dd>Builder fee paid in the same transaction</dd></div>
+      <div><dt>The same close twice, no guard</dt><dd class="n">373,212 CU</dd><dd>Filled twice</dd></div>
+    </dl>
+    <p class="tx-note">Compute units from the saved simulations of trader <code>EZZeco…</code>; transaction size from the README.</p>
+  </div>
 </section>
 
 <section class="why" aria-labelledby="why-title">
@@ -230,8 +233,8 @@
     <li><b>Native stops with a keeper.</b> Phoenix executes position stops itself, so the engine only has to move one, and a crash leaves it in place.</li>
     <li><b>Delegated position authority.</b> <code>DelegateTrader</code> gives a key the right to trade and not to withdraw, enforced by the program.</li>
     <li><b>Builder codes in the order.</b> Flight pays the builder inside the same transaction as a market fill.</li>
-    <li><b>Fast slots.</b> Measured at 215 ms a slot on 5 December, so the 25-slot ratchet limit is about five seconds.</li>
-    <li><b>Simulate before you send.</b> <code>simulateTransaction</code> runs the exact bytes against the live accounts and book. That is how every claim on this page was checked.</li>
+    <li><b>Fast slots.</b> The tape on this page covers 2,786 slots in 598 seconds, about 215 ms a slot, so the 25-slot ratchet limit is about five seconds.</li>
+    <li><b>Simulate before you send.</b> <code>simulateTransaction</code> runs the exact bytes against the live accounts and book. That is how every transaction figure on this page was checked.</li>
   </ul>
 </section>
 
@@ -252,9 +255,9 @@
       <p class="formula"><code>floor(0.0005 × (1,042,411,600 − 328,360))</code>: 5 bps of proceeds after Phoenix's fee.</p>
     </div>
     <div class="calc">
-      <h3>Estimate</h3>
+      <h3>Estimate the fee</h3>
       <label class="field"><span>Proceeds closed through the engine, per day</span>
-        <input type="range" id="calc-vol" min="0" max="100" step="1" value="40" aria-describedby="calc-out"></label>
+        <input type="range" id="calc-vol" min="0" max="9" step="1" value="3" aria-describedby="calc-out"></label>
       <p class="calc-out" id="calc-out" aria-live="polite"></p>
       <p class="help">An estimate: 5 bps of proceeds, less Phoenix's fee at the rate in the run beside it. Not a forecast of volume.</p>
     </div>

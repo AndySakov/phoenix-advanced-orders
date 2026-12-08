@@ -269,7 +269,7 @@
     ink: css.getPropertyValue("--ink").trim(), ink2: css.getPropertyValue("--ink-2").trim(),
     red: css.getPropertyValue("--red").trim(), redDeep: css.getPropertyValue("--red-deep").trim(),
     yellow: css.getPropertyValue("--yellow").trim(), yellowDeep: css.getPropertyValue("--yellow-deep").trim(),
-    rule: "#cdd6d0", ghost: "rgba(20,26,25,0.16)", spare: css.getPropertyValue("--spare").trim(),
+    rule: "#c4cec7", ghost: "rgba(20,26,25,0.18)", board: css.getPropertyValue("--board").trim(), spare: css.getPropertyValue("--spare").trim(),
   };
 
   function sizeCanvas() {
@@ -342,9 +342,7 @@
     }
     // panel labels
     ctx.font = "700 12px Archivo, system-ui, sans-serif";
-    ctx.fillStyle = C.ink; ctx.textAlign = "left";
-    ctx.fillText("SOL mark", g.L + 6, g.T + 10);
-    ctx.fillText("BTC mark", g.L + 6, g.btcT + 10);
+
     // divider between tracks
     ctx.strokeStyle = C.ink; ctx.lineWidth = 1.5;
     const dy = g.btcT - 13;
@@ -434,6 +432,13 @@
       tag("stop " + px(crossStep.stop) + " crossed", x, y + 22, C.red, "#fff", g);
     }
 
+    ctx.font = "700 12px Archivo, system-ui, sans-serif";
+    ctx.textAlign = "left";
+    [["SOL mark", g.T + 10], ["BTC mark", g.btcT + 10]].forEach(([t, y]) => {
+      const w = ctx.measureText(t).width + 10;
+      ctx.fillStyle = C.board; ctx.fillRect(g.L + 1, y - 9, w, 18);
+      ctx.fillStyle = C.ink; ctx.fillText(t, g.L + 6, y);
+    });
     // cursor
     const xc = X(cur);
     ctx.strokeStyle = C.ink; ctx.lineWidth = 1.5;
@@ -543,10 +548,11 @@
     else b.textContent = "Select and copy";
   }));
   const vol = $("#calc-vol"), calcOut = $("#calc-out");
+  const VOLS = [10000, 25000, 50000, 100000, 250000, 500000, 1000000, 2500000, 5000000, 10000000];
   function calc() {
-    const v = Math.round(10000 * Math.pow(1000, vol.value / 100) / 1000) * 1000;
+    const v = VOLS[Number(vol.value)];
     const fee = 0.0005 * v * (1 - PHOENIX_FEE_RATE);
-    calcOut.innerHTML = "≈ " + usd(fee) + " USDC a day<small>on " + int(v) + " USDC of proceeds a day, about " + int(Math.round(fee * 365)) + " USDC a year</small>";
+    calcOut.innerHTML = "≈ " + usd(fee) + " USDC a day on " + int(v) + " USDC of proceeds<small>About " + int(Math.round(fee * 365)) + " USDC a year at that rate.</small>";
     vol.setAttribute("aria-valuetext", int(v) + " USDC a day");
   }
   vol.addEventListener("input", calc);
