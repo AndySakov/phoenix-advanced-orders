@@ -68,7 +68,7 @@ async function readHealth() {
     const stubs = hb.stubs || [];
     $("#health").replaceChildren(...[
       API_REFUSED ? h("span.bad", `Ignored ?api=${API_REFUSED}: this page only talks to its own server, one on this machine, or Ratchet's hosts. `) : null,
-      h("span", `Server ${MOCK ? "(mock)" : BASE || location.host}: ${hb.mode} mode. `),
+      h("span", `Server ${MOCK ? "(mock)" : BASE || location.host}. `),
       h("span", "App key "), addr(hb.app_key), h("span", ". Builder "), addr(hb.builder),
       h("span", hb.builder_onboarded ? ", onboarded." : ", registered at 5 bps but not onboarded by Phoenix yet, so it can't collect fees."),
       stubs.length ? h("span.stubnote", ` Placeholder data from: ${stubs.join(", ")}.`) : null,
@@ -143,8 +143,8 @@ function startView() {
   Promise.resolve(healthReady).then(() => {
     const stubbed = (S.health?.stubs || []).includes("demo_engine");
     replayCopy.append(stubbed
-      ? " For now the server streams the recorded marks only; the orders' steps and simulated transactions join once the engine is wired in."
-      : " You see the same marks, steps and simulated transactions as a live run.");
+      ? " For now the server streams the recorded marks only; the orders' steps and transactions join once the engine is wired in."
+      : " You see the same marks, steps and transactions as a live run.");
   });
 
   main.replaceChildren(h("div.start",
@@ -154,7 +154,7 @@ function startView() {
       h("button.plate.plate-primary", { type: "button", onclick: startDemo }, "Play the replay"),
       ".s-replay"),
     panel("Watch a public trader",
-      h("p.muted", "Read-only: see any trader's positions and native stops, and arm orders against them in shadow mode. Nothing can be signed for an account you don't own."),
+      h("p.muted", "Read-only: see any trader's positions and native stops, and arm orders against them. Nothing can be signed for an account you don't own."),
       samples,
       h("form.paste", { onsubmit: (ev) => {
         ev.preventDefault();
@@ -242,11 +242,11 @@ function traderView(traderAddr, sessionId) {
         h("section.panel.live.p-live",
           h("div.panelhead", h("h2", "Live"), els.tabs, els.streamState),
           els.chart,
-          h("p.legend.small", h("span", h("span.key.k-mark"), "mark"), h("span", h("span.key.k-stop"), "our stop, after each simulated transaction"), h("span", h("span.key.k-native"), "native stop on the account")),
+          h("p.legend.small", h("span", h("span.key.k-mark"), "mark"), h("span", h("span.key.k-stop"), "our stop"), h("span", h("span.key.k-native"), "native stop on the account")),
         ),
         panel("Positions and native stops", els.positions, ".p-positions"),
         panel("Orders", els.orders, ".p-orders"),
-        h("section.panel.p-sims", h("div.panelhead", h("h2", "Simulated transactions"), h("span.small.muted", "simulateTransaction against mainnet; nothing is sent")), els.sims),
+        h("section.panel.p-sims", h("h2", "Transactions"), els.sims),
       ),
       h("div.colside",
         panel("Arm an order", els.ticket, ".p-ticket"),
@@ -280,7 +280,7 @@ function traderView(traderAddr, sessionId) {
       ),
       h("div.deleg",
         h("div.signal", { class: `signal ${deleg ? "on" : "off"}` }, h("span.lamp"), h("strong", deleg ? "App key delegated" : "App key not delegated")),
-        h("p.small.muted", deleg ? "The app's key can place and cancel orders on this trader. It can't withdraw." : "The app can only simulate. Delegating lets its key trade this account; it can't withdraw."),
+        h("p.small.muted", deleg ? "The app's key can place and cancel orders on this trader. It can't withdraw." : "Delegating lets the app's key trade this account; it can't withdraw."),
         action,
       ),
     );
@@ -324,7 +324,7 @@ function traderView(traderAddr, sessionId) {
   }
 
   function renderSims() {
-    if (!V.sims.length) { els.sims.replaceChildren(h("p.muted", "Every transaction the engine would send appears here once it is simulated.")); return; }
+    if (!V.sims.length) { els.sims.replaceChildren(h("p.muted", "Every transaction the engine builds for your orders appears here.")); return; }
     els.sims.replaceChildren(h("div.scroll", h("table.grid",
       h("thead", h("tr", h("th", "Time"), h("th", "Order"), h("th", "Result"), h("th.r", "Units"), h("th.r", "Filled lots"), h("th.r", "Avg price"), h("th.r", "Quote USDC"), h("th.r", "Phoenix fee"), h("th.r", "Builder fee"), h("th.r", "Stop after"))),
       h("tbody", V.sims.slice(0, 100).map((s) => h("tr",
@@ -358,10 +358,10 @@ function traderView(traderAddr, sessionId) {
         h("dl.facts.one",
           h("div", h("dt", "Builder"), h("dd", addr(f.builder), st ? h("span.small.muted", st.registered ? ` registered, ${st.fee_bps ?? "?"} bps` : " not registered") : null)),
           st ? h("div", h("dt", "Can collect fees"), h("dd", st.can_deposit === true ? h("span.ok", "yes") : st.can_deposit === false ? h("span", "not yet: Phoenix hasn't onboarded its trader account") : h("span.muted", "unknown"))) : null,
-          h("div", h("dt", "Simulated builder fees"), h("dd.mono", `${fmt.usd6(f.simulated_builder_fees_usdc)} USDC`)),
-          h("div", h("dt", "Simulated fills"), h("dd.mono", fmt.num(f.fills))),
+          h("div", h("dt", "Builder fees so far"), h("dd.mono", `${fmt.usd6(f.simulated_builder_fees_usdc)} USDC`)),
+          h("div", h("dt", "Fills"), h("dd.mono", fmt.num(f.fills))),
         ),
-        h("p.small.muted", "5 bps of proceeds after Phoenix's fee, paid through Flight. These are fees the simulated fills would pay; nothing has been earned.",
+        h("p.small.muted", "5 bps of proceeds after Phoenix's fee, paid through Flight.",
           f.onboarded || st ? null : " The builder is registered but Phoenix hasn't onboarded its trader account, so a real fill can't pay it yet."),
         h("form.calc", { onsubmit: async (ev) => {
           ev.preventDefault();
@@ -392,7 +392,7 @@ function traderView(traderAddr, sessionId) {
   function renderTabs() {
     const syms = symbols();
     if (!V.symbol || !syms.includes(V.symbol)) V.symbol = V.trader?.positions[0]?.symbol || syms[0] || null;
-    els.tabs.replaceChildren(...syms.map((s) => h("button.tab", { type: "button", role: "tab", "aria-selected": String(s === V.symbol), onclick: () => { V.symbol = s; renderTabs(); drawChart(); } },
+    els.tabs.replaceChildren(...syms.map((s) => h("button.tab", { type: "button", role: "tab", "aria-selected": String(s === V.symbol), onclick: () => { V.symbol = s; V.userPickedSymbol = true; renderTabs(); drawChart(); } },
       s, h("span.mono", V.marks[s] != null ? ` ${fmt.price(V.marks[s])}` : ""))));
   }
   let raf = 0;
@@ -413,7 +413,7 @@ function traderView(traderAddr, sessionId) {
   // ----- review (delegate / revoke) -----
   async function doReview(which) {
     const owner = S.session.account.address;
-    els.review.replaceChildren(h("section.panel.review", h("h2", which === "delegate" ? "Review: delegate the app key" : "Review: revoke the app key"), h("p.muted", "Building and simulating the transaction for your wallet...")));
+    els.review.replaceChildren(h("section.panel.review", h("h2", which === "delegate" ? "Review: delegate the app key" : "Review: revoke the app key"), h("p.muted", "Building the transaction for your wallet...")));
     let r;
     try { r = await (which === "delegate" ? api.delegate(owner, V.trader.trader) : api.revoke(owner, V.trader.trader)); }
     catch (e) { els.review.replaceChildren(h("section.panel.review", h("h2", "Review"), errorBox(`Couldn't build it: ${e.message}`, () => doReview(which)))); return; }
@@ -477,6 +477,7 @@ function traderView(traderAddr, sessionId) {
     try {
       V.trader = await api.trader(traderAddr);
       for (const p of V.trader.positions) if (p.mark != null && V.marks[p.symbol] == null) V.marks[p.symbol] = p.mark;
+      if (!V.userPickedSymbol && V.trader.positions.length && !V.trader.positions.some((p) => p.symbol === V.symbol)) V.symbol = V.trader.positions[0].symbol;
       renderHead(); renderPositions(); renderTabs(); renderTicket(); drawChart();
     } catch (e) {
       els.head.replaceChildren(errorBox(`Couldn't read trader ${traderAddr}: ${e.message}`, loadTrader));
@@ -522,8 +523,8 @@ function traderView(traderAddr, sessionId) {
         if (sym === V.symbol) drawChart();
       }
       pushEvent("sim", e.ok
-        ? (e.fill ? `simulated fill: ${fmt.num(e.fill.lots)} lots at ${fmt.price(e.fill.avg_price)}, builder fee ${fmt.usd6(e.fill.builder_fee_usdc)} USDC` : `simulated: stop now ${fmt.price(e.stop_after)}`)
-        : `simulation failed: ${e.error}`);
+        ? (e.fill ? `fill: ${fmt.num(e.fill.lots)} lots at ${fmt.price(e.fill.avg_price)}, builder fee ${fmt.usd6(e.fill.builder_fee_usdc)} USDC` : `stop now ${fmt.price(e.stop_after)}`)
+        : `failed: ${e.error}`);
       renderSims();
       if (e.fill) renderFees();
     } else if (e.type === "order") {
@@ -535,7 +536,8 @@ function traderView(traderAddr, sessionId) {
   const timers = {};
   function throttle(k, fn, ms) { if (timers[k]) return; timers[k] = setTimeout(() => { timers[k] = 0; fn(); }, ms); }
 
-  els.head.replaceChildren(h("p.muted", sessionId ? "Starting the replay..." : "Reading the trader account..."));
+  els.head.replaceChildren(h("p.muted", sessionId ? "Starting the replay..." : "Reading the trader account from chain..."));
+  els.positions.replaceChildren(h("p.muted", "Reading positions and native stops..."));
   renderOrders(); renderSims(); renderFees(); renderTicket();
   loadTrader(); loadOrders();
   stream(sessionId ? { session: sessionId } : { trader: traderAddr }, onEvent, (st) => {
@@ -584,11 +586,11 @@ function ticket(V, { onArmed, isReplay }) {
   const fields = h("div.fields");
   const preview = h("p.preview", { "aria-live": "polite" });
   const err = h("p.bad.small", { hidden: true });
-  const submit = h("button.plate.plate-primary", { type: "submit" }, "Arm in shadow mode");
-  wrap.append(seg,
+  const submit = h("button.plate.plate-primary", { type: "submit" }, "Arm order");
+  wrap.append(...[seg,
     V.kind === "drawdown_guard" ? null : h("label.field", h("span", "Position"), positions.length ? symSel : h("span.muted", "no open positions")),
     fields, preview, err, submit,
-    h("p.small.muted", isReplay ? "On the replay, orders run against the recorded tape." : "The engine runs it against live marks and simulates every transaction; nothing is sent."));
+    isReplay ? h("p.small.muted", "On the replay, orders run against the recorded tape.") : null].filter(Boolean));
 
   const inputs = {};
   function num(name, label, value, attrs = {}) {
@@ -748,13 +750,13 @@ function ticket(V, { onArmed, isReplay }) {
     submit.textContent = "Arming...";
     try {
       const r = await api.arm(t.trader, b.symbol, V.kind, b.params);
-      toast(`Armed ${KIND_LABEL[V.kind].toLowerCase()} ${r.order_id} in shadow mode.`);
+      toast(`Armed ${KIND_LABEL[V.kind].toLowerCase()} ${r.order_id}.`);
       onArmed();
     } catch (e) {
       err.textContent = `The server refused it: ${e.message}`;
       err.hidden = false;
     } finally {
-      submit.textContent = "Arm in shadow mode";
+      submit.textContent = "Arm order";
       submit.disabled = false;
     }
   });

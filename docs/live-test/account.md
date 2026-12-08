@@ -17,5 +17,11 @@ Live instance, http://127.0.0.1:8400:
   `no Phoenix trader account at 1111…`; `/api/sample-traders?symbol=NOPE` is a 400
   `unknown market NOPE`.
 
-CLI, read-only, from the repo root: `cargo run --bin pao -- account trader|wallet|samples …`.
+CLI, read-only, from the repo root:
+- `cargo run --bin pao -- account trader <TRADER>`: the same JSON as `/api/trader/{trader}`,
+  with signed `base_lots` and `unknown_assets`.
+- `cargo run --bin pao -- account wallet <OWNER>`: that owner's trader accounts.
+- `cargo run --bin pao -- account samples SOL`: about 30 s (one process, so no cache).
+- `cargo run --bin pao -- account save <TRADER>`: saves `data/accounts/trader-*.b64` and
+  `co-*.b64` fixtures.
 Positions on these public accounts can change; the fixtures keep the 8 Dec snapshot.

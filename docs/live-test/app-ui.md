@@ -1,9 +1,9 @@
 # app-ui (Ratchet app): how to test it live
 
-Open http://127.0.0.1:8400/. For invented data without the server: `python3 -m http.server 8411 --bind 127.0.0.1 -d crates/pao/web`, then http://127.0.0.1:8411/?mock=1 (a dashed "Mock API" chip shows in the top strip).
+Open http://127.0.0.1:8400/. For invented data without the server: `python3 -m http.server 8411 --bind 127.0.0.1 -d crates/pao/web`, then http://127.0.0.1:8411/?mock=1 (a dashed "Mock data" chip shows in the header).
 
 ## Look
-- Near-black page, hairline borders, a green dot before "Shadow mode" in the top strip, white primary buttons. Wordmark "Ratchet, Advanced orders for Phoenix"; the tab icon is a green staircase.
+- Near-black page, hairline borders, white primary buttons. One quiet "Simulation" chip next to the wordmark (hover: nothing is sent unless you sign in your wallet); no other shadow-mode or "simulated" labels anywhere. Wordmark "Ratchet, Advanced orders for Phoenix"; the tab icon is a green staircase.
 - Green only for protected or positive (stop staircase, armed orders, delegated, gains, passed checks); red only for loss or failure (negative PnL, failed checks and simulations, errors).
 - Phone width: chart, ticket and orders come first; tables scroll sideways.
 
@@ -17,7 +17,7 @@ Open http://127.0.0.1:8400/. For invented data without the server: `python3 -m h
 - Chart: mark line, our stop as a green staircase, native stops dashed grey (or named below the chart when far away).
 - Positions: "no mark" where Phoenix has no mark; native stops named stop loss, take profit, trigger below or trigger above.
 - Ticket: switch between the kinds; the preview sentence quotes the live mark. Trail 0 or 6000: "Trail must be 1 to 5,000 bps". (failure) Arm: the order shows `armed`; Cancel turns it `cancelled`.
-- Simulated transactions: a failed simulation shows its whole error, wrapped. (failure)
+- Transactions: a failed simulation shows its whole error, wrapped. (failure)
 - Builder fees: "What would a close pay?" 10000 USDC of SOL shows Phoenix's fee and the builder's 5 bps of the rest; without the fees route it says "the server returned no estimate". (failure)
 
 ## Replay
