@@ -37,6 +37,13 @@
   names toggles after the capability, the account after the restriction); the simulation's
   post-state proves it.
 
+- `verify` on a real landed delegation: Phoenix's app signing in Temi's builder account
+  (`5d44ZY1P…`, trader `27M9Ac…`). It read back the status, the ComputeBudget and Lighthouse
+  instructions the wallet added (as warnings), 60,000 lamports out, position authority `2sXoHi…`,
+  and `swap_disabled: false`, so `done: false` against our delegation: Phoenix's app sends the
+  same two instructions with the toggle set to true (swaps by the session key allowed). Ours
+  sets false. Same discriminants as ours, byte for byte: a test pins both.
+
 ## Not verified
-- No wallet has signed one of these: `verify` is untested against a landed delegation.
+- No wallet has signed one of *our* delegations.
 - Not wired into `pao app` yet: that's the app-server stream's `POST /api/delegate|revoke`.

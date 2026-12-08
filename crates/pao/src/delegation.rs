@@ -801,6 +801,20 @@ mod tests {
     }
 
     #[test]
+    fn matches_what_phoenixs_app_sent_on_mainnet_except_the_swap_toggle() {
+        // Tx 5d44ZY1P…, Phoenix's app delegating 27M9Ac… to its session key: the same
+        // discriminants, but the toggle sets PositionAuthoritySwap on, where ours turns it off.
+        let app_delegate = [0x03, 0xa4, 0xc0, 0x6a, 0x77, 0x5b, 0x7a, 0xe0];
+        let app_prefs = [
+            0x03, 0xf9, 0x75, 0x9e, 0xed, 0x1f, 0x5a, 0x99, 1, 0, 0, 0, 1, 1,
+        ];
+        let ixs = pinned_instructions(OWNER, TRADER, delegate());
+        assert_eq!(ixs[0].data, app_delegate);
+        assert_eq!(ixs[1].data[..13], app_prefs[..13]);
+        assert_eq!((ixs[1].data[13], app_prefs[13]), (0, 1));
+    }
+
+    #[test]
     fn revoke_is_delegate_trader_back_to_the_owner_alone() {
         let ixs = pinned_instructions(OWNER, TRADER, Action::Revoke);
         assert_eq!(ixs.len(), 1);
