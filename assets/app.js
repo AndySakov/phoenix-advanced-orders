@@ -263,7 +263,7 @@
     preset = matchPreset(trySettings());
     f.mode.textContent = preset
       ? "These settings match a real run on a real trader's position."
-      : "Your settings replay in your browser with the engine's exact rules. The real runs are 0.80% trail on its own, or BTC ≤ 45,700 closing half.";
+      : "This shows what Ratchet would do with your settings. The real runs used a 0.80% trail, or closed half when BTC fell to 45,700.";
     f.reset.hidden = preset === "trail";
     tryBoard.recompute();
   }
