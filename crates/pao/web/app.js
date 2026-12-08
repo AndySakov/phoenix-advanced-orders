@@ -39,12 +39,14 @@ function addr(a, label) {
   } }, label || fmt.short(a));
   return b;
 }
+const tw = (...a) => h("div.tablewrap", h(...a));
 function chip(state) { return h(`span.chip.s-${state}`, state); }
 function errorBox(msg, retry) {
   return h("div.error", { role: "alert" }, h("p", msg), retry && h("button.plate.plate-sm", { type: "button", onclick: retry }, "Try again"));
 }
 function panel(title, ...kids) {
-  return h("section.panel", h("h2", title), ...kids);
+  const cls = typeof kids[kids.length - 1] === "string" && kids[kids.length - 1].startsWith(".") ? kids.pop() : "";
+  return h(`section.panel${cls}`, h("h2", title), ...kids);
 }
 
 // ---------- state ----------
@@ -137,7 +139,11 @@ function startView() {
   const pasteErr = h("p.bad.small", { hidden: true });
 
   main.replaceChildren(h("div.start",
-    panel("Your accounts", mine),
+    panel("Your accounts", mine, ".s-accounts"),
+    panel("Replay the recorded tape",
+      h("p", "Ten minutes of Phoenix's SOL and BTC marks, recorded on mainnet, replayed against a sample trader with an 80 bps trailing stop and a BTC cross order. You see the same marks, steps and simulated transactions as a live run."),
+      h("button.plate.plate-red", { type: "button", onclick: startDemo }, "Play the replay"),
+      ".s-replay"),
     panel("Watch a public trader",
       h("p.muted", "Read-only: see any trader's positions and native stops, and arm orders against them in shadow mode. Nothing can be signed for an account you don't own."),
       samples,
@@ -148,11 +154,7 @@ function startView() {
         location.hash = `#/trader/${encodeURIComponent(v)}`;
       } }, pasteInput, h("button.plate", { type: "submit" }, "Open")),
       pasteErr,
-    ),
-    panel("Replay the recorded tape",
-      h("p", "Ten minutes of Phoenix's SOL and BTC marks, recorded on mainnet, replayed against a sample trader with an 80 bps trailing stop and a BTC cross order. You see the same marks, steps and simulated transactions as a live run."),
-      h("button.plate.plate-red", { type: "button", onclick: startDemo }, "Play the replay"),
-    ),
+      ".s-watch"),
   ));
 
   if (!S.session) {
@@ -173,7 +175,7 @@ function startView() {
         );
         return;
       }
-      mine.replaceChildren(h("table.grid",
+      mine.replaceChildren(tw("table.grid",
         h("thead", h("tr", h("th", "Trader"), h("th", "Sub"), h("th.r", "Collateral USDC"), h("th", "Positions"), h("th", "App key"), h("th", ""))),
         h("tbody", list.map((t) => h("tr",
           h("td", addr(t.trader)), h("td.mono", t.subaccount), h("td.r.mono", fmt.usd(t.collateral_usdc)),
@@ -187,7 +189,7 @@ function startView() {
 
   api.samples().then((list) => {
     if (!list.length) { samples.replaceChildren(h("p.muted", "No sample traders right now. Paste an address instead.")); return; }
-    samples.replaceChildren(h("table.grid",
+    samples.replaceChildren(tw("table.grid",
       h("thead", h("tr", h("th", "Trader"), h("th", "Market"), h("th", "Side"), h("th.r", "Size"), h("th", "Native stop"), h("th", ""))),
       h("tbody", list.map((s) => h("tr",
         h("td", addr(s.trader)), h("td", s.symbol), h("td", h(`span.side.${s.side}`, s.side)), h("td.r.mono", fmt.num(s.size)),
@@ -228,19 +230,19 @@ function traderView(traderAddr, sessionId) {
     els.head, els.review,
     h("div.cols",
       h("div.colmain",
-        h("section.panel.live",
+        h("section.panel.live.p-live",
           h("div.panelhead", h("h2", "Live"), els.tabs, els.streamState),
           els.chart,
-          h("p.legend.small", h("span.key.k-mark"), "mark", h("span.key.k-stop"), "our stop (after each simulated transaction)", h("span.key.k-native"), "native stop on the account"),
+          h("p.legend.small", h("span", h("span.key.k-mark"), "mark"), h("span", h("span.key.k-stop"), "our stop, after each simulated transaction"), h("span", h("span.key.k-native"), "native stop on the account")),
         ),
-        panel("Positions and native stops", els.positions),
-        panel("Orders", els.orders),
-        h("section.panel", h("div.panelhead", h("h2", "Simulated transactions"), h("span.small.muted", "simulateTransaction against mainnet; nothing is sent")), els.sims),
+        panel("Positions and native stops", els.positions, ".p-positions"),
+        panel("Orders", els.orders, ".p-orders"),
+        h("section.panel.p-sims", h("div.panelhead", h("h2", "Simulated transactions"), h("span.small.muted", "simulateTransaction against mainnet; nothing is sent")), els.sims),
       ),
       h("div.colside",
-        panel("Arm an order", els.ticket),
-        h("section.panel", h("h2", "Events"), els.events),
-        panel("Builder fees", els.fees),
+        panel("Arm an order", els.ticket, ".p-ticket"),
+        panel("Events", els.events, ".p-events"),
+        panel("Builder fees", els.fees, ".p-fees"),
       ),
     ),
   ));
@@ -279,7 +281,7 @@ function traderView(traderAddr, sessionId) {
     const t = V.trader;
     if (!t) return;
     els.positions.replaceChildren(
-      t.positions.length ? h("table.grid",
+      t.positions.length ? tw("table.grid",
         h("thead", h("tr", h("th", "Market"), h("th", "Side"), h("th.r", "Size"), h("th.r", "Lots"), h("th.r", "Entry"), h("th.r", "Mark"), h("th.r", "Unrealized USDC"))),
         h("tbody", t.positions.map((p) => h("tr",
           h("td", p.symbol), h("td", h(`span.side.${p.side}`, p.side)), h("td.r.mono", fmt.num(p.size)), h("td.r.mono", fmt.num(p.base_lots)),
@@ -287,7 +289,7 @@ function traderView(traderAddr, sessionId) {
           h("td.r.mono", { class: `r mono ${p.unrealized_pnl_usdc < 0 ? "neg" : ""}` }, fmt.usd(p.unrealized_pnl_usdc)),
         ))),
       ) : h("p.muted", "No open positions. Orders need a position to act on; a drawdown guard watches the whole account."),
-      t.stops.length ? h("table.grid.mt",
+      t.stops.length ? tw("table.grid.mt",
         h("thead", h("tr", h("th", "Native stop"), h("th", "Market"), h("th.r", "Trigger"), h("th", "Kind"))),
         h("tbody", t.stops.map((s) => h("tr", h("td.mono", `#${s.conditional_id}`), h("td", s.symbol), h("td.r.mono", fmt.price(s.trigger_price)), h("td", s.kind)))),
       ) : h("p.muted.mt", "No native stops on this account."),
@@ -297,12 +299,12 @@ function traderView(traderAddr, sessionId) {
   function renderOrders() {
     const list = [...V.orders.values()].sort((a, b) => b.created_ms - a.created_ms);
     if (!list.length) { els.orders.replaceChildren(h("p.muted", "No orders yet. Arm one with the ticket.")); return; }
-    els.orders.replaceChildren(h("table.grid",
+    els.orders.replaceChildren(tw("table.grid",
       h("thead", h("tr", h("th", "Order"), h("th", "Market"), h("th", "Kind"), h("th", "State"), h("th", "Detail"), h("th", ""))),
       h("tbody", list.map((o) => h("tr",
         h("td.mono.small", { title: o.order_id }, o.order_id.length > 12 ? fmt.short(o.order_id) : o.order_id),
         h("td", o.symbol), h("td", h("span", KIND_LABEL[o.kind] || o.kind), h("div.small.muted", describeParams(o))),
-        h("td", chip(o.state)), h("td.small", o.detail || ""),
+        h("td", chip(o.state)), h("td.small.detail", o.detail || ""),
         h("td.r", o.state === "armed" ? h("button.plate.plate-sm.plate-line", { type: "button", onclick: async (ev) => {
           ev.currentTarget.disabled = true;
           try { await api.cancel(o.order_id); await loadOrders(); } catch (e) { toast(`Couldn't cancel: ${e.message}`); ev.currentTarget.disabled = false; }
