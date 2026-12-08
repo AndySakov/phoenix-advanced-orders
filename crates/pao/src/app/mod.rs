@@ -126,6 +126,7 @@ pub fn router(state: AppState, web_dir: &std::path::Path) -> Router {
         .route("/api/demo", post(demo))
         .route("/api/stream", get(stream))
         .route("/api/fees", get(fees))
+        .route("/api/templates", get(templates))
         .layer(RequestBodyLimitLayer::new(MAX_BODY))
         .layer(cors());
     let app = if web_dir.join("index.html").is_file() {
@@ -414,6 +415,10 @@ async fn fees() -> Json<Fees> {
         simulated_builder_fees_usdc: 0.0,
         fills: 0,
     })
+}
+
+async fn templates() -> Json<Vec<crate::templates::Template>> {
+    Json(crate::templates::templates())
 }
 
 #[cfg(test)]

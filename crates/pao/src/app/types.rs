@@ -151,6 +151,14 @@ pub enum OrderSpec {
     DrawdownGuard {
         max_loss_usdc: f64,
     },
+    AutoProtect {
+        trail_bps: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        symbols: Option<Vec<String>>,
+    },
+    Breakeven {
+        trigger_profit_pct: f64,
+    },
 }
 
 fn five() -> u64 {
@@ -174,6 +182,8 @@ impl OrderSpec {
             Self::Bracket { .. } => "bracket",
             Self::TimeExit { .. } => "time_exit",
             Self::DrawdownGuard { .. } => "drawdown_guard",
+            Self::AutoProtect { .. } => "auto_protect",
+            Self::Breakeven { .. } => "breakeven",
         }
     }
 
@@ -217,6 +227,16 @@ impl OrderSpec {
             }
             Self::DrawdownGuard { max_loss_usdc } => {
                 positive(*max_loss_usdc).ok_or("max_loss_usdc must be positive")?
+            }
+            Self::AutoProtect { trail_bps, symbols } => {
+                bps(*trail_bps).ok_or("trail_bps must be 1..=5000")?;
+                if symbols.as_ref().is_some_and(Vec::is_empty) {
+                    return Err("symbols, if given, must name at least one market".into());
+                }
+            }
+            Self::Breakeven { trigger_profit_pct } => {
+                crate::orders::breakeven::pct_to_bps(*trigger_profit_pct)
+                    .map_err(|e| e.to_string())?;
             }
         }
         Ok(())

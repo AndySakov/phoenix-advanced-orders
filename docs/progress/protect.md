@@ -12,10 +12,13 @@
   limits coverage. The trail itself is the existing `TrailingStop`.
 - `templates::templates()`: 5 presets (Protect my gains, Weekend mode, Breakeven after +2%,
   Trailing stop 1%, Cap my loss at $100), each `{ id, name, description, kind, scope, params }`.
-  `pao templates` prints them.
+  `pao templates` prints them; `GET /api/templates` serves them.
+- `POST /api/orders` takes `auto_protect { trail_bps 1..=5000, symbols? }` and
+  `breakeven { trigger_profit_pct }` (recorded as stubs until the runtime runs them). A test
+  posts every template as an order, so a preset can't name params the API refuses.
 
 ## Next
-- Serve `GET /api/templates` once app-server (#24) lands.
+- app-ui: render /api/templates as one-click presets (asked in a PR comment).
 - Runtime glue for `auto_protect` and `breakeven` once runtime (#31) lands.
 - Shadow runs in data/shadow/ for both kinds.
 
