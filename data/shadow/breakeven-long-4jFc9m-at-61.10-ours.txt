@@ -1,0 +1,16 @@
+builder: ours FcweyJuwZBfkPfvvwu7gGi2LzvebgJZKvCAKnDEWaUA8 (registered, 5 bps)
+  its trader account isn't onboarded (no CAN_DEPOSIT): Flight-wrapped fills that pay the builder fail with Trader(CapabilityDenied)
+trader 4jFc9mvciEyVPYmtRMkvt9x935i7K75uj55GwngHvMAF at slot 479072211: SOL Long 83 base lots, entry 59.8400 (stop at 5984 ticks, 59.84)
+  position authority GQXd1bi9cQzBogjPxXGfc1PMWEDfEBmhwRCoTSDHeW1d
+  live native stops on SOL: [(1, 3544)]
+breakeven at +2% (200 bps): trigger 6104 ticks (61.04)
+mark 61.1 (6110 ticks): Moved { slot: 479072211, mark: 6110, stop: 5984, replaces: Some(3544) }
+stop -> 59.84 (entry), IOC at 58.64
+fee payer GQXd1bi9cQzBogjPxXGfc1PMWEDfEBmhwRCoTSDHeW1d (position authority holds 9926128 lamports)
+
+== real position authority, flight: 839 bytes, slot 479072214, units Some(52138), err none
+  Program log: Phoenix Eternal: CancelConditionalOrder
+  Program log: Phoenix Flight: Proxy
+  Program log: Phoenix Eternal: Place Position Conditional Order
+  Program log: Phoenix Eternal: PlacePositionConditionalOrder
+  live native stops after: [(1, 5984)]
