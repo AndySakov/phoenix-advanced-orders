@@ -200,6 +200,20 @@ impl ScaleOut {
         self.runs.get(id).map(|r| &r.order)
     }
 
+    /// The levels of `id` that haven't fired: (index nearest-first, price, chunk lots).
+    pub fn unfired(&self, id: &str) -> Vec<(usize, f64, u64)> {
+        self.runs.get(id).map_or_else(Vec::new, |r| {
+            r.order
+                .levels
+                .iter()
+                .zip(&r.chunks)
+                .enumerate()
+                .filter(|(k, _)| !r.fired[*k])
+                .map(|(k, (l, c))| (k, l.price_usd, *c))
+                .collect()
+        })
+    }
+
     /// Ids of orders that owe lots or have a close out, in id order.
     pub fn pending(&self) -> Vec<String> {
         self.runs
@@ -308,6 +322,31 @@ impl ScaleOut {
             run.report = true;
             run.fresh_from = slot.max(run.fresh_from.saturating_add(1));
         }
+    }
+
+    /// The level that just fired has a native take-profit leg that Phoenix's keeper fills.
+    /// Its fill counts like a settled close sized from `open` lots: reads before `due` are
+    /// ignored, and the first read at or after it counts the drop as filled (capped at what is
+    /// owed), so the IOC backstop closes only what the keeper left.
+    pub fn keeper_fills(&mut self, id: &str, open: u64, due: u64) {
+        let Some(run) = self.runs.get_mut(id) else {
+            return;
+        };
+        if run.done || run.owed == 0 {
+            return;
+        }
+        run.sent = Some(match run.sent {
+            Some(sent) => Sent {
+                lots: run.owed,
+                ..sent
+            },
+            None => Sent {
+                sized_open: open,
+                lots: run.owed,
+                settled: true,
+            },
+        });
+        run.fresh_from = run.fresh_from.max(due);
     }
 
     fn finish(&mut self, id: &str) {
@@ -609,6 +648,54 @@ mod tests {
             s.on_position("sol-ladder", 3, 1_000).as_deref(),
             Some([Step::Close { client_order_id, base_lots: 1_000, .. }]) if *client_order_id == second
         ));
+    }
+
+    #[test]
+    fn a_keeper_fill_of_the_native_leg_is_counted_and_the_backstop_closes_only_the_rest() {
+        for (after, backstop) in [(500, None), (700, Some(200)), (1_000, Some(500))] {
+            let mut s = armed(ladder(
+                PositionSide::Long,
+                1_000,
+                &[(150.0, 50), (160.0, 50)],
+            ));
+            s.on_mark(SOL, 1, 150.0);
+            s.keeper_fills("sol-ladder", 1_000, 21);
+            assert_eq!(s.on_position("sol-ladder", 20, 1_000), None);
+            let steps = s.on_position("sol-ladder", 21, after);
+            match backstop {
+                None => assert_eq!(
+                    steps,
+                    Some(vec![Step::Taken {
+                        slot: 21,
+                        levels_left: 1
+                    }])
+                ),
+                Some(lots) => assert_eq!(close_lots(steps), lots),
+            }
+        }
+    }
+
+    #[test]
+    fn a_keeper_fill_during_a_close_is_not_closed_twice() {
+        let mut s = armed(ladder(
+            PositionSide::Long,
+            1_000,
+            &[(150.0, 50), (160.0, 50)],
+        ));
+        s.on_mark(SOL, 1, 150.0);
+        assert_eq!(close_lots(s.on_position("sol-ladder", 2, 1_000)), 500);
+        // The second level fires while the first close is out; its keeper fills 500 too.
+        s.on_mark(SOL, 3, 160.0);
+        s.keeper_fills("sol-ladder", 1_000, 23);
+        s.close_settled("sol-ladder", 4);
+        assert_eq!(s.on_position("sol-ladder", 22, 500), None);
+        assert_eq!(
+            s.on_position("sol-ladder", 24, 0),
+            Some(vec![Step::Taken {
+                slot: 24,
+                levels_left: 0
+            }])
+        );
     }
 
     #[test]
