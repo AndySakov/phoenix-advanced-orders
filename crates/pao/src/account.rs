@@ -332,6 +332,168 @@ async fn read_traders(
         .collect()
 }
 
+/// A delegated trader with an open position, for the app's read-only demo mode.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct SampleTrader {
+    #[serde(serialize_with = "base58")]
+    pub trader: Pubkey,
+    pub symbol: String,
+    pub side: Side,
+    /// Base units, unsigned.
+    pub size: f64,
+    /// A native stop-loss leg is live on the position.
+    pub has_stop: bool,
+}
+
+/// `trader` as a sample for `symbol`: `None` unless its position authority is a delegate (not
+/// the owner) and it holds a position in `symbol`.
+pub fn sample_from(
+    trader: Pubkey,
+    trader_data: &[u8],
+    conditional_orders_data: Option<&[u8]>,
+    metadata: &PhoenixMetadata,
+    symbol: &str,
+) -> Option<SampleTrader> {
+    let mut view = trader_view(
+        trader,
+        trader_data,
+        conditional_orders_data,
+        metadata,
+        &BTreeMap::new(),
+        None,
+        0,
+    )
+    .ok()?;
+    if view.position_authority == view.owner || view.position_authority == Pubkey::default() {
+        return None;
+    }
+    let symbol = metadata.get_market(symbol)?.symbol.clone();
+    let i = view.positions.iter().position(|p| p.symbol == symbol)?;
+    let p = view.positions.swap_remove(i);
+    Some(SampleTrader {
+        trader,
+        has_stop: view
+            .stops
+            .iter()
+            .any(|s| s.symbol == symbol && s.kind == StopKind::StopLoss),
+        symbol,
+        side: p.side,
+        size: p.size,
+    })
+}
+
+const SAMPLE_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+
+type SampleCache = BTreeMap<(String, usize), (std::time::Instant, Vec<SampleTrader>)>;
+
+/// Up to `max` delegated traders holding a position in `symbol`, those with a live native stop
+/// first. Results are cached for 5 minutes per (symbol, max). The first call scans every
+/// Phoenix trader header (`getProgramAccounts`), which takes tens of seconds on public RPC;
+/// concurrent callers wait for that one scan instead of starting their own.
+pub async fn sample_traders(
+    rpc: &SolanaRpc,
+    metadata: &PhoenixMetadata,
+    symbol: &str,
+    max: usize,
+) -> anyhow::Result<Vec<SampleTrader>> {
+    static CACHE: tokio::sync::Mutex<SampleCache> = tokio::sync::Mutex::const_new(BTreeMap::new());
+    let canonical = metadata
+        .get_market(symbol)
+        .ok_or_else(|| anyhow::anyhow!("unknown market {symbol}"))?
+        .symbol
+        .clone();
+    let mut cache = CACHE.lock().await;
+    if let Some((at, samples)) = cache.get(&(canonical.clone(), max))
+        && at.elapsed() < SAMPLE_TTL
+    {
+        return Ok(samples.clone());
+    }
+    let samples = scan_samples(rpc, metadata, &canonical, max).await?;
+    cache.insert(
+        (canonical, max),
+        (std::time::Instant::now(), samples.clone()),
+    );
+    Ok(samples)
+}
+
+/// Reads delegated traders 100 at a time until it has 3 × `max` with a position in `symbol`,
+/// then keeps those with a stop first. Only the header bytes from `authority` through
+/// `position_authority` are downloaded in the scan, and conditional-orders accounts only for
+/// traders that hold the position.
+async fn scan_samples(
+    rpc: &SolanaRpc,
+    metadata: &PhoenixMetadata,
+    symbol: &str,
+    max: usize,
+) -> anyhow::Result<Vec<SampleTrader>> {
+    let from = std::mem::offset_of!(TraderHeader, authority);
+    let pa = std::mem::offset_of!(TraderHeader, position_authority) - from;
+    let headers = rpc
+        .call(
+            "getProgramAccounts",
+            json!([PHOENIX, {
+                "encoding": "base64",
+                "dataSlice": {"offset": from, "length": pa + 32},
+                "filters": [{"memcmp": {"offset": 0, "bytes": bs58::encode(TRADER_DISCRIMINANT).into_string()}}],
+            }]),
+        )
+        .await?;
+    let mut delegated = Vec::new();
+    for a in headers.as_array().into_iter().flatten() {
+        let data = B64.decode(a["account"]["data"][0].as_str().unwrap_or_default())?;
+        let (Some(authority), Some(position_authority)) = (data.get(..32), data.get(pa..pa + 32))
+        else {
+            continue;
+        };
+        if position_authority != [0; 32]
+            && position_authority != authority
+            && let Ok(key) = a["pubkey"].as_str().unwrap_or_default().parse::<Pubkey>()
+        {
+            delegated.push(key);
+        }
+    }
+    let data = |v: &serde_json::Value| v["data"][0].as_str().and_then(|d| B64.decode(d).ok());
+    let mut found = Vec::new();
+    for chunk in delegated.chunks(100) {
+        let keys: Vec<String> = chunk.iter().map(Pubkey::to_string).collect();
+        let r = rpc
+            .call("getMultipleAccounts", json!([keys, {"encoding": "base64"}]))
+            .await?;
+        let values = r["value"].as_array().cloned().unwrap_or_default();
+        let mut holders = Vec::new();
+        for (t, v) in chunk.iter().zip(&values) {
+            if let Some(d) = data(v)
+                && sample_from(*t, &d, None, metadata, symbol).is_some()
+            {
+                holders.push((*t, d));
+            }
+        }
+        if holders.is_empty() {
+            continue;
+        }
+        let co_keys = holders
+            .iter()
+            .map(|(t, _)| Ok(get_conditional_orders_address(t)?.to_string()))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let r = rpc
+            .call(
+                "getMultipleAccounts",
+                json!([co_keys, {"encoding": "base64"}]),
+            )
+            .await?;
+        let cos = r["value"].as_array().cloned().unwrap_or_default();
+        for ((t, d), co) in holders.iter().zip(&cos) {
+            found.extend(sample_from(*t, d, data(co).as_deref(), metadata, symbol));
+        }
+        if found.len() >= 3 * max {
+            break;
+        }
+    }
+    found.sort_by_key(|s| !s.has_stop);
+    found.truncate(max);
+    Ok(found)
+}
+
 /// Saves a trader account and its conditional-orders account as base64 fixtures under `dir`,
 /// named `trader-<first 6>.b64` and `co-<first 6>.b64`.
 pub async fn save_fixture(rpc: &SolanaRpc, trader: Pubkey, dir: &str) -> anyhow::Result<()> {
@@ -352,8 +514,8 @@ pub async fn save_fixture(rpc: &SolanaRpc, trader: Pubkey, dir: &str) -> anyhow:
     Ok(())
 }
 
-/// `pao account trader <TRADER>` | `pao account wallet <OWNER>` | `pao account save <TRADER> [dir]`:
-/// print the view as JSON, or save fixtures.
+/// `pao account trader <TRADER>` | `wallet <OWNER>` | `samples [SYMBOL]` | `save <TRADER> [dir]`:
+/// print views as JSON, or save fixtures.
 pub async fn cli(args: &[String]) -> anyhow::Result<()> {
     let rpc = SolanaRpc::from_env();
     let metadata =
@@ -374,13 +536,18 @@ pub async fn cli(args: &[String]) -> anyhow::Result<()> {
             let v = read_wallet(&rpc, &metadata, key(1)?, app_key).await?;
             println!("{}", serde_json::to_string_pretty(&v)?);
         }
+        Some("samples") => {
+            let symbol = args.get(1).map(String::as_str).unwrap_or("SOL");
+            let v = sample_traders(&rpc, &metadata, symbol, 10).await?;
+            println!("{}", serde_json::to_string_pretty(&v)?);
+        }
         Some("save") => {
             let dir = args.get(2).map(String::as_str).unwrap_or("data/accounts");
             save_fixture(&rpc, key(1)?, dir).await?;
         }
         _ => anyhow::bail!(
             "usage: pao account trader <TRADER> | pao account wallet <OWNER> | \
-             pao account save <TRADER> [dir]"
+             pao account samples [SYMBOL] | pao account save <TRADER> [dir]"
         ),
     }
     Ok(())
@@ -585,6 +752,38 @@ mod tests {
                 .map(|s| (s.conditional_id, s.kind))
                 .collect::<Vec<_>>(),
             [(1, StopKind::TriggerBelow)]
+        );
+    }
+
+    #[test]
+    fn a_delegated_trader_with_a_position_is_a_sample() {
+        let trader = key("4jFc9mvciEyVPYmtRMkvt9x935i7K75uj55GwngHvMAF");
+        let data = fixture("trader-4jFc9m");
+        let co = fixture("co-4jFc9m");
+        assert_eq!(
+            sample_from(trader, &data, Some(&co), &metadata(), "sol"),
+            Some(SampleTrader {
+                trader,
+                symbol: "SOL".into(),
+                side: Side::Long,
+                size: 0.83,
+                has_stop: true,
+            })
+        );
+        let no_stop = sample_from(trader, &data, None, &metadata(), "SOL").unwrap();
+        assert!(!no_stop.has_stop);
+        assert_eq!(
+            sample_from(trader, &data, Some(&co), &metadata(), "BTC"),
+            None
+        );
+    }
+
+    #[test]
+    fn an_account_its_owner_trades_is_not_a_sample() {
+        let owner_held = fixture("builder-trader-27M9Ac-ours");
+        assert_eq!(
+            sample_from(key(BUILDER_TRADER), &owner_held, None, &metadata(), "SOL"),
+            None
         );
     }
 }
