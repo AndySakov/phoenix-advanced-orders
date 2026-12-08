@@ -325,8 +325,10 @@ function traderView(traderAddr, sessionId) {
         h("td", o.symbol), h("td", h("span", KIND_LABEL[o.kind] || o.kind), h("div.small.muted", describeParams(o))),
         h("td", chip(o.state)), h("td.small.detail", o.detail || ""),
         h("td.r", o.state === "armed" ? h("button.plate.plate-sm.plate-line", { type: "button", onclick: async (ev) => {
-          ev.currentTarget.disabled = true;
-          try { await api.cancel(o.order_id); await loadOrders(); } catch (e) { toast(`Couldn't cancel: ${e.message}`); ev.currentTarget.disabled = false; }
+          const b = ev.currentTarget;
+          b.disabled = true;
+          try { await api.cancel(o.order_id); } catch (e) { toast(`Couldn't cancel: ${e.message}`); b.disabled = false; }
+          await loadOrders();
         } }, "Cancel") : null),
       ))),
     ));
@@ -561,7 +563,10 @@ function traderView(traderAddr, sessionId) {
   renderOrders(); renderSims(); renderFees(); renderTicket();
   loadTrader(); loadOrders();
   api.templates().then((ts) => { V.templates = Array.isArray(ts) ? ts : []; renderTicket(); }).catch(() => { V.templates = []; });
+  let opened = false;
   stream(sessionId ? { session: sessionId } : { trader: traderAddr }, onEvent, (st) => {
+    // A reconnect usually means the server restarted and forgot its orders: show what it has now.
+    if (st === "open") { if (opened) { loadOrders(); if (!sessionId) loadTrader(); } opened = true; }
     els.streamState.textContent = st === "open" ? (sessionId ? "replaying" : "streaming") : st === "retrying" ? "reconnecting..." : "stream closed";
     els.streamState.className = `small ${st === "open" ? "ok" : "muted"}`;
   }).then((close) => { S.close = close; }).catch((e) => { els.streamState.textContent = `no stream: ${e.message}`; });
