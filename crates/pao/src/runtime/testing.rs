@@ -33,7 +33,7 @@ pub(crate) fn trader() -> Pubkey {
 /// The demo trader as `pao demo` read it on 2026-12-06: SOL long 482 lots, native stop #1
 /// at 58.93. Closes fill completely at the mark; every stop placement lands.
 pub(crate) struct Fake {
-    pub info: TraderInfo,
+    pub info: RefCell<TraderInfo>,
     pub fills: bool,
     pub sims: RefCell<Vec<Tx>>,
 }
@@ -41,7 +41,7 @@ pub(crate) struct Fake {
 impl Fake {
     pub(crate) fn new(fills: bool) -> Self {
         Self {
-            info: TraderInfo {
+            info: RefCell::new(TraderInfo {
                 trader: trader(),
                 signer: Pubkey::new_from_array([7; 32]),
                 fee_payer: Pubkey::new_from_array([8; 32]),
@@ -49,7 +49,7 @@ impl Fake {
                 positions: BTreeMap::from([("SOL".to_string(), 482)]),
                 stops: BTreeMap::from([("SOL".to_string(), vec![(1, 5893)])]),
                 entries: BTreeMap::new(),
-            },
+            }),
             fills,
             sims: RefCell::default(),
         }
@@ -58,13 +58,20 @@ impl Fake {
 
 impl Shadow for Fake {
     async fn trader(&self, t: Pubkey) -> anyhow::Result<TraderInfo> {
-        anyhow::ensure!(t == self.info.trader, "no account {t}");
-        Ok(self.info.clone())
+        let info = self.info.borrow();
+        anyhow::ensure!(t == info.trader, "no account {t}");
+        Ok(info.clone())
     }
 
     async fn simulate(&self, _: &TraderInfo, tx: &Tx) -> SimResult {
         self.sims.borrow_mut().push(tx.clone());
         match tx {
+            Tx::PlaceBracket { stop, .. } => SimResult {
+                ok: true,
+                units: Some(52_860),
+                stop_after: Some(*stop),
+                ..SimResult::default()
+            },
             Tx::PlaceStop { trigger, .. } => SimResult {
                 ok: true,
                 units: Some(52_235),

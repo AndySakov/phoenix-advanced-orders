@@ -186,6 +186,16 @@ impl Executor<'_> {
         take_profit: NativeStop,
     ) -> anyhow::Result<Instruction> {
         anyhow::ensure!(stop.side == take_profit.side, "legs on different sides");
+        let beyond = match stop.side {
+            crate::trailing::PositionSide::Long => take_profit.trigger_ticks > stop.trigger_ticks,
+            crate::trailing::PositionSide::Short => take_profit.trigger_ticks < stop.trigger_ticks,
+        };
+        anyhow::ensure!(
+            beyond,
+            "the take-profit {} isn't beyond the stop {}",
+            take_profit.trigger_ticks,
+            stop.trigger_ticks
+        );
         self.place_position_conditional(who, metadata, symbol, stop, Some(take_profit))
     }
 

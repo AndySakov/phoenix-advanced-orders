@@ -192,7 +192,20 @@ fn local_policy() -> Policy {
 }
 
 async fn call(app: &Router, method: &str, uri: &str, body: Option<Value>) -> (StatusCode, Value) {
+    call_with(app, method, uri, body, None).await
+}
+
+async fn call_with(
+    app: &Router,
+    method: &str,
+    uri: &str,
+    body: Option<Value>,
+    token: Option<&str>,
+) -> (StatusCode, Value) {
     let mut req = Request::builder().method(method).uri(uri);
+    if let Some(t) = token {
+        req = req.header(TOKEN_HEADER, t);
+    }
     let body = match body {
         Some(b) => {
             req = req.header("content-type", "application/json");
@@ -263,13 +276,13 @@ async fn order_events_reach_the_registered_webhook_in_order() {
     assert_eq!(got[1]["title"], "SOL trailing stop fired");
 
     tokio::time::sleep(Duration::from_millis(50)).await;
-    let mine = format!("/api/alerts?trader={TRADER}&token={token}");
-    let (_, body) = call(&app, "GET", &mine, None).await;
+    let mine = format!("/api/alerts?trader={TRADER}");
+    let (_, body) = call_with(&app, "GET", &mine, None, Some(&token)).await;
     assert_eq!(body["webhook"]["delivered"], 2);
     assert_eq!(body["webhook"]["failed"], 0);
     assert_eq!(body.get("token"), None);
 
-    let (_, body) = call(&app, "DELETE", &mine, None).await;
+    let (_, body) = call_with(&app, "DELETE", &mine, None, Some(&token)).await;
     assert_eq!(body["removed"], true);
     let (_, body) = call(&app, "GET", &format!("/api/alerts?trader={TRADER}"), None).await;
     assert_eq!(body, Value::Null);
@@ -288,12 +301,17 @@ async fn only_the_token_holder_can_read_change_remove_or_test_fire_a_webhook() {
     )
     .await;
     let forbidden = "alerts here were set up from another browser: give its token";
-    for (method, uri) in [
-        ("GET", format!("/api/alerts?trader={TRADER}")),
-        ("GET", format!("/api/alerts?trader={TRADER}&token=wrong")),
-        ("DELETE", format!("/api/alerts?trader={TRADER}")),
+    let token = reg["token"].as_str().unwrap();
+    let uri = format!("/api/alerts?trader={TRADER}");
+    let in_url = format!("/api/alerts?trader={TRADER}&token={token}");
+    for (method, uri, header) in [
+        ("GET", &uri, None),
+        ("GET", &uri, Some("wrong")),
+        ("GET", &in_url, None),
+        ("DELETE", &uri, None),
+        ("DELETE", &in_url, None),
     ] {
-        let (status, body) = call(&app, method, &uri, None).await;
+        let (status, body) = call_with(&app, method, uri, None, header).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{method} {uri}");
         assert_eq!(body["error"], forbidden);
     }
