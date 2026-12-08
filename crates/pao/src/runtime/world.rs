@@ -102,6 +102,8 @@ pub(crate) struct World<S> {
     closed: BTreeMap<(Pubkey, String), i64>,
     orders: Vec<Entry>,
     last: BTreeMap<String, (u64, u32)>,
+    /// When each live trader was last read from chain, in tick milliseconds.
+    live_read_ms: BTreeMap<Pubkey, u64>,
     marks: BTreeMap<String, u64>,
     /// Positions with a close out: at most one per (trader, symbol).
     in_flight: BTreeSet<(Pubkey, String)>,
@@ -135,6 +137,7 @@ impl<S: Shadow> World<S> {
             closed: BTreeMap::new(),
             orders: Vec::new(),
             last: BTreeMap::new(),
+            live_read_ms: BTreeMap::new(),
             marks: BTreeMap::new(),
             in_flight: BTreeSet::new(),
             landing: BTreeMap::new(),
@@ -424,6 +427,7 @@ impl<S: Shadow> World<S> {
             },
         );
         self.refresh_health(ts).await;
+        self.reread_live(ts).await;
         for i in 0..self.orders.len() {
             if self.orders[i].view.state.is_terminal() {
                 continue;
@@ -533,9 +537,11 @@ impl<S: Shadow> World<S> {
                     if sim.fill.is_some_and(|f| f.base_lots > 0) && self.needs_health(&trader) {
                         self.margin_after_fill(&info, &tx).await;
                     }
-                    if sim.live.as_ref().is_some_and(|l| l.status.is_some()) {
-                        // Sent for real: the chain has the position, whatever the
-                        // simulation filled.
+                    if self.shadow.is_live(&trader)
+                        || sim.live.as_ref().is_some_and(|l| l.status.is_some())
+                    {
+                        // A live trader's position is the chain's, whatever the simulation
+                        // filled: a refused send filled nothing.
                         if let Err(e) = self.refresh(trader).await {
                             eprintln!("after a live send: {e}");
                         }
@@ -593,9 +599,13 @@ impl<S: Shadow> World<S> {
             return;
         };
         self.in_flight.remove(&(l.trader, tx.symbol().to_string()));
-        if let Err(e) = self.refresh(l.trader).await {
-            eprintln!("after a live send: {e}");
-        }
+        let reread = match self.refresh(l.trader).await {
+            Ok(()) => true,
+            Err(e) => {
+                eprintln!("after a live send: {e}");
+                false
+            }
+        };
         let event = self.sim_event(order_id.clone(), &tx, &l.sim);
         self.out.send(Some(&l.trader), event);
         // A cancelled or finished order only hears the result.
@@ -609,23 +619,76 @@ impl<S: Shadow> World<S> {
         if !matches!(tx, Tx::Close { .. }) {
             self.orders[i].live = Unplaced::of(&tx, &l.sim);
         }
-        let more = {
-            let e = &mut self.orders[i];
-            let ctx = Ctx {
-                metadata: self.metadata,
-                marks: &self.marks,
-                positions: &self.traders[&l.trader].positions,
-                health: self.health.get(&l.trader).map(|(_, h)| h),
-                now_ms: self.now_ms,
-            };
-            e.machine.on_sim(&ctx, &tx, &l.sim)
+        let placed = match &tx {
+            Tx::PlaceStop {
+                symbol, trigger, ..
+            }
+            | Tx::PlaceBracket {
+                symbol,
+                stop: trigger,
+                ..
+            } if reread && l.sim.live.as_ref().is_some_and(|o| o.landed()) => {
+                Some((symbol, *trigger))
+            }
+            _ => None,
         };
-        let more = if matches!(self.orders[i].live, Some(Unplaced::Not(_))) {
-            Vec::new()
-        } else {
-            more
+        if let Some((symbol, trigger)) = placed {
+            let stop = self
+                .traders
+                .get(&l.trader)
+                .and_then(|t| t.stops.get(symbol))
+                .and_then(|s| s.iter().find(|(_, t)| *t == trigger))
+                .copied();
+            self.orders[i].machine.on_stop_landed(symbol, stop);
+        }
+        // A send that may still land is neither placed nor failed: telling the order it
+        // failed would make it act again (scale-out would close the levels its legs take).
+        let more = match self.orders[i].live {
+            Some(Unplaced::Waiting(_)) => Vec::new(),
+            _ => {
+                let e = &mut self.orders[i];
+                let ctx = Ctx {
+                    metadata: self.metadata,
+                    marks: &self.marks,
+                    positions: &self.traders[&l.trader].positions,
+                    health: self.health.get(&l.trader).map(|(_, h)| h),
+                    now_ms: self.now_ms,
+                };
+                let more = e.machine.on_sim(&ctx, &tx, &l.sim);
+                if matches!(self.orders[i].live, Some(Unplaced::Not(_))) {
+                    Vec::new()
+                } else {
+                    more
+                }
+            }
         };
         self.run(i, slot, more).await;
+    }
+
+    /// Reads each live trader with an armed order from chain again, at most every
+    /// [`LIVE_READ_EVERY_MS`]: Phoenix's keeper fills stops and take-profit legs without
+    /// telling us, and a backstop that closes from an older read would close what the keeper
+    /// already did.
+    async fn reread_live(&mut self, now: u64) {
+        let traders: BTreeSet<Pubkey> = self
+            .orders
+            .iter()
+            .filter(|e| !e.view.state.is_terminal() && self.shadow.is_live(&e.trader))
+            .map(|e| e.trader)
+            .collect();
+        for trader in traders {
+            if self
+                .live_read_ms
+                .get(&trader)
+                .is_some_and(|at| now.saturating_sub(*at) < LIVE_READ_EVERY_MS)
+            {
+                continue;
+            }
+            self.live_read_ms.insert(trader, now);
+            if let Err(e) = self.refresh(trader).await {
+                eprintln!("live re-read: {e}");
+            }
+        }
     }
 
     fn needs_health(&self, trader: &Pubkey) -> bool {
@@ -751,8 +814,6 @@ impl<S: Shadow> World<S> {
     }
 }
 
-/// The positions whose Phoenix stop `spec` trails: `None` for an order that trails none, an
-/// empty list for every position on the trader.
 /// The positions whose Phoenix stop `spec` places or moves (empty: every position on the
 /// account), or `None` if it never touches a stop.
 fn moves_stop(spec: &OrderSpec, symbol: &str) -> Option<Vec<String>> {
@@ -768,6 +829,10 @@ fn moves_stop(spec: &OrderSpec, symbol: &str) -> Option<Vec<String>> {
         _ => None,
     }
 }
+
+/// How often a live trader is read from chain again while it has armed orders: well inside
+/// the 20 slots (about 8 s) between a stop crossing and its backstop close.
+const LIVE_READ_EVERY_MS: u64 = 2_000;
 
 /// Backstop closes a demo makes before it stops retrying: a replay's position never gets a
 /// keeper fill, so without a limit it would retry every 20 slots to the end of the tape.

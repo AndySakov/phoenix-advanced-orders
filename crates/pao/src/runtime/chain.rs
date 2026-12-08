@@ -43,6 +43,7 @@ pub struct ChainShadow {
 
 /// Live mode's gate and signer.
 struct Live {
+    config: LiveConfig,
     gate: Arc<tokio::sync::Mutex<Gate>>,
     wire: ChainWire,
     /// Where spawned landings report back; the receiver goes to the live world.
@@ -76,6 +77,7 @@ impl ChainShadow {
         self.live = live.map(|(config, privy)| {
             let (done, landings) = mpsc::unbounded_channel();
             Live {
+                config: config.clone(),
                 gate: Arc::new(tokio::sync::Mutex::new(Gate::new(config))),
                 wire: ChainWire {
                     rpc: Arc::new(SolanaRpc::new(self.rpc.url())),
@@ -598,6 +600,7 @@ impl Shadow for ChainShadow {
                         );
                     }
                 };
+                let tx = &cancel_only_live_stops(tx, &fresh);
                 let shadow = self.simulate(&fresh, tx).await;
                 self.send_live(live, &fresh, tx, shadow).await
             }
@@ -607,6 +610,10 @@ impl Shadow for ChainShadow {
 
     fn landings(&self) -> Option<mpsc::UnboundedReceiver<Landing>> {
         self.live.as_ref()?.landings.borrow_mut().take()
+    }
+
+    fn is_live(&self, trader: &Pubkey) -> bool {
+        self.live.as_ref().is_some_and(|l| l.config.is_live(trader))
     }
 
     async fn health(&self, trader: Pubkey, symbols: &[String]) -> anyhow::Result<HealthRead> {
@@ -650,6 +657,28 @@ impl Shadow for ChainShadow {
 pub(crate) const SENDING: &str = "sending";
 
 /// `shadow` with `out`, a send that was refused or didn't land: failed, no fill.
+/// `tx` without its cancel when the index it replaces isn't one of the position's stops in
+/// `who` (cancelled in Phoenix's UI, or filled): Phoenix may have given that index to another
+/// order since, which the cancel would take down.
+fn cancel_only_live_stops(tx: &Tx, who: &TraderInfo) -> Tx {
+    let mut tx = tx.clone();
+    if let Tx::PlaceStop {
+        symbol, replace, ..
+    }
+    | Tx::PlaceBracket {
+        symbol, replace, ..
+    } = &mut tx
+        && let Some(index) = *replace
+        && !who
+            .stops
+            .get(symbol.as_str())
+            .is_some_and(|s| s.iter().any(|(i, _)| *i == index))
+    {
+        *replace = None;
+    }
+    tx
+}
+
 fn refused_sim(shadow: SimResult, out: Outcome) -> SimResult {
     SimResult {
         ok: false,
@@ -1142,6 +1171,57 @@ mod tests {
                 .len(),
             2,
             "compute limit and the Flight placement, no create"
+        );
+    }
+
+    /// The index a ratchet would cancel isn't one of the position's stops on chain now (here
+    /// the account holds only another position's orders): the live send places without it.
+    #[tokio::test]
+    async fn a_live_ratchet_cancels_only_a_stop_the_position_still_has() {
+        let trader: Pubkey = "27M9AcPRL32UngegXPuCDvW72m3dx43xRK42X4S9BpUh"
+            .parse()
+            .unwrap();
+        let co = get_conditional_orders_address(&trader).unwrap().to_string();
+        let chain: Chain = Arc::new(std::sync::Mutex::new(FakeChain {
+            accounts: [
+                (trader.to_string(), recorded("trader-27M9Ac")),
+                (co.clone(), recorded("co-4jFc9m")),
+            ]
+            .into(),
+            co,
+            ..FakeChain::default()
+        }));
+        let privy = crate::privy::Privy::new(
+            crate::privy::Config::new("app".into(), "secret".into(), "http://127.0.0.1:9".into()),
+            &std::env::temp_dir().join("pao-no-privy-store"),
+        )
+        .unwrap();
+        let config = LiveConfig::from_vars(None, Some(&trader.to_string()), None)
+            .unwrap()
+            .unwrap();
+        let shadow = recorded_shadow()
+            .with_rpc(fake_chain(chain.clone()).await)
+            .with_live(Some((config, Arc::new(privy))));
+        let armed = shadow.trader(trader).await.unwrap();
+        assert_eq!(armed.stops.get("SOL"), None);
+        let ratchet = Tx::PlaceStop {
+            symbol: "SOL".into(),
+            side: PositionSide::Short,
+            trigger: 7_800,
+            replace: Some(1),
+        };
+        shadow.execute(&armed, &ratchet).await;
+        let simulated = chain.lock().unwrap().simulated.clone();
+        let programs: Vec<Pubkey> = crate::register::decode(&simulated[0])
+            .unwrap()
+            .instructions
+            .iter()
+            .map(|(p, _)| *p)
+            .collect();
+        assert_eq!(
+            programs,
+            vec![crate::register::COMPUTE_BUDGET, crate::register::FLIGHT],
+            "no Phoenix cancel"
         );
     }
 

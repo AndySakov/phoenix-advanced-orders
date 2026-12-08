@@ -94,6 +94,7 @@ For a listed trader, every transaction the runtime wants to send goes through th
 
 1. The trader is read fresh from chain: its position, its stops and whether its conditional-orders account exists (a stop placed in Phoenix's own UI creates it). Every later step uses this read, not the one from when the order was armed.
 2. The usual shadow simulation must pass. The trader's position authority must be its Privy wallet.
+   A ratchet cancels the stop it replaces only if that index is still one of the position's stops in this read. Otherwise (cancelled in Phoenix's UI, or filled) it places the new stop without a cancel, so it never cancels an order that took the index since.
 3. The instructions are rebuilt with the Privy wallet as signer and fee payer.
 4. `live::market_orders` decodes the bytes: Ratchet's Privy allowlist, one signer, and every market order reduce-only and IOC.
 5. The exact transaction is simulated, reading the position after and the fill.
@@ -122,7 +123,7 @@ A refusal is logged (`live: not sent: …` in the Fly logs) and shows on the tra
 
 How the notional bound is worked out: a close is lots × mark × 1.01. A stop or bracket is the whole position × its highest trigger × 1.02. Take-profit legs are the sum of the legs × 1.02. So the cap applies to stops too: on a 10 USD position, a bracket whose take-profit sits more than about 47% above the mark is refused (10 × 1.47 × 1.02 is just over 15).
 
-If landing fails after the gate passed, the transaction shows `Live: <error>`. The status is `failed` when nothing landed: the RPC refused it (`the RPC refused …`), or the blockhash expired twice (`blockhash expired twice without landing: …`). The status is `sent` when no status came back in time (`… has no status yet and may still land; not resending`). Then the trader gets nothing else until that signature shows on chain or its blockhash expires (or the server restarts). Landing runs off the runtime loop: while it runs, the order shows a `sending` step. After a send, the runtime reads the position from chain rather than from the simulation.
+If landing fails after the gate passed, the transaction shows `Live: <error>`. The status is `failed` when nothing landed: the RPC refused it (`the RPC refused …`), or the blockhash expired twice (`blockhash expired twice without landing: …`). The status is `sent` when no status came back in time (`… has no status yet and may still land; not resending`). Then the trader gets nothing else until that signature shows on chain or its blockhash expires (or the server restarts). Landing runs off the runtime loop: while it runs, the order shows a `sending` step. After a send, the runtime reads the position from chain rather than from the simulation. When a stop or bracket lands, the order's next ratchet replaces the stop that landed (found in that read by its trigger), not the stop the trader had when the order was armed. A send that may still land (`sent`) is not reported to its order as failed: the order waits rather than act again. While a live trader has armed orders, the runtime reads it from chain again every 2 s, so a backstop never closes what Phoenix's keeper already filled, and a simulated fill is never counted as closed for a live trader.
 
 ## What to watch
 

@@ -80,7 +80,8 @@ struct BracketMachine {
     side: PositionSide,
     config: BracketConfig,
     /// The trader's live native stop (index, trigger): each placement replaces that order.
-    /// In shadow mode the chain never changes, so it stays the one to replace.
+    /// In shadow mode the chain never changes, so it stays the one to replace; in live mode it
+    /// becomes the order each placement lands.
     live: Option<(u8, u64)>,
     bracket: Option<Bracket>,
     state: OrderState,
@@ -287,6 +288,12 @@ impl Machine for BracketMachine {
 
     fn state(&self) -> (OrderState, String) {
         (self.state, self.detail.clone())
+    }
+
+    fn on_stop_landed(&mut self, symbol: &str, stop: Option<(u8, u64)>) {
+        if symbol == self.symbol {
+            self.live = stop;
+        }
     }
 }
 

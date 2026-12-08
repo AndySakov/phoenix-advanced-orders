@@ -46,6 +46,8 @@ pub(crate) struct Fake {
     pub executes: RefCell<u32>,
     /// What `execute` makes of a placement for a live trader; `None`: shadow mode.
     pub placed: Option<crate::live::Outcome>,
+    /// What `is_live` says for the trader.
+    pub live: bool,
 }
 
 impl Fake {
@@ -68,11 +70,16 @@ impl Fake {
             sending: false,
             executes: RefCell::default(),
             placed: None,
+            live: false,
         }
     }
 }
 
 impl Shadow for Fake {
+    fn is_live(&self, _: &Pubkey) -> bool {
+        self.live
+    }
+
     async fn execute(&self, who: &TraderInfo, tx: &Tx) -> SimResult {
         *self.executes.borrow_mut() += 1;
         if self.sending && matches!(tx, Tx::Close { .. }) {
