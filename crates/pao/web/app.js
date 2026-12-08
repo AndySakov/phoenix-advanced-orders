@@ -234,161 +234,218 @@ async function startDemo(ev) {
 // ---------- trader view ----------
 function traderView(traderAddr, sessionId) {
   const V = {
-    trader: null, sessionId, orders: new Map(), marks: {}, series: {}, stops: {}, events: [], sims: [],
-    symbol: null, kind: "trailing", health: null, healthError: null,
+    trader: null, sessionId, orders: new Map(), marks: {}, series: {}, stops: {}, feed: [],
+    symbol: null, kind: "trailing", health: null, healthError: null, tab: "positions",
   };
   const els = {
-    head: h("div.thead"), note: h("div"), review: h("div"), positions: h("div"), orders: h("div"), ticket: h("div"),
-    chart: h("div.chartwrap"), events: h("ol.events"), sims: h("div"), fees: h("div"), streamState: h("span.small.muted", "connecting..."),
+    head: h("div.thead"), summary: h("div.summary", { "aria-label": "Account summary" }), note: h("div"), review: h("div"),
+    positions: h("div"), orders: h("div"), tx: h("div"), ticket: h("div"),
+    chart: h("div.chartwrap"), streamState: h("span.small.muted", "connecting..."),
     tabs: h("div.tabs", { role: "tablist", "aria-label": "Market" }),
+    acctTabs: h("div.acct-tabs", { role: "tablist", "aria-label": "Account" }),
   };
+  const alerts = h("div", alertsPanel(sessionId ? { session: sessionId } : { trader: traderAddr }));
+  const bodies = { positions: els.positions, orders: els.orders, alerts, tx: els.tx };
+  for (const [k, b] of Object.entries(bodies)) { b.id = `acct-${k}`; b.setAttribute("role", "tabpanel"); }
   main.replaceChildren(h("div.trader",
-    els.head, els.note, els.review,
+    els.head, els.summary, els.note, els.review,
     h("div.cols",
-      h("div.colmain",
-        h("section.panel.live.p-live",
-          h("div.panelhead", h("h2", "Live"), els.tabs, els.streamState),
-          els.chart,
-          h("p.legend.small", h("span", h("span.key.k-mark"), "mark"), h("span", h("span.key.k-stop"), "our stop"), h("span", h("span.key.k-native"), "native stop on the account")),
-        ),
-        panel("Positions and native stops", els.positions, ".p-positions"),
-        panel("Orders", els.orders, ".p-orders"),
-        h("section.panel.p-sims", h("h2", "Transactions"), els.sims),
+      h("section.panel.live.p-live",
+        h("div.panelhead", h("h2", "Live"), els.tabs, els.streamState),
+        els.chart,
+        h("p.legend.small", h("span", h("span.key.k-mark"), "mark"), h("span", h("span.key.k-stop"), "our stop"), h("span", h("span.key.k-native"), "native stop on the account")),
       ),
-      h("div.colside",
-        panel("Arm an order", els.ticket, ".p-ticket"),
-        panel("Events", els.events, ".p-events"),
-        panel("Builder fees", els.fees, ".p-fees"),
-        panel("Alerts", alertsPanel(sessionId ? { session: sessionId } : { trader: traderAddr }), ".p-alerts"),
-      ),
+      panel("Arm an order", els.ticket, ".p-ticket"),
     ),
+    h("section.panel.acct.p-acct", els.acctTabs, ...Object.values(bodies)),
   ));
 
   const isOwner = () => S.session && V.trader && S.session.account.address === V.trader.owner;
+  const markOf = (p) => V.marks[p.symbol] ?? p.mark;
+  const pnlOf = (p) => {
+    const m = markOf(p);
+    return p.entry_price != null && m != null ? (p.side === "long" ? 1 : -1) * (m - p.entry_price) * p.size : p.unrealized_pnl_usdc;
+  };
+  const armed = () => [...V.orders.values()].filter((o) => o.state === "armed");
+  const sign = (n) => (n > 0 ? "pos" : n < 0 ? "neg" : "");
 
   function renderHead() {
     const t = V.trader;
     if (!t) return;
-    const deleg = t.delegated_to_app;
-    let action;
-    if (sessionId) action = h("span.muted.small", "Replay: nothing to delegate.");
-    else if (isOwner()) action = h("button.plate", { type: "button", class: deleg ? "plate plate-line" : "plate plate-primary", onclick: () => doReview(deleg ? "revoke" : "delegate") }, deleg ? "Revoke the app key" : "Delegate the app key");
-    else if (S.session) action = h("span.muted.small", "Read-only: your wallet is not this trader's owner.");
-    else action = h("span.muted.small", "Read-only. Connect the owner wallet to delegate or revoke.");
+    let control;
+    if (sessionId) control = h("span.hstate", "Replay");
+    else if (isOwner() && !t.delegated_to_app) control = h("button.plate.plate-primary", { type: "button", onclick: () => doReview("delegate") }, "Enable trading");
+    else if (isOwner()) {
+      control = h("details.menu",
+        h("summary.hstate.on", "Trading enabled"),
+        h("div.menu-pop", h("button.menu-item", { type: "button", onclick: (ev) => { ev.currentTarget.closest("details").open = false; doReview("revoke"); } }, "Revoke")));
+    } else control = h("span.hstate", { title: "Connect the owner wallet to enable trading." }, "Viewing read-only");
     els.head.replaceChildren(
       h("div.ident",
-        h("h1", sessionId ? "Replay on the recorded tape" : "Trader ", sessionId ? null : addr(t.trader, t.trader), t.stub ? h("span.stubflag", "placeholder data") : null),
-        h("dl.facts",
-          h("div", h("dt", "Owner"), h("dd", addr(t.owner))),
-          h("div", h("dt", "Subaccount"), h("dd.mono", `${t.subaccount} (pda ${t.pda_index})`)),
-          h("div", h("dt", "Collateral"), h("dd.mono", `${fmt.usd(t.collateral_usdc)} USDC`)),
-          h("div", h("dt", "Position authority"), h("dd", addr(t.position_authority), t.position_authority === t.owner ? h("span.muted.small", " (the owner)") : null)),
-          h("div", h("dt", "Swaps by authority"), h("dd", t.swap_disabled ? "disabled" : "allowed")),
-        ),
+        h("h1", sessionId ? "Replay" : "Trader"),
+        sessionId ? null : addr(t.trader, fmt.short(t.trader)),
+        sessionId ? null : h("span.small.muted", { title: `Owner ${t.owner}` }, "Owner ", addr(t.owner)),
+        t.stub ? h("span.stubflag", "placeholder data") : null,
       ),
-      h("div.deleg",
-        h("div.signal", { class: `signal ${deleg ? "on" : "off"}` }, h("span.lamp"), h("strong", deleg ? "App key delegated" : "App key not delegated")),
-        h("p.small.muted", deleg ? "The app's key can place and cancel orders on this trader. It can't withdraw." : "Delegating lets the app's key trade this account; it can't withdraw."),
-        action,
-      ),
+      control,
     );
+  }
+
+  function stat(label, tip, value, cls = "") {
+    return h("div.stat", h("span.stat-k", { title: tip }, label), h(`span.stat-v${cls}`, value));
+  }
+  function renderSummary() {
+    const t = V.trader, x = V.health;
+    if (!t) { els.summary.replaceChildren(...["Equity", "Unrealized PnL", "Margin ratio", "Available", "Funding"].map((k) => stat(k, null, h("span.skel")))); return; }
+    const upnl = t.positions.reduce((a, p) => a + (pnlOf(p) ?? 0), 0);
+    const ratio = x?.margin_ratio;
+    const need = sessionId ? "–" : V.healthError ? h("span.muted", { title: V.healthError }, "unavailable") : h("span.skel");
+    const bar = ratio == null ? null : h("span.hbar", { class: `hbar ${ratio < 1.2 ? "low" : ""}`, title: `${ratio.toFixed(2)}×` },
+      h("span", { style: `width:${Math.max(4, Math.min(100, ((ratio - 1) / 4) * 100)).toFixed(0)}%` }));
+    const funding = x ? x.positions.reduce((a, p) => a + p.unsettled_funding_usdc, 0) : null;
+    els.summary.replaceChildren(
+      stat("Equity", "Effective collateral, as Phoenix computes it (USDC).", x ? fmt.usd(x.effective_collateral_usdc) : need),
+      stat("Unrealized PnL", "Across open positions at the latest marks (USDC).", t.positions.length ? `${upnl > 0 ? "+" : ""}${fmt.usd(upnl)}` : "0.00", t.positions.length ? `.${sign(upnl) || "flat"}` : ""),
+      stat("Margin ratio", "Effective collateral / maintenance margin. Phoenix can liquidate under 1.00×.",
+        x ? h("span.ratio", ratio == null ? "–" : `${ratio.toFixed(2)}×`, bar) : need, ratio != null && ratio < 1.2 ? ".neg" : ""),
+      stat("Available", "Effective collateral minus initial margin (USDC).", x ? fmt.usd(x.effective_collateral_usdc - x.initial_margin_usdc) : need),
+      stat("Funding", "Unsettled funding across positions (USDC).", x ? fmt.usd(funding) : need, ".quiet"),
+    );
+  }
+
+  function renderAcctTabs() {
+    const n = { positions: V.trader?.positions.length, orders: armed().length + orphanStops().length, tx: V.feed.length };
+    const labels = { positions: "Positions", orders: "Open orders", alerts: "Alerts", tx: "Transactions" };
+    els.acctTabs.replaceChildren(...Object.keys(labels).map((k) => h("button.acct-tab", {
+      type: "button", role: "tab", id: `tab-${k}`, "aria-controls": `acct-${k}`, "aria-selected": String(V.tab === k), tabindex: V.tab === k ? "0" : "-1",
+      onclick: () => { V.tab = k; renderAcctTabs(); },
+      onkeydown: (ev) => {
+        const ks = Object.keys(labels), i = ks.indexOf(k);
+        const j = ev.key === "ArrowRight" ? (i + 1) % ks.length : ev.key === "ArrowLeft" ? (i - 1 + ks.length) % ks.length : -1;
+        if (j < 0) return;
+        ev.preventDefault(); V.tab = ks[j]; renderAcctTabs(); $(`#tab-${ks[j]}`).focus();
+      },
+    }, labels[k], n[k] ? h("span.count", String(n[k])) : null)));
+    for (const [k, b] of Object.entries(bodies)) { b.hidden = V.tab !== k; b.setAttribute("aria-labelledby", `tab-${k}`); }
+  }
+
+  const skeletonRows = (cols) => h("tbody", [0, 1].map(() => h("tr.skelrow", Array.from({ length: cols }, () => h("td", h("span.skel"))))));
+  const th = (label, tip, cls = "") => h(`th${cls}`, tip ? { title: tip } : null, label);
+  const td = (label, cls, ...kids) => h(`td${cls}`, { "data-label": label }, ...kids);
+
+  function orderChip(o) {
+    const p = o.params || {};
+    const stop = V.stops[o.symbol]?.at(-1)?.price;
+    let text = KIND_LABEL[o.kind] || o.kind;
+    if (o.kind === "trailing") text = `Trail ${fmt.pct(p.trail_bps)}${stop != null ? ` · ${fmt.price(stop)}` : ""}`;
+    else if (o.kind === "auto_protect") text = `Protect ${fmt.pct(p.trail_bps)}${stop != null ? ` · ${fmt.price(stop)}` : ""}`;
+    else if (o.kind === "bracket") text = `Bracket ${fmt.pct(p.trail_bps)} · TP ${fmt.price(p.take_profit_price)}`;
+    return h("span.ochip", { title: `${KIND_LABEL[o.kind] || o.kind}: ${describeParams(o)}${o.detail ? `\n${o.detail}` : ""}` }, text);
+  }
+  function stopsFor(sym, kind) {
+    return [...new Set((V.trader?.stops || []).filter((s) => s.symbol === sym && s.kind === kind).map((s) => s.trigger_price))];
+  }
+  function orphanStops() {
+    const held = new Set((V.trader?.positions || []).map((p) => p.symbol));
+    return (V.trader?.stops || []).filter((s) => !held.has(s.symbol) || s.kind.startsWith("trigger_"));
+  }
+  function aim(kind, sym) {
+    V.kind = kind; V.symbol = sym; V.userPickedSymbol = true;
+    renderTabs(); drawChart(); renderTicket();
+    els.ticket.closest(".panel").scrollIntoView({ behavior: "smooth", block: "nearest" });
+    $("input:not([type=radio]), select", els.ticket.querySelector(".fields") || els.ticket)?.focus({ preventScroll: true });
   }
 
   function renderPositions() {
     const t = V.trader;
-    if (!t) return;
-    els.positions.replaceChildren(
-      t.positions.length ? tw("table.grid",
-        h("thead", h("tr", h("th", "Market"), h("th", "Side"), h("th.r", "Size"), h("th.r", "Lots"), h("th.r", "Entry"), h("th.r", "Mark"), h("th.r", "Unrealized USDC"))),
-        h("tbody", t.positions.map((p) => h("tr",
-          h("td", p.symbol), h("td", h(`span.side.${p.side}`, p.side)), h("td.r.mono", fmt.num(p.size)), h("td.r.mono", fmt.num(p.base_lots)),
-          h("td.r.mono", p.entry_price == null ? h("span.muted", "unknown") : fmt.price(p.entry_price)),
-          h("td.r.mono", (V.marks[p.symbol] ?? p.mark) == null ? h("span.muted", "no mark") : fmt.price(V.marks[p.symbol] ?? p.mark)),
-          h("td.r.mono", { class: `r mono ${p.unrealized_pnl_usdc < 0 ? "neg" : p.unrealized_pnl_usdc > 0 ? "pos" : ""}` }, fmt.usd(p.unrealized_pnl_usdc)),
-        ))),
-      ) : h("p.muted", "No open positions. Orders need a position to act on; a drawdown guard watches the whole account."),
-      t.stops.length ? tw("table.grid.mt",
-        h("thead", h("tr", h("th", "Native stop"), h("th", "Market"), h("th.r", "Trigger"), h("th", "Kind"))),
-        h("tbody", t.stops.map((s) => h("tr", h("td.mono", `#${s.conditional_id}`), h("td", s.symbol), h("td.r.mono", fmt.price(s.trigger_price)), h("td", STOP_KIND[s.kind] || s.kind)))),
-      ) : h("p.muted.mt", "No native stops on this account."),
-      healthBlock(V),
-    );
+    const head = h("thead", h("tr",
+      th("Market"), th("Side"), th("Size", null, ".r"), th("Entry", "Average entry price.", ".r"), th("Mark", "Latest mark from the stream.", ".r"),
+      th("uPnL", "Unrealized PnL at the mark, USDC and % of entry value.", ".r"),
+      sessionId ? null : th("Funding", "Phoenix's projected funding for the next hour; positive means this position pays.", ".r"),
+      th("TP / SL", "Native take-profit / stop-loss triggers on the account, then Ratchet orders on this market."), th("", null, ".r")));
+    if (!t) { els.positions.replaceChildren(tw("table.grid.acct-grid", head, skeletonRows(sessionId ? 8 : 9))); renderSummary(); return; }
+    if (!t.positions.length) { els.positions.replaceChildren(h("p.empty", "No open positions.")); renderSummary(); renderAcctTabs(); return; }
+    const fund = Object.fromEntries((V.health?.positions || []).map((f) => [f.symbol, f]));
+    els.positions.replaceChildren(tw("table.grid.acct-grid", head, h("tbody", t.positions.map((p) => {
+      const m = markOf(p), pnl = pnlOf(p), f = fund[p.symbol];
+      const pct = pnl != null && p.entry_price ? (pnl / (p.entry_price * p.size)) * 100 : null;
+      const tp = stopsFor(p.symbol, "take_profit"), sl = stopsFor(p.symbol, "stop_loss");
+      const chips = armed().filter((o) => o.symbol === p.symbol || (o.kind === "auto_protect" && !(o.params?.symbols?.length) ) || o.params?.symbols?.includes?.(p.symbol));
+      const leg = (xs) => xs.length ? h("span", xs.map(fmt.price).join(", ")) : h("span.muted", "–");
+      return h("tr",
+        td("Market", ".sym", p.symbol),
+        td("Side", "", h(`span.pill.${p.side}`, p.side === "long" ? "Long" : "Short")),
+        td("Size", ".r.mono", `${fmt.num(p.size)} ${p.symbol}`),
+        td("Entry", ".r.mono", p.entry_price == null ? h("span.muted", "–") : fmt.price(p.entry_price)),
+        td("Mark", ".r.mono", m == null ? h("span.muted", "–") : fmt.price(m)),
+        td("uPnL", `.r.mono.${sign(pnl) || "flat"}`, pnl == null ? "–" : `${pnl > 0 ? "+" : ""}${fmt.usd(pnl)}`, pct == null ? null : h("span.sub", ` ${pct > 0 ? "+" : ""}${pct.toFixed(2)}%`)),
+        sessionId ? null : td("Funding", `.r.mono${f && f.cost_bps_per_hour > 0 ? ".neg" : ""}`, f ? `${f.cost_bps_per_hour.toFixed(4)} bps/h` : h("span.muted", "–")),
+        td("TP / SL", ".tpsl", h("span.mono", leg(tp), h("span.muted", " / "), leg(sl)), ...chips.map(orderChip)),
+        td("", ".r.acts",
+          h("button.textbtn", { type: "button", onclick: () => aim("bracket", p.symbol), "aria-label": `Set TP/SL on ${p.symbol}` }, "TP/SL"),
+          h("button.textbtn", { type: "button", onclick: () => aim("trailing", p.symbol), "aria-label": `Trail ${p.symbol}` }, "Trail")),
+      );
+    }))));
+    renderSummary(); renderAcctTabs();
   }
 
   function renderOrders() {
-    const list = [...V.orders.values()].sort((a, b) => b.created_ms - a.created_ms);
-    if (!list.length) { els.orders.replaceChildren(h("p.muted", "No orders yet. Arm one with the ticket.")); return; }
-    els.orders.replaceChildren(tw("table.grid",
-      h("thead", h("tr", h("th", "Order"), h("th", "Market"), h("th", "Kind"), h("th", "State"), h("th", "Detail"), h("th", ""))),
-      h("tbody", list.map((o) => h("tr",
-        h("td.mono.small", { title: o.order_id }, o.order_id.length > 12 ? fmt.short(o.order_id) : o.order_id),
-        h("td", o.symbol), h("td", h("span", KIND_LABEL[o.kind] || o.kind), h("div.small.muted", describeParams(o))),
-        h("td", chip(o.state)), h("td.small.detail", o.detail || ""),
-        h("td.r", o.state === "armed" ? h("button.plate.plate-sm.plate-line", { type: "button", onclick: async (ev) => {
-          ev.currentTarget.disabled = true;
-          try { await api.cancel(o.order_id); await loadOrders(); } catch (e) { toast(`Couldn't cancel: ${e.message}`); ev.currentTarget.disabled = false; }
-        } }, "Cancel") : null),
-      ))),
+    const list = armed().sort((a, b) => b.created_ms - a.created_ms);
+    const natives = orphanStops();
+    if (!list.length && !natives.length) { els.orders.replaceChildren(h("p.empty", "No open orders.")); renderAcctTabs(); return; }
+    els.orders.replaceChildren(tw("table.grid.acct-grid",
+      h("thead", h("tr", th("Market"), th("Type"), th("Trigger"), th("Status"), th("Created", null, ".r"), th("", null, ".r"))),
+      h("tbody",
+        list.map((o) => h("tr",
+          td("Market", ".sym", o.symbol),
+          td("Type", "", KIND_LABEL[o.kind] || o.kind),
+          td("Trigger", ".trig", h("span", describeParams(o)), o.detail ? h("span.sub", { title: o.detail }, ` ${o.detail}`) : null),
+          td("Status", "", chip(o.state)),
+          td("Created", ".r.mono.muted", o.created_ms ? fmt.time(o.created_ms) : "–"),
+          td("", ".r", h("button.textbtn.always", { type: "button", onclick: async (ev) => {
+            const b = ev.currentTarget;
+            b.disabled = true;
+            try { await api.cancel(o.order_id); } catch (e) { toast(`Couldn't cancel: ${e.message}`); b.disabled = false; }
+            await loadOrders();
+          } }, "Cancel")),
+        )),
+        natives.map((s) => h("tr",
+          td("Market", ".sym", s.symbol),
+          td("Type", "", `Native ${STOP_KIND[s.kind] || s.kind}`),
+          td("Trigger", ".trig.mono", fmt.price(s.trigger_price)),
+          td("Status", "", h("span.chip", "on account")),
+          td("Created", ".r.muted", "–"), td("", ".r", ""),
+        )),
+      ),
     ));
+    renderAcctTabs();
   }
 
-  function renderSims() {
-    if (!V.sims.length) { els.sims.replaceChildren(h("p.muted", "Every transaction the engine builds for your orders appears here.")); return; }
-    els.sims.replaceChildren(h("div.scroll", h("table.grid",
-      h("thead", h("tr", h("th", "Time"), h("th", "Order"), h("th", "Result"), h("th.r", "Units"), h("th.r", "Filled lots"), h("th.r", "Avg price"), h("th.r", "Quote USDC"), h("th.r", "Phoenix fee"), h("th.r", "Builder fee"), h("th.r", "Stop after"))),
-      h("tbody", V.sims.slice(0, 100).map((s) => h("tr",
-        h("td.mono.small", fmt.time(s._t)), h("td.mono.small", s.order_id),
-        h("td.result", s.ok ? h("span.ok", "succeeded") : h("span.bad", `failed: ${s.error || "unknown"}`)),
-        h("td.r.mono", fmt.num(s.units)),
-        h("td.r.mono", s.fill ? fmt.num(s.fill.lots) : "–"), h("td.r.mono", s.fill ? fmt.price(s.fill.avg_price) : "–"),
-        h("td.r.mono", s.fill ? fmt.usd(s.fill.quote_usdc) : "–"), h("td.r.mono", s.fill ? fmt.usd6(s.fill.phoenix_fee_usdc) : "–"),
-        h("td.r.mono", s.fill ? fmt.usd6(s.fill.builder_fee_usdc) : "–"), h("td.r.mono", fmt.price(s.stop_after)),
+  function lotsToSize(sym, lots) {
+    const p = V.trader?.positions.find((x) => x.symbol === sym);
+    return p && p.base_lots ? `${fmt.num((lots * p.size) / p.base_lots)} ${sym}` : `${fmt.num(lots)} lots`;
+  }
+  function renderTx() {
+    if (!V.feed.length) { els.tx.replaceChildren(h("p.empty", "No transactions yet.")); renderAcctTabs(); return; }
+    els.tx.replaceChildren(h("div.scroll", h("table.grid.acct-grid",
+      h("thead", h("tr", th("Time"), th("What happened"), th("Market"), th("Size", null, ".r"), th("Price", null, ".r"),
+        th("Fee", "Phoenix's taker fee, USDC.", ".r"), th("Builder fee", "Ratchet's builder fee, USDC.", ".r"))),
+      h("tbody", V.feed.slice(0, 150).map((e) => h("tr", { class: `k-${e.kind}` },
+        td("Time", ".mono.muted", fmt.time(e.t)),
+        td("What", `.what${e.bad ? ".neg" : ""}`, e.text),
+        td("Market", ".sym", e.symbol || h("span.muted", "–")),
+        td("Size", ".r.mono", e.size || h("span.muted", "–")),
+        td("Price", ".r.mono", e.price != null ? fmt.price(e.price) : h("span.muted", "–")),
+        td("Fee", ".r.mono", e.fee != null ? fmt.usd6(e.fee) : h("span.muted", "–")),
+        td("Builder fee", ".r.mono", e.bfee != null ? fmt.usd6(e.bfee) : h("span.muted", "–")),
       ))),
     )));
+    renderAcctTabs();
   }
-
-  function pushEvent(kind, text, slot) {
-    V.events.unshift({ kind, text, slot, t: Date.now() });
-    if (V.events.length > 200) V.events.length = 200;
-    els.events.replaceChildren(...V.events.slice(0, 60).map((e) => h("li",
-      h("span.mono.small.muted", fmt.time(e.t)), h(`span.tag.t-${e.kind}`, e.kind), h("span", e.text), e.slot ? h("span.mono.small.muted", ` slot ${e.slot}`) : null)));
-  }
-
-  const calc = { volume: "10000", symbol: null, out: h("p.small") };
-  async function renderFees() {
-    try {
-      const f = await api.fees();
-      const st = f.status;
-      const syms = [...new Set([...(V.trader?.positions || []).map((p) => p.symbol), "SOL", "BTC", "ETH"])];
-      calc.symbol ||= syms[0];
-      const vol = h("input", { type: "number", min: 1, step: "any", inputmode: "decimal", value: calc.volume, "aria-label": "Volume in USDC", oninput: () => { calc.volume = vol.value; } });
-      const sym = h("select", { "aria-label": "Market", onchange: () => { calc.symbol = sym.value; } }, syms.map((x) => h("option", { value: x, selected: x === calc.symbol }, x)));
-      els.fees.replaceChildren(
-        h("dl.facts.one",
-          h("div", h("dt", "Builder"), h("dd", addr(f.builder), st ? h("span.small.muted", st.registered ? ` registered, ${st.fee_bps ?? "?"} bps` : " not registered") : null)),
-          st ? h("div", h("dt", "Can collect fees"), h("dd", st.can_deposit === true ? h("span.ok", "yes") : st.can_deposit === false ? h("span", "not yet: Phoenix hasn't onboarded its trader account") : h("span.muted", "unknown"))) : null,
-          h("div", h("dt", "Builder fees so far"), h("dd.mono", `${fmt.usd6(f.simulated_builder_fees_usdc)} USDC`)),
-          h("div", h("dt", "Fills"), h("dd.mono", fmt.num(f.fills))),
-        ),
-        h("p.small.muted", "5 bps of proceeds after Phoenix's fee, paid through Flight.",
-          f.onboarded || st ? null : " The builder is registered but Phoenix hasn't onboarded its trader account, so a real fill can't pay it yet."),
-        h("form.calc", { onsubmit: async (ev) => {
-          ev.preventDefault();
-          const v = Number(calc.volume);
-          if (!(v > 0)) { calc.out.className = "small bad"; calc.out.textContent = "Enter a volume above zero."; return; }
-          calc.out.className = "small muted"; calc.out.textContent = "Estimating...";
-          try {
-            const e = (await api.feesFor(v, calc.symbol)).estimate;
-            if (!e) throw new Error("the server returned no estimate");
-            calc.out.className = "small";
-            calc.out.textContent = `On ${fmt.usd(e.volume_usdc ?? v)} USDC of ${calc.symbol}: Phoenix takes ${fmt.usd6(e.phoenix_fee_usdc)} USDC (${e.phoenix_taker_fee_bps} bps taker), then the builder ${fmt.usd6(e.builder_fee_usdc)} USDC (${e.builder_fee_bps} bps of what's left).`;
-          } catch (err) { calc.out.className = "small bad"; calc.out.textContent = `Couldn't estimate: ${err.message}`; }
-        } }, h("span.small", "What would a close pay?"), h("div.row", vol, h("span.small", "USDC of"), sym, h("button.plate.plate-sm", { type: "submit" }, "Estimate"))),
-        calc.out,
-      );
-    } catch (e) {
-      els.fees.replaceChildren(errorBox(`Couldn't read fees: ${e.message}`, renderFees));
-    }
+  function pushFeed(e) {
+    V.feed.unshift({ t: Date.now(), ...e });
+    if (V.feed.length > 300) V.feed.length = 300;
+    throttle("tx", renderTx, 250);
   }
 
   // ----- chart -----
@@ -487,10 +544,11 @@ function traderView(traderAddr, sessionId) {
       V.trader = await api.trader(traderAddr);
       for (const p of V.trader.positions) if (p.mark != null && V.marks[p.symbol] == null) V.marks[p.symbol] = p.mark;
       if (!V.userPickedSymbol && V.trader.positions.length && !V.trader.positions.some((p) => p.symbol === V.symbol)) V.symbol = V.trader.positions[0].symbol;
-      renderHead(); renderPositions(); renderTabs(); renderTicket(); drawChart();
+      renderHead(); renderPositions(); renderOrders(); renderTabs(); renderTicket(); drawChart();
       loadHealth();
     } catch (e) {
       els.head.replaceChildren(errorBox(`Couldn't read trader ${traderAddr}: ${e.message}`, loadTrader));
+      els.positions.replaceChildren(h("p.empty", "Positions unavailable."));
     }
   }
   async function loadHealth() {
@@ -527,10 +585,10 @@ function traderView(traderAddr, sessionId) {
     } else if (e.type === "step") {
       if (e.kind === "demo") {
         els.note.replaceChildren(h("p.note", { role: "status" }, h("strong", "About this replay: "), e.detail || e.step));
-        pushEvent("step", `replay ${e.step}${e.detail ? `: ${e.detail}` : ""}`, e.slot);
+        pushFeed({ kind: "system", text: `Replay ${e.step}${e.detail ? `: ${e.detail}` : ""}` });
         return;
       }
-      pushEvent("step", `${KIND_LABEL[e.kind] || e.kind} ${e.order_id}: ${e.step}${e.detail ? `, ${e.detail}` : ""}`, e.slot);
+      pushFeed({ kind: "orders", text: `${KIND_LABEL[e.kind] || e.kind} ${e.order_id}: ${e.step}${e.detail ? `, ${e.detail}` : ""}`, symbol: V.orders.get(e.order_id)?.symbol });
     } else if (e.type === "sim") {
       e._t = Date.now();
       V.sims.unshift(e);
@@ -542,23 +600,22 @@ function traderView(traderAddr, sessionId) {
         (V.stops[sym] ||= []).push({ slot: series.length ? series[series.length - 1].slot : 0, price: e.stop_after });
         if (sym === V.symbol) drawChart();
       }
-      pushEvent("sim", e.ok
-        ? (e.fill ? `fill: ${fmt.num(e.fill.lots)} lots at ${fmt.price(e.fill.avg_price)}, builder fee ${fmt.usd6(e.fill.builder_fee_usdc)} USDC` : e.stop_after != null ? `stop now ${fmt.price(e.stop_after)}` : "succeeded")
-        : `failed: ${e.error}`);
-      renderSims();
-      if (e.fill) renderFees();
+      const label = KIND_LABEL[o?.kind] || "Order";
+      pushFeed(e.fill
+        ? { kind: "fills", text: `${label} ${e.order_id} filled`, symbol: sym, size: lotsToSize(sym, e.fill.lots), price: e.fill.avg_price, fee: e.fill.phoenix_fee_usdc, bfee: e.fill.builder_fee_usdc }
+        : e.ok ? { kind: "orders", text: e.stop_after != null ? `${label} ${e.order_id}: stop now ${fmt.price(e.stop_after)}` : `${label} ${e.order_id}: transaction succeeded`, symbol: sym, price: e.stop_after }
+        : { kind: "orders", bad: true, text: `${label} ${e.order_id}: transaction failed, ${e.error || "unknown"}`, symbol: sym });
     } else if (e.type === "order") {
       V.orders.set(e.order.order_id, e.order);
-      pushEvent("order", `${KIND_LABEL[e.order.kind] || e.order.kind} ${e.order.order_id} ${e.order.state}${e.order.detail ? `: ${e.order.detail}` : ""}`);
-      renderOrders(); renderTabs();
+      pushFeed({ kind: "orders", bad: e.order.state === "error", text: `${KIND_LABEL[e.order.kind] || e.order.kind} ${e.order.order_id} ${e.order.state}${e.order.detail ? `: ${e.order.detail}` : ""}`, symbol: e.order.symbol });
+      renderOrders(); renderPositions(); renderTabs();
     }
   }
   const timers = {};
   function throttle(k, fn, ms) { if (timers[k]) return; timers[k] = setTimeout(() => { timers[k] = 0; fn(); }, ms); }
 
-  els.head.replaceChildren(h("p.muted", sessionId ? "Starting the replay..." : "Reading the trader account from chain..."));
-  els.positions.replaceChildren(h("p.muted", "Reading positions and native stops..."));
-  renderOrders(); renderSims(); renderFees(); renderTicket();
+  els.head.replaceChildren(h("div.ident", h("h1", sessionId ? "Replay" : "Trader"), h("span.skel.w8")));
+  renderPositions(); renderOrders(); renderTx(); renderAcctTabs(); renderTicket();
   loadTrader(); loadOrders();
   api.templates().then((ts) => { V.templates = Array.isArray(ts) ? ts : []; renderTicket(); }).catch(() => { V.templates = []; });
   stream(sessionId ? { session: sessionId } : { trader: traderAddr }, onEvent, (st) => {
@@ -668,29 +725,6 @@ const STOP_KIND = { stop_loss: "stop loss", take_profit: "take profit", trigger_
 const KIND_LABEL = { trailing: "Trailing stop", cross: "Cross-market", bracket: "Bracket", time_exit: "Time exit", scale_out: "Scale out", breakeven: "Breakeven", drawdown_guard: "Drawdown guard", auto_protect: "Auto-protect", liquidation_buffer: "Liquidation buffer", funding_guard: "Funding guard" };
 const ACCOUNT_KINDS = new Set(["drawdown_guard", "auto_protect"]);
 
-// Margin health and funding as Phoenix computes them (Hawkeye, read by simulation).
-function healthBlock(V) {
-  if (V.sessionId) return null;
-  if (V.healthError) return h("p.small.muted.mt", `Margin health unavailable: ${V.healthError}`);
-  const x = V.health;
-  if (!x) return h("p.small.muted.mt", "Reading margin health from Phoenix...");
-  const ratio = x.margin_ratio;
-  return h("div.mt",
-    h("dl.facts",
-      h("div", h("dt", "Margin ratio"), h("dd.mono", { class: `mono ${ratio != null && ratio < 1.5 ? "neg" : ""}` }, ratio == null ? "no margin used" : `${ratio.toFixed(2)}×`)),
-      h("div", h("dt", "Effective collateral"), h("dd.mono", `${fmt.usd(x.effective_collateral_usdc)} USDC`)),
-      h("div", h("dt", "Maintenance margin"), h("dd.mono", `${fmt.usd(x.maintenance_margin_usdc)} USDC`)),
-      h("div", h("dt", "Liquidatable"), h("dd", x.is_liquidatable ? h("strong.neg", "yes") : "no")),
-    ),
-    x.positions.length ? tw("table.grid.mt",
-      h("thead", h("tr", h("th", "Funding"), h("th.r", "Rate next hour (bps)"), h("th.r", "This position pays (bps/h)"), h("th.r", "Unsettled USDC"))),
-      h("tbody", x.positions.map((p) => h("tr",
-        h("td", p.symbol), h("td.r.mono", p.funding_bps_per_hour.toFixed(4)),
-        h("td.r.mono", { class: `r mono ${p.cost_bps_per_hour > 0 ? "neg" : ""}` }, p.cost_bps_per_hour.toFixed(4)),
-        h("td.r.mono", fmt.usd6(p.unsettled_funding_usdc)))))) : null,
-    h("p.small.muted", "Ratio = effective collateral / maintenance margin; Phoenix can liquidate under 1.00×. Funding is Phoenix's projected rate for the next hour; positive means longs pay. Read from Phoenix's Hawkeye view program by simulation, slot ", x.slot, "."),
-  );
-}
 const TICK = 0.01;
 
 function describeParams(o) {
