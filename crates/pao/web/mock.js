@@ -111,7 +111,7 @@ export function createMock() {
       if (!/^https:\/\/[^/]+\.[^/]+/.test(b.webhook_url || "")) throw new Error("webhook_url must be an https URL");
       const r = { trader: b.trader ?? null, session: b.session ?? null, webhook_url: b.webhook_url, telegram_chat_id: null, webhook: { delivered: 0, failed: 0, dropped: 0, last: null }, telegram: { delivered: 0, failed: 0, dropped: 0, last: null } };
       alertRegs.set(topicKey(b), r);
-      return structuredClone(r);
+      return { ...structuredClone(r), token: "mocktoken" };
     }],
     ["GET", /^\/api\/alerts$/, (_, __, q) => structuredClone(alertRegs.get(topicKey(Object.fromEntries(q))) ?? null)],
     ["DELETE", /^\/api\/alerts$/, (_, __, q) => ({ removed: alertRegs.delete(topicKey(Object.fromEntries(q))) })],

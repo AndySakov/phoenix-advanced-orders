@@ -63,6 +63,7 @@ export const api = {
   alertRegister: (topic, webhook_url) => request("POST", "/api/alerts", { ...topic, webhook_url }),
   alertRemove: (topic) => request("DELETE", `/api/alerts?${new URLSearchParams(topic)}`),
   alertTest: (topic) => request("POST", "/api/alerts/test", topic),
+  // `topic` carries the registration's token when this browser holds one; the server ignores it otherwise.
 };
 
 // Alerts only (armed, ratcheted, fired, filled, closed, cancelled, error, test), as the webhook gets them.
