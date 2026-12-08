@@ -313,6 +313,70 @@ impl Executor<'_> {
         Ok(create_cancel_conditional_order_ix(params)?.into())
     }
 
+    /// `PlacePositionConditionalOrder` for one take-profit leg of `base_lots`: fires when the
+    /// mark reaches `trigger_ticks` (at or above for a long, at or below for a short) and
+    /// closes with an IOC at `execution_ticks` or better. Only the take-profit trigger is set.
+    /// Unwrapped: pass it to [`Executor::wrap`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn place_take_profit(
+        &self,
+        who: Delegation,
+        metadata: &PhoenixMetadata,
+        symbol: &str,
+        side: crate::trailing::PositionSide,
+        trigger_ticks: u64,
+        execution_ticks: u64,
+        base_lots: u64,
+    ) -> anyhow::Result<Instruction> {
+        use phoenix_rise::ix::prelude::{
+            Direction, PlacePositionConditionalOrderParams, StopLossOrderKind, TriggerOrderParams,
+            create_place_position_conditional_order_ix, get_conditional_orders_address,
+        };
+        let market = metadata
+            .get_market(symbol)
+            .ok_or_else(|| anyhow::anyhow!("unknown {symbol}"))?;
+        let keys = metadata.keys();
+        let parse = |s: &str| -> anyhow::Result<Pubkey> { Ok(s.parse()?) };
+        let (direction, trade_side) = match side {
+            crate::trailing::PositionSide::Long => (Direction::GreaterThan, Side::Ask),
+            crate::trailing::PositionSide::Short => (Direction::LessThan, Side::Bid),
+        };
+        let leg = TriggerOrderParams::new(
+            direction,
+            trade_side,
+            StopLossOrderKind::IOC,
+            trigger_ticks,
+            execution_ticks,
+        );
+        let params = PlacePositionConditionalOrderParams::builder()
+            .payer(who.signer)
+            .position_authority(who.signer)
+            .trader_account(who.trader_account)
+            .perp_asset_map(parse(&keys.perp_asset_map)?)
+            .orderbook(parse(&market.market_pubkey)?)
+            .spline_collection(parse(&market.spline_pubkey)?)
+            .global_trader_index(
+                keys.global_trader_index
+                    .iter()
+                    .map(|k| parse(k))
+                    .collect::<anyhow::Result<_>>()?,
+            )
+            .active_trader_buffer(
+                keys.active_trader_buffer
+                    .iter()
+                    .map(|k| parse(k))
+                    .collect::<anyhow::Result<_>>()?,
+            )
+            .trader_conditional_orders(get_conditional_orders_address(&who.trader_account)?)
+            .asset_id(market.asset_id)
+            .size_base_lots(base_lots);
+        let params = match side {
+            crate::trailing::PositionSide::Long => params.greater_trigger_order(leg),
+            crate::trailing::PositionSide::Short => params.less_trigger_order(leg),
+        };
+        Ok(create_place_position_conditional_order_ix(params.build()?)?.into())
+    }
+
     /// The ratchet: cancel the live stop at `index` and place `stop`, Flight-wrapped, in one
     /// transaction so the position is never without a stop for longer than the transaction.
     pub fn ratchet(

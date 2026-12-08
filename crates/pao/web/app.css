@@ -298,7 +298,7 @@ summary:hover { color: var(--text); }
   .cols { grid-template-columns: minmax(0, 1fr); }
   .colmain, .colside { display: contents; }
   .p-live { order: 1; } .p-ticket { order: 2; } .p-orders { order: 3; } .p-positions { order: 4; }
-  .p-sims { order: 5; } .p-events { order: 6; } .p-fees { order: 7; }
+  .p-sims { order: 5; } .p-events { order: 6; } .p-fees { order: 7; } .p-alerts { order: 8; }
   .thead { grid-template-columns: minmax(0, 1fr); }
   main { border-inline: 0; }
 }
@@ -309,3 +309,4 @@ summary:hover { color: var(--text); }
   .plate, input, select, .seg span { transition: none; }
 }
 .presets { display: grid; gap: 6px; padding-bottom: 12px; border-bottom: 1px solid var(--line); }
+input[type="checkbox"] { width: auto; min-height: 0; accent-color: var(--green); }

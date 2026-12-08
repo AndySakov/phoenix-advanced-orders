@@ -26,4 +26,4 @@ Static UI in `crates/pao/web/` (index.html, app.css, app.js, api.js, wallet.js, 
 - Held: branch `ui/scale-out-2`, the scale-out ticket, until #54 accepts `scale_out` in `POST /api/orders`.
 - Checked on the live server: the page's own decode passes on the real delegate Review served by #45 (`signable: true`, every server check ok). Real account data from #36 renders: several markets, a stop on a market with no position, duplicate stop entries.
 - Not verified: the Sign button with a real wallet (only Temi signs).
-- Follow-up: the tunnel host from #32 is `ratchet-app.teminife.com`, outside the `?api=` allowlist (`*.ratchet.teminife.com`). Same-origin use there works; only a cross-origin `?api=` pointing at it would be refused.
+- Alerts (#57): trader view panel with browser notifications from `/api/alerts/stream` and webhook register, test, status and remove. `?api=` now also allows https://ratchet-app.teminife.com (the tunnel host).
