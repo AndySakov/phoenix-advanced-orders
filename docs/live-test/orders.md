@@ -17,7 +17,7 @@ Shadow mode: every transaction is simulated against mainnet; nothing is sent.
 - Bracket over the recorded SOL session: `cargo test -p pao --test bracket_replay` (2 pass).
   Failure case: set the take-profit in `a_wide_trail_rides_up_to_the_take_profit` to 5720 and it
   fails (SOL never reaches 57.20).
-- In the app, http://127.0.0.1:8400 (needs [runtime] #31 and the app's runtime wire-up): watch
+- In the app, http://127.0.0.1:8400 (after this merges): watch
   a trader with a SOL position, arm a bracket (trail 20 bps, take-profit a little above the
   mark). Expect a step "bracket armed at mark X → one native order: stop leg S, take-profit leg
   T" and a sim `ok: true`. Failure case: a take-profit below a long's mark puts the order in
