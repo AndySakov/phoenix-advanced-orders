@@ -17,9 +17,6 @@ use crate::executor::{Delegation, Executor, NativeStop};
 use crate::register::SYSTEM;
 use crate::rpc::SolanaRpc;
 
-/// A Phoenix trader account (Temi's, pda 0 sub 0, from `pao register-page`). Public key only.
-const DEFAULT_TRADER: &str = "27M9AcMzK8p6S5T5kJtyiPRDGaNT8pVxBjmbe3r4cYLD";
-
 fn legacy(ixs: &[Instruction], payer: Pubkey, blockhash: Hash) -> Vec<u8> {
     let message = Message::new_with_blockhash(ixs, Some(&payer), &blockhash);
     let n = message.header.num_required_signatures;
@@ -31,10 +28,11 @@ fn legacy(ixs: &[Instruction], payer: Pubkey, blockhash: Hash) -> Vec<u8> {
 
 pub async fn run(args: Vec<String>) -> anyhow::Result<()> {
     anyhow::ensure!(args.len() <= 1, "usage: pao privy proof [trader_account]");
-    let trader: Pubkey = args
-        .first()
-        .map_or(DEFAULT_TRADER, String::as_str)
-        .parse()?;
+    // Default: our builder's own trader account (pda 0, sub 0), from `pao register-page`.
+    let trader: Pubkey = match args.first() {
+        Some(a) => a.parse()?,
+        None => crate::register::pinned_trader_account(crate::executor::our_builder()),
+    };
     let privy = Privy::from_env(std::path::Path::new("keys"))?.ok_or_else(|| {
         anyhow::anyhow!("PRIVY_APP_ID and PRIVY_APP_SECRET must be set (2password run --env ...)")
     })?;
