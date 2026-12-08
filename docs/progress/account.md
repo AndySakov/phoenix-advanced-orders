@@ -20,6 +20,11 @@ Owner: `pao::account` (`crates/pao/src/account.rs`).
   cached 5 minutes per (symbol, max). Concurrent callers wait on one scan.
   Suggestion for app-server: call it once at startup so the first click is cached.
 
+## Checked against Phoenix's API
+`GET /v1/view/trader/4jFc9m…` at slot 479066591: `collateralBalance` 25.793414, `entryPrice`
+59.84 and `unrealizedPnl` -0.6889 (at mark 59.01) match ours; Phoenix lists unsettled funding
+(-0.003735) separately.
+
 ## How the numbers are derived
 - Entry price: Phoenix's effective entry, `|virtual quote lots| / |base lots|`.
 - Unrealized PnL: `base * mark + virtual quote`, Phoenix's own `calculate_unrealized_pnl`,
@@ -31,3 +36,12 @@ Owner: `pao::account` (`crates/pao/src/account.rs`).
   contract lists it as a number; the UI should show "no mark").
 - Positions on markets missing from `data/exchange/exchange.json` are listed by asset id in
   `unknown_assets` rather than shown with invented sizes.
+
+## Wired into `pao app`
+- `/api/trader/{trader}`, `/api/wallet/{owner}/traders`, `/api/sample-traders` call
+  `pao::account`; conversions to `app::types` live in `account.rs` so the app module only
+  changes handler bodies. 404 for no trader account, 400 for an unknown market, 502 with the
+  reason when RPC or Phoenix's API fails.
+- `serve()` starts the SOL sample scan at startup.
+- Measured on public RPC: trader about 1 s, wallet about 6 s (`getProgramAccounts` by
+  authority), samples 27 s cold, 0.03 s cached.
