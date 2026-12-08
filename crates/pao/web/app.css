@@ -86,7 +86,9 @@ p { margin: 0; }
 .mark .sub { font-weight: 500; font-size: 0.8125rem; color: var(--ink-2); letter-spacing: 0; }
 @media (max-width: 640px) { .mark .sub { display: none; } }
 .crumbs { display: flex; gap: 8px; align-items: center; font-size: 0.875rem; color: var(--ink-2); }
-.walletbox { margin-left: auto; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.about { margin-left: auto; font-size: 0.8125rem; font-weight: 600; white-space: nowrap; }
+@media (max-width: 640px) { .about { display: none; } }
+.walletbox { margin-left: 16px; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .walletname { font-size: 0.8125rem; font-weight: 600; }
 
 /* Plates: buttons and button-links */
@@ -282,3 +284,5 @@ summary { cursor: pointer; }
 .calc { display: grid; gap: 6px; margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--rule-soft); }
 .calc input { width: 7.5rem; }
 .calc select { width: auto; }
+.note { background: var(--spare); border: 2px solid var(--ink); border-radius: var(--r); padding: 10px 14px; font-size: 0.875rem; max-width: 100%; }
+.grid td.result { min-width: 9rem; max-width: 28rem; font-size: 0.8125rem; overflow-wrap: anywhere; }
