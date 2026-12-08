@@ -49,4 +49,12 @@
 
 ## Not verified
 - No wallet has signed one of *our* delegations.
-- Not wired into `pao app` yet: that's the app-server stream's `POST /api/delegate|revoke`.
+- No wallet has signed through the Ratchet UI.
+
+## Wired (#45)
+- `POST /api/delegate`, `POST /api/revoke` serve `delegation::Review`; `POST /api/delegate/verify`
+  serves `delegation::Landed`. The UI polls the trader view after signing; verify isn't used by it yet.
+
+## Follow-ups
+- The app is public via the tunnel: these routes let anyone trigger RPC reads and a simulation,
+  unthrottled. Nothing signs or sends.
