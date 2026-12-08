@@ -90,8 +90,8 @@
       ctx.setLineDash([]);
       ctx.font = "500 11px " + SANS; ctx.fillStyle = C.muted; ctx.textAlign = "right";
       ctx.fillText("your stop 55.80", g.L + g.w - 6, yo + 10);
-      if (s.cross) ctx.fillText("BTC " + (s.cross.below ? "≤ " : "≥ ") + int(s.cross.level) + " closes " + s.cross.pct + "%", g.L + g.w - 6, YB(s.cross.level) + (s.cross.below ? 10 : -10));
       ctx.textAlign = "left";
+      if (s.cross) ctx.fillText("BTC " + (s.cross.below ? "≤ " : "≥ ") + int(s.cross.level) + " closes " + s.cross.pct + "%", g.L + 36, YB(s.cross.level) + (s.cross.below ? 10 : -10));
 
       const series = (get, Y, from, to, color, w) => {
         ctx.strokeStyle = color; ctx.lineWidth = w; ctx.lineJoin = "round"; ctx.beginPath();
@@ -123,12 +123,12 @@
         ctx.beginPath(); ctx.moveTo(x, yb); ctx.lineTo(x, ys); ctx.stroke(); ctx.setLineDash([]);
         ring(x, yb, C.text); ring(x, ys, C.text);
         const close = result.steps.find((x) => x.kind === "close" && x.why === "cross");
-        label(close ? "sold " + solOf(close.lots) + " SOL" : "fired, already flat", x, ys - 16, C.text, g);
+        label(close ? "sold " + solOf(close.lots) + " SOL" : "fired, already flat", x, ys + 20, C.text, g);
       }
       if (crossStep && crossStep.i <= cur) {
         const x = X(crossStep.i), y = YS(crossStep.stop);
-        ring(x, y, C.red);
-        label("stop " + px(crossStep.stop) + " crossed", x, y + 20, C.red, g);
+        ring(x, y, C.green);
+        label("stop hit at " + px(crossStep.stop), x, y + 20, C.text, g);
       }
       ctx.font = "500 11px " + SANS; ctx.fillStyle = C.muted; ctx.textAlign = "left";
       ctx.fillText("SOL", g.L + 4, g.T + 6); ctx.fillText("BTC", g.L + 4, g.btcT + 6);
@@ -215,6 +215,7 @@
     if (!s.trailBps && s.cross && s.cross.below && s.cross.level === 45700 && s.cross.pct === 50) return "cross";
     return null;
   }
+  function word(el, n, w) { el.textContent = n || w; el.classList.toggle("word", !n); }
   function tryRender(i, result) {
     const s = trySettings();
     const slot = tape[i].slot;
@@ -227,11 +228,12 @@
 
     if (s.trailBps && stop !== null) {
       f.stop.textContent = px(stop);
-      const d = stop - OWN_STOP;
-      f.moved.textContent = d > 0 ? "+" + px(d) : "not yet";
+      const armed = done.find((x) => x.kind === "armed" || x.kind === "kept");
+      const d = armed ? stop - armed.stop : 0;
+      word(f.moved, d > 0 ? "+" + px(d) : null, "not yet");
     } else {
       f.stop.textContent = "55.80";
-      f.moved.textContent = s.trailBps ? "not yet" : "off";
+      word(f.moved, null, s.trailBps ? "not yet" : "off");
     }
     let out = 0;
     closes.forEach((c) => {
@@ -255,6 +257,8 @@
   }
   const tryBoard = Board($("#try-board"), trySettings, tryRender);
   function changed() {
+    f.trail.disabled = !f.trailOn.checked;
+    [f.crossDir, f.crossLevel].concat([...document.querySelectorAll('input[name="pct"]')]).forEach((x) => (x.disabled = !f.crossOn.checked));
     f.trailOut.textContent = (f.trail.value / 100).toFixed(2) + "%";
     preset = matchPreset(trySettings());
     f.mode.textContent = preset
@@ -274,6 +278,61 @@
   document.querySelectorAll('input[name="pct"]').forEach((r) => r.addEventListener("change", changed));
   f.reset.addEventListener("click", () => { f.trailOn.checked = true; f.trail.value = 80; f.crossOn.checked = false; changed(); });
 
+  function problemChart(canvas) {
+    const ctx = canvas.getContext("2d");
+    const res = E.run(tape, { trailBps: 80, liveStop: OWN_STOP, lots: LOTS, cross: null });
+    const hit = res.steps.find((x) => x.kind === "crossed");
+    const ratchets = res.steps.filter((x) => x.kind === "ratchet");
+    const last = ratchets[ratchets.length - 1];
+    const endMs = tape[0].ms + 300000;
+    let n = tape.findIndex((r) => r.ms > endMs); if (n < 0) n = tape.length;
+    function draw() {
+      const r = canvas.getBoundingClientRect(), dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const W = r.width, H = r.height;
+      canvas.width = Math.round(W * dpr); canvas.height = Math.round(H * dpr); ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      const L = 12, R = W < 560 ? 52 : 66, T = 22, B = 44, w = W - L - R, h = H - T - B;
+      let lo = OWN_STOP, hi = -Infinity;
+      for (let i = 0; i < n; i++) { lo = Math.min(lo, tape[i].sol); hi = Math.max(hi, tape[i].sol); }
+      lo -= 8; hi += 8;
+      const X = (i) => L + (i / (n - 1)) * w, Y = (v) => T + (1 - (v - lo) / (hi - lo)) * h;
+      ctx.clearRect(0, 0, W, H); ctx.lineWidth = 1; ctx.textBaseline = "middle";
+      ctx.font = "400 10.5px " + MONO;
+      for (let v = Math.ceil(lo / 25) * 25; v <= hi; v += 25) {
+        const y = Math.round(Y(v)) + 0.5;
+        ctx.strokeStyle = C.line; ctx.beginPath(); ctx.moveTo(L, y); ctx.lineTo(L + w, y); ctx.stroke();
+        ctx.fillStyle = C.muted; ctx.textAlign = "left"; ctx.fillText(px(v), L + w + 10, y);
+      }
+      ctx.font = "500 11px " + SANS; ctx.fillStyle = C.muted;
+      for (let m = 0; m <= 5; m += W < 560 ? 2.5 : 1) { const i = Math.min(n - 1, tape.findIndex((r) => r.ms >= tape[0].ms + m * 60000)); ctx.textAlign = m === 0 ? "left" : m === 5 ? "right" : "center"; ctx.fillText(m === 0 ? "start" : m + " min", X(i), H - 8); }
+      ctx.setLineDash([4, 4]); ctx.strokeStyle = C.muted;
+      const yo = Math.round(Y(OWN_STOP)) + 0.5; ctx.beginPath(); ctx.moveTo(L, yo); ctx.lineTo(L + w, yo); ctx.stroke(); ctx.setLineDash([]);
+      ctx.textAlign = "right"; ctx.fillText("your stop 55.80", L + w - 6, yo + 11);
+      ctx.strokeStyle = C.text; ctx.lineWidth = 1.4; ctx.lineJoin = "round"; ctx.beginPath();
+      for (let i = 0; i < n; i++) { i ? ctx.lineTo(X(i), Y(tape[i].sol)) : ctx.moveTo(X(i), Y(tape[i].sol)); }
+      ctx.stroke();
+      ctx.strokeStyle = C.green; ctx.lineWidth = 2.5; ctx.lineJoin = "miter"; ctx.beginPath();
+      let prev = null;
+      for (let i = 0; i <= hit.i; i++) {
+        const v = res.stopAt[i]; if (v === null) continue;
+        if (prev === null) ctx.moveTo(X(i), Y(v)); else if (v !== prev) { ctx.lineTo(X(i), Y(prev)); ctx.lineTo(X(i), Y(v)); }
+        prev = v;
+      }
+      ctx.stroke();
+      ctx.textAlign = "left"; ctx.fillStyle = C.green; ctx.fillText("Ratchet's stop", X(Math.round(ratchets[1].i * 3)), Y(ratchets[1].to) + 13);
+      [[0, res.stopAt[0]], [last.i, last.to], [hit.i, hit.stop]].forEach(([i, v], k) => {
+        const x = X(i), y = Y(v) + (k === 2 ? 0 : 0);
+        ctx.fillStyle = C.panel; ctx.strokeStyle = k === 2 ? C.green : C.text; ctx.lineWidth = 1.5;
+        const cx = x + (k === 0 ? 10 : 0), cy = k === 0 ? Y(OWN_STOP) + 16 : k === 1 ? y + 16 : y;
+        ctx.beginPath(); ctx.arc(cx, cy, 9, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+        ctx.fillStyle = C.text; ctx.textAlign = "center"; ctx.font = "500 10.5px " + MONO;
+        ctx.fillText(String(k + 1), cx, cy + 0.5);
+        ctx.font = "500 11px " + SANS;
+      });
+    }
+    draw();
+    new ResizeObserver(draw).observe(canvas);
+  }
+
   const heroBoard = Board($("#hero-board"), () => ({ trailBps: 80, liveStop: OWN_STOP, lots: LOTS, cross: null }), null);
 
   document.querySelectorAll("[data-play-pitch]").forEach((a) => a.addEventListener("click", () => {
@@ -283,6 +342,6 @@
 
   fetch("data/sol-btc-600s.tsv")
     .then((r) => { if (!r.ok) throw new Error(r.status); return r.text(); })
-    .then((text) => { tape = E.parseTape(text); heroBoard.start(); tryBoard.start(); changed(); })
+    .then((text) => { tape = E.parseTape(text); problemChart(document.getElementById("problem-chart")); heroBoard.start(); tryBoard.start(); changed(); })
     .catch(() => { document.querySelectorAll(".board-fail").forEach((p) => (p.hidden = false)); });
 })();

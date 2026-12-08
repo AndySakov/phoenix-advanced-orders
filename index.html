@@ -10,9 +10,9 @@
 <meta property="og:image" content="media/posters/pitch.webp">
 <meta name="theme-color" content="#0e0e0f">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230e0e0f'/%3E%3Cpath d='M6 24h6v-5h6v-5h8' stroke='%233ddc84' stroke-width='3' fill='none'/%3E%3C/svg%3E">
-<link rel="preload" href="assets/fonts/inter-tight-latin.woff2" as="font" type="font/woff2" crossorigin>
-<link rel="preload" href="assets/fonts/inter-latin.woff2" as="font" type="font/woff2" crossorigin>
-<link rel="stylesheet" href="assets/site.css">
+<link rel="preload" href="assets/fonts/inter-tight-latin.woff2?v=83d548cd73" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="assets/fonts/inter-latin.woff2?v=c940764593" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="assets/site.css?v=ddf4cf91e6">
 </head>
 <body>
 <a class="skip" href="#main">Skip to content</a>
@@ -55,30 +55,21 @@
 
 <section class="sec" id="how" aria-labelledby="how-title">
   <p class="kicker">The problem, told plainly</p>
-  <h2 id="how-title">Your stop sits still. The price doesn't.</h2>
-  <p class="sub">The same 18.11 SOL long on the same ten minutes. Left, the stop you set and left. Right, Ratchet.</p>
-  <ol class="timeline">
-    <li>
-      <div class="side"><h3>You set a stop</h3><p>A fixed price under the market.</p><p class="num">stop 55.80</p></div>
-      <span class="t num">0:00</span>
-      <div class="side right"><h3>Ratchet arms</h3><p>0.80% behind the price, tighter than yours.</p><p class="num g">stop 55.86</p></div>
-    </li>
-    <li>
-      <div class="side"><h3>SOL climbs</h3><p>Your stop doesn't move.</p><p class="num">stop 55.80</p></div>
-      <span class="t num">2:59</span>
-      <div class="side right"><h3>The stop climbs with it</h3><p>Five steps up, never down.</p><p class="num g">stop 56.36</p></div>
-    </li>
-    <li>
-      <div class="side"><h3>SOL falls back</h3><p>Nothing happens until 55.80.</p><p class="num">stop 55.80</p></div>
-      <span class="t num">3:40</span>
-      <div class="side right"><h3>The stop is hit</h3><p>It fires 0.56 higher than yours would.</p><p class="num r">stop 56.36 hit</p></div>
-    </li>
-    <li class="end">
-      <div class="side"><p class="k">Your floor</p><p class="big num">$1,010.54</p></div>
-      <span class="t"></span>
-      <div class="side right"><p class="k">Ratchet's floor</p><p class="big num g">$1,020.68</p></div>
-    </li>
-  </ol>
+  <p class="big-num num g" aria-hidden="true">+1.0%</p>
+  <h2 id="how-title" class="h2-line">Ratchet raised your worst-case exit by 1.0% in four minutes.</h2>
+  <p class="sub small">0.56 on 55.80, or $10.14 on 18.11 SOL.</p>
+  <figure class="panel annot">
+    <canvas id="problem-chart" role="img" aria-label="The first five minutes of the SOL tape: your stop flat at 55.80, Ratchet's stop climbing in steps from 55.86 to 56.36, where the price meets it"></canvas>
+    <ol class="steps">
+      <li><span class="n num">1</span><span><b>At the start</b>, Ratchet arms 0.80% behind the price, at 55.86.</span></li>
+      <li><span class="n num">2</span><span><b>3 min in</b>, after five steps up, the stop is at 56.36.</span></li>
+      <li><span class="n num">3</span><span><b>4 min in</b>, SOL falls back to 56.36 and the stop is hit. The floor is 56.36, not 55.80.</span></li>
+    </ol>
+  </figure>
+  <div class="worst">
+    <p><span>Worst case with your stop</span><b class="num">$1,010.54</b></p>
+    <p><span>Worst case with Ratchet</span><b class="num g">$1,020.68</b></p>
+  </div>
 </section>
 
 <section class="sec" id="try" aria-labelledby="try-title">
@@ -128,19 +119,20 @@
 
 <section class="sec" id="safety" aria-labelledby="safety-title">
   <p class="kicker">Safety</p>
-  <h2 id="safety-title">Can trade. Can't withdraw.</h2>
-  <p class="sub">You approve one key that can place and cancel orders on your account, never withdraw. Take it back in one click.</p>
+  <h2 id="safety-title">Withdrawals disabled by design.</h2>
+  <p class="sub">Ratchet's key can place and cancel orders on your account, but it can't withdraw your money. Only you can withdraw, and you can revoke the key in one click.</p>
   <ul class="features">
     <li><h3>Trailing stop</h3><p>Your stop follows the price up and never loosens, so a rally you didn't sell still leaves you with a higher floor.</p></li>
     <li><h3>Cross-market orders</h3><p>Let one market act on another: if BTC breaks a level, close part of your SOL. It fires once.</p></li>
     <li><h3>Stays live if we go offline</h3><p>Ratchet moves Phoenix's own stop rather than keeping one on a server, so if Ratchet stops, your last stop stays in place on Phoenix.</p></li>
+    <li><h3>Take-profit ladder</h3><p>Sell in pieces at the prices you pick, each level once, never more than you asked.</p></li>
+    <li><h3>Alerts</h3><p>Get a webhook call when an order arms, moves your stop, fires or closes.</p></li>
   </ul>
-  <p class="next"><span>Next</span> Auto-protect, breakeven stop, take-profit ladder, alerts.</p>
+  <p class="next"><span>Next</span> Auto-protect, breakeven stop.</p>
   <p class="how-link"><a href="https://github.com/AndySakov/phoenix-advanced-orders#delegated-position-authority">How we checked</a></p>
 </section>
 
 <section class="sec" id="real" aria-labelledby="real-title">
-  <p class="kicker">What's real</p>
   <h2 id="real-title">What is real and what is not</h2>
   <div class="lists">
     <div>
@@ -176,9 +168,8 @@
   </figure>
   <div class="cta">
     <a class="btn btn-lg" href="https://ratchet-app.teminife.com">Open the app</a>
-    <a class="btn btn-lg btn-ghost" href="https://github.com/AndySakov/phoenix-advanced-orders">Code on GitHub</a>
-    <a class="btn btn-lg btn-ghost" href="media/demo.mp4">Terminal demo, 1:55</a>
   </div>
+  <p class="how-link"><a href="https://github.com/AndySakov/phoenix-advanced-orders">Code on GitHub</a></p>
 </section>
 
 </main>
@@ -187,7 +178,7 @@
   <p>Ratchet, advanced orders for Phoenix. Built by Temi for the Solana Foundation Perps &amp; Prediction Markets hackathon, December 2026. Phoenix and Solana are named for what this builds on; neither endorses it.</p>
 </footer>
 
-<script src="assets/engine.js"></script>
-<script src="assets/app.js"></script>
+<script src="assets/engine.js?v=a5fc738dd1"></script>
+<script src="assets/app.js?v=40f1b9e9b7"></script>
 </body>
 </html>
