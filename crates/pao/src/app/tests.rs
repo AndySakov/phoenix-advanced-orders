@@ -179,6 +179,16 @@ async fn every_order_kind_parses_with_its_defaults() {
             json!({ "ref_symbol": "BTC", "direction": "above", "level": 46200.0, "action": { "stop_price": 61.5 } }),
             json!({ "ref_symbol": "BTC", "direction": "above", "level": 46200.0, "action": { "stop_price": 61.5 } }),
         ),
+        (
+            "auto_protect",
+            json!({ "trail_bps": 150 }),
+            json!({ "trail_bps": 150 }),
+        ),
+        (
+            "auto_protect",
+            json!({ "trail_bps": 75, "symbols": ["SOL", "BTC"] }),
+            json!({ "trail_bps": 75, "symbols": ["SOL", "BTC"] }),
+        ),
     ] {
         let (status, body) = call(
             &app,
@@ -520,4 +530,74 @@ async fn only_whoever_placed_an_order_can_cancel_it() {
     let (status, body) = call_with(&app, "DELETE", "/api/orders/ord-1", None, &alice).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["state"], "cancelled");
+}
+
+#[tokio::test]
+async fn templates_lists_the_presets() {
+    let (status, body) = call(&app(), "GET", "/api/templates", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let first = &body[0];
+    assert_eq!(first["id"], "protect-my-gains");
+    assert_eq!(first["kind"], "auto_protect");
+    assert_eq!(first["scope"], "account");
+    assert_eq!(first["params"]["trail_bps"], 150);
+    assert_eq!(body.as_array().unwrap().len(), 5);
+}
+
+#[test]
+fn every_template_parses_and_validates_as_an_order() {
+    for t in crate::templates::templates() {
+        let spec: OrderSpec =
+            serde_json::from_value(json!({ "kind": t.kind, "params": t.params })).unwrap();
+        assert_eq!(validate(&spec), Ok(()), "{}", t.id);
+    }
+}
+
+#[tokio::test]
+async fn breakeven_is_refused_without_an_entry_price() {
+    // The fake trader account carries no entry cost.
+    let (status, body) = call(
+        &app(),
+        "POST",
+        "/api/orders",
+        Some(json!({ "trader": TRADER, "symbol": "SOL", "kind": "breakeven", "params": { "trigger_profit_pct": 2.0 } })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        body["error"],
+        "the SOL position has no entry price to move the stop to"
+    );
+}
+
+#[tokio::test]
+async fn bad_protect_and_breakeven_params_are_refused() {
+    let app = app();
+    for (kind, params, error) in [
+        (
+            "breakeven",
+            json!({ "trigger_profit_pct": 0.0 }),
+            "trigger_profit_pct must be over 0 and under 100",
+        ),
+        (
+            "auto_protect",
+            json!({ "trail_bps": 150, "symbols": [] }),
+            "symbols, if given, must name at least one market",
+        ),
+        (
+            "auto_protect",
+            json!({ "trail_bps": 6000 }),
+            "trail_bps must be 1..=5000",
+        ),
+    ] {
+        let (status, body) = call(
+            &app,
+            "POST",
+            "/api/orders",
+            Some(json!({ "trader": TRADER, "symbol": "SOL", "kind": kind, "params": params })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{kind}");
+        assert_eq!(body["error"], error);
+    }
 }
