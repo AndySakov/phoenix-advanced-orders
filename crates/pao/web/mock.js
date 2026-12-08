@@ -155,7 +155,7 @@ export function createMock() {
       const sid = `demo-${++seq}`;
       routes.find((r) => r[0] === "POST" && String(r[1]).includes("orders"))[2]([], { trader: t.trader, symbol: "SOL", kind: "trailing", params: { trail_bps: 80 } });
       routes.find((r) => r[0] === "POST" && String(r[1]).includes("orders"))[2]([], { trader: t.trader, symbol: "SOL", kind: "cross", params: { ref_symbol: "BTC", direction: "below", level: round(marks.BTC * 0.995), action: { close_pct: 50 } } });
-      setTimeout(() => emit({ type: "step", order_id: sid, kind: "demo", step: "source", slot, detail: "mock: tape replayed as invented marks" }), 600);
+      setTimeout(() => emit({ type: "step", order_id: sid, kind: "demo", step: "source", slot, detail: "mock: the demo marks are invented" }), 600);
       return { session_id: sid, trader: t.trader };
     }],
     ["GET", /^\/api\/fees$/, (_, __, q) => {

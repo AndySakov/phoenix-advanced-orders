@@ -20,8 +20,8 @@ Open http://127.0.0.1:8400/. For invented data without the server: `python3 -m h
 - Transactions: a failed simulation shows its whole error, wrapped. (failure)
 - Builder fees: "What would a close pay?" 10000 USDC of SOL shows Phoenix's fee and the builder's 5 bps of the rest; without the fees route it says "the server returned no estimate". (failure)
 
-## Replay
-- "Play the demo": marks stream for SOL and BTC. Once the runtime drives it, an "About this replay" box says how the tape was rebased onto today's marks.
+## Demo
+- "Play the demo": marks stream for SOL and BTC. Once the runtime drives it, an "About this demo" box says how the recorded marks were rebased onto today's. The heading reads "Demo", the crumb "Accounts / Demo", the stream state "playing".
 
 ## Wallet
 - With a Solana wallet unlocked, "Connect wallet" appears top right (with the wallet's icon, never its name); your traders list (takes a few seconds on public RPC).
@@ -58,3 +58,4 @@ At https://ratchet-app.teminife.com, Watch trader PFaQCgKcY7Zq46Svam4GPveopudgUU
 6. Owner wallet connected (4oHE…zYMZ): the header shows a white "Enable trading" button that opens the delegate Review. Once delegated it reads "Trading enabled" with Revoke in its menu.
 7. 390 px wide: summary in two columns, the tabs scroll, each position is a stacked block with labelled figures, and the positions panel comes before the chart.
 8. Failure case: open `#/trader/` with an address that isn't a Phoenix trader. The header reads "Couldn't read trader …" with Try again, the summary strip is gone, and Positions reads "Positions unavailable." If only Phoenix's margin read fails, the summary shows "unavailable" (hover for the reason).
+9. Wording: nowhere in the app says "replay" or "tape". Start page card "Play the demo"; with a wallet that has no trader, the card says "watch a public trader or play the demo".

@@ -133,7 +133,7 @@ function route() {
   }
   if (view === "demo" && arg) {
     const sid = decodeURIComponent(arg.split("?")[0]);
-    crumbs.replaceChildren(h("a", { href: "#/" }, "Accounts"), h("span", "/"), h("span", "Replay"));
+    crumbs.replaceChildren(h("a", { href: "#/" }, "Accounts"), h("span", "/"), h("span", "Demo"));
     return traderView(q.get("trader"), sid);
   }
   crumbs.replaceChildren();
@@ -180,7 +180,7 @@ function startView() {
       if (!list.length) {
         mine.replaceChildren(
           h("p", "This wallet has no Phoenix trader account."),
-          h("p.muted", "Open one at Phoenix to arm orders on your own positions. Meanwhile, watch a public trader or play the replay."),
+          h("p.muted", "Open one at Phoenix to arm orders on your own positions. Meanwhile, watch a public trader or play the demo."),
         );
         return;
       }
@@ -268,7 +268,7 @@ function traderView(traderAddr, sessionId) {
     const t = V.trader;
     if (!t) return;
     let control;
-    if (sessionId) control = h("span.hstate", "Replay");
+    if (sessionId) control = null;
     else if (isOwner() && !t.delegated_to_app) control = h("button.plate.plate-primary", { type: "button", onclick: () => doReview("delegate") }, "Enable trading");
     else if (isOwner()) {
       control = h("details.menu",
@@ -277,7 +277,7 @@ function traderView(traderAddr, sessionId) {
     } else control = h("span.hstate", { title: "Connect the owner wallet to enable trading." }, "Viewing read-only");
     els.head.replaceChildren(
       h("div.ident",
-        h("h1", sessionId ? "Replay" : "Trader"),
+        h("h1", sessionId ? "Demo" : "Trader"),
         sessionId ? null : addr(t.trader, fmt.short(t.trader)),
         sessionId ? null : h("span.small.muted", { title: `Owner ${t.owner}` }, "Owner ", addr(t.owner)),
         t.stub ? h("span.stubflag", "placeholder data") : null,
@@ -581,8 +581,8 @@ function traderView(traderAddr, sessionId) {
       throttle("ticketPreview", () => els.ticket.firstChild && els.ticket.firstChild.dispatchEvent(new Event("marks")), 500);
     } else if (e.type === "step") {
       if (e.kind === "demo") {
-        els.note.replaceChildren(h("p.note", { role: "status" }, h("strong", "About this replay: "), e.detail || e.step));
-        pushFeed({ kind: "system", text: `Replay ${e.step}${e.detail ? `: ${e.detail}` : ""}` });
+        els.note.replaceChildren(h("p.note", { role: "status" }, h("strong", "About this demo: "), e.detail || e.step));
+        pushFeed({ kind: "system", text: `Demo ${e.step}${e.detail ? `: ${e.detail}` : ""}` });
         return;
       }
       pushFeed({ kind: "orders", text: `${KIND_LABEL[e.kind] || e.kind} ${e.order_id}: ${e.step}${e.detail ? `, ${e.detail}` : ""}`, symbol: V.orders.get(e.order_id)?.symbol });
@@ -608,7 +608,7 @@ function traderView(traderAddr, sessionId) {
   const timers = {};
   function throttle(k, fn, ms) { if (timers[k]) return; timers[k] = setTimeout(() => { timers[k] = 0; fn(); }, ms); }
 
-  els.head.replaceChildren(h("div.ident", h("h1", sessionId ? "Replay" : "Trader"), h("span.skel.w8")));
+  els.head.replaceChildren(h("div.ident", h("h1", sessionId ? "Demo" : "Trader"), h("span.skel.w8")));
   renderPositions(); renderOrders(); renderTx(); renderAcctTabs(); renderTicket();
   loadTrader(); loadOrders();
   api.templates().then((ts) => { V.templates = Array.isArray(ts) ? ts : []; renderTicket(); }).catch(() => { V.templates = []; });
@@ -616,7 +616,7 @@ function traderView(traderAddr, sessionId) {
   stream(sessionId ? { session: sessionId } : { trader: traderAddr }, onEvent, (st) => {
     // A reconnect usually means the server restarted and forgot its orders: show what it has now.
     if (st === "open") { if (opened) { loadOrders(); if (!sessionId) loadTrader(); } opened = true; }
-    els.streamState.textContent = st === "open" ? (sessionId ? "replaying" : "streaming") : st === "retrying" ? "reconnecting..." : "stream closed";
+    els.streamState.textContent = st === "open" ? (sessionId ? "playing" : "streaming") : st === "retrying" ? "reconnecting..." : "stream closed";
     els.streamState.className = `small ${st === "open" ? "ok" : "muted"}`;
   }).then((close) => { S.close = close; }).catch((e) => { els.streamState.textContent = `no stream: ${e.message}`; });
 }
@@ -772,7 +772,7 @@ function ticket(V, { onArmed, isReplay }) {
   wrap.append(...[presetRow, seg,
     ACCOUNT_KINDS.has(V.kind) ? null : h("label.field", h("span", "Position"), positions.length ? symSel : h("span.muted", "no open positions")),
     fields, preview, err, submit,
-    isReplay ? h("p.small.muted", "On the replay, orders run against the recorded tape.") : null].filter(Boolean));
+    isReplay ? h("p.small.muted", "In the demo, orders run against the recorded marks.") : null].filter(Boolean));
 
   const inputs = {};
   function num(name, label, value, attrs = {}) {
