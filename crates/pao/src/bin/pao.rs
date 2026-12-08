@@ -17,6 +17,8 @@
 
 #[path = "pao/delegation.rs"]
 mod delegation;
+#[path = "pao/health.rs"]
+mod health;
 #[path = "pao/register_page.rs"]
 mod register_page;
 
@@ -760,6 +762,9 @@ async fn main() -> anyhow::Result<()> {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     if argv.first().map(String::as_str) == Some("register-page") {
         return register_page::run(argv[1..].to_vec()).await;
+    }
+    if argv.first().map(String::as_str) == Some("health") {
+        return health::run(argv[1..].to_vec()).await;
     }
     if argv.first().map(String::as_str) == Some("delegation") {
         return delegation::run(argv[1..].to_vec()).await;
