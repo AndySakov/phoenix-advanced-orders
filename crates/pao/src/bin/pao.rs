@@ -767,6 +767,13 @@ async fn main() -> anyhow::Result<()> {
     if argv.first().map(String::as_str) == Some("app") {
         return pao::app::run_cli(argv[1..].to_vec()).await;
     }
+    if argv.first().map(String::as_str) == Some("templates") {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&pao::templates::templates())?
+        );
+        return Ok(());
+    }
     let args = parse(argv)?;
     let style = Style {
         tty: std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none(),

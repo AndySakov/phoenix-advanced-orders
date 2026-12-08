@@ -32,3 +32,9 @@ Until `pao app` serves the UI: `python3 -m http.server 8411 --bind 127.0.0.1 -d 
 - `curl -XPOST -H 'content-type: application/json' -d '{"speed":16}' http://127.0.0.1:8400/api/demo`
   returns a `session_id`; open `/api/stream?session=<id>` to see the tape's SOL and BTC marks.
 - http://127.0.0.1:8400/api/trader/not-a-key: 400 `trader is not a Solana address`.
+## [protect]
+Until `pao app` serves `/api/templates`, from `~/Code/rust/pao-live`:
+- `cargo run -q --bin pao -- templates` -> JSON list of 5 presets: "Protect my gains" (auto_protect,
+  trail_bps 150), "Weekend mode" (auto_protect, 75), "Breakeven after +2%" (breakeven,
+  trigger_profit_pct 2.0), "Trailing stop 1%" (trailing, 100), "Cap my loss at $100" (drawdown_guard, 100).
+- `cargo test -q -p pao --lib -- orders::auto_protect orders::breakeven templates` -> all pass.
