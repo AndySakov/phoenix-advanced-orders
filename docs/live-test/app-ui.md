@@ -33,3 +33,7 @@ Open http://127.0.0.1:8400/. For invented data without the server: `python3 -m h
 - Webhook: paste a https://webhook.site URL and Save: "0 delivered, 0 failed, 0 dropped". "Send a test alert": toast "Test alert delivered to the webhook: HTTP 200", webhook.site gets the JSON, the count goes to 1. Remove clears it.
 - Failure: Save `http://example.com/x`: "webhook_url must be https, not http". Block notifications for the site in the browser: the panel says they're blocked.
 
+## Scale out
+- Ticket "Scale out": up to four levels of price and %. The sentence lists them in the order they'd fill, says each becomes a native take-profit leg with a reduce-only close for what the keeper leaves, and names any level the mark has already passed.
+- Failures: no level filled, two levels at one price, or more than 100% in total each show their own message and disable Arm; anything the server still refuses shows its text.
+

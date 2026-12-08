@@ -646,7 +646,7 @@ function alertsPanel(where) {
 
 // ---------- order ticket ----------
 const STOP_KIND = { stop_loss: "stop loss", take_profit: "take profit", trigger_below: "trigger below (no position)", trigger_above: "trigger above (no position)" };
-const KIND_LABEL = { trailing: "Trailing stop", cross: "Cross-market", bracket: "Bracket", time_exit: "Time exit", drawdown_guard: "Drawdown guard" };
+const KIND_LABEL = { trailing: "Trailing stop", cross: "Cross-market", bracket: "Bracket", time_exit: "Time exit", drawdown_guard: "Drawdown guard", scale_out: "Scale out" };
 const TICK = 0.01;
 
 function describeParams(o) {
@@ -657,6 +657,7 @@ function describeParams(o) {
     case "bracket": return `trail ${fmt.pct(p.trail_bps)}, take profit ${fmt.price(p.take_profit_price)}`;
     case "time_exit": return `close ${p.close_pct ?? 100}% at ${new Date(p.at_unix_ms).toLocaleString([], { weekday: "short", hour: "2-digit", minute: "2-digit" })}`;
     case "drawdown_guard": return `close all at a ${fmt.usd(p.max_loss_usdc)} USDC loss`;
+    case "scale_out": return (p.levels || []).map((l) => `${l.pct}% at ${fmt.price(l.price)}`).join(", ");
     default: return "";
   }
 }
@@ -744,6 +745,14 @@ function ticket(V, { onArmed, isReplay }) {
       case "drawdown_guard":
         f = [num("max_loss_usdc", "Max loss (USDC)", 100, { min: 0.01 })];
         break;
+      case "scale_out": {
+        const steps = [[0.02, 30], [0.04, 30], [0.06, 40], [null, null]];
+        f = steps.flatMap(([d, pct], k) => [
+          num(`lvl_price_${k}`, `Level ${k + 1} price`, d != null && m ? nice(m * (long ? 1 + d : 1 - d)) : "", { min: 0 }),
+          num(`lvl_pct_${k}`, `Level ${k + 1} close (%)`, pct ?? "", { min: 1, max: 100, step: 1 }),
+        ]);
+        break;
+      }
     }
     fields.replaceChildren(...f);
     // keep the kind radio and position select in sync after a rebuild
@@ -785,6 +794,22 @@ function ticket(V, { onArmed, isReplay }) {
         if (!(close_pct >= 1 && close_pct <= 100)) return { error: "Close 1 to 100%." };
         return { symbol: s, params: { at_unix_ms: at, close_pct } };
       }
+      case "scale_out": {
+        const levels = [];
+        for (let k = 0; k < 4; k++) {
+          const pr = v(`lvl_price_${k}`), pc = v(`lvl_pct_${k}`);
+          if (pr === "" && pc === "") continue;
+          const price = Number(pr), pct = Math.round(Number(pc));
+          if (!(price > 0)) return { error: `Level ${k + 1}: set a price above zero.` };
+          if (!(pct >= 1 && pct <= 100)) return { error: `Level ${k + 1}: close 1 to 100%.` };
+          levels.push({ price, pct });
+        }
+        if (!levels.length) return { error: "Add at least one level." };
+        if (new Set(levels.map((l) => l.price)).size !== levels.length) return { error: "Two levels have the same price." };
+        const total = levels.reduce((a, l) => a + l.pct, 0);
+        if (total > 100) return { error: `The levels close ${total}% in total; at most 100%.` };
+        return { symbol: s, params: { levels } };
+      }
       case "drawdown_guard": {
         const max = n("max_loss_usdc");
         if (!(max > 0)) return { error: "Set a loss above zero." };
@@ -821,6 +846,14 @@ function ticket(V, { onArmed, isReplay }) {
         const mins = Math.round((at - Date.now()) / 60e3);
         const rel = mins > 0 ? (mins >= 120 ? `in ${Math.floor(mins / 60)} h ${mins % 60} min` : `in ${mins} min`) : "in the past";
         return `At ${isNaN(at) ? "?" : at.toLocaleString([], { weekday: "short", hour: "2-digit", minute: "2-digit" })} (${rel}), close ${v("close_pct") || "?"}% of the ${side} with a reduce-only market order.`;
+      }
+      case "scale_out": {
+        const b = build();
+        if (b.error) return `Close the ${side} in pieces as the mark reaches each level, each level once. ${now}.`;
+        const lv = [...b.params.levels].sort((a, c) => (long ? a.price - c.price : c.price - a.price));
+        const total = lv.reduce((a, l) => a + l.pct, 0);
+        const already = m != null ? lv.filter((l) => (long ? m >= l.price : m <= l.price)) : [];
+        return `Close ${lv.map((l) => `${l.pct}% at ${fmt.price(l.price)}`).join(", ")} of the ${side}, each level once${total < 100 ? `; ${100 - total}% stays open` : ""}. Each level becomes a native take-profit leg on Phoenix, and if the keeper leaves part of a level, a reduce-only close takes the rest 20 slots later. ${now}.${already.length ? ` ${already.length === 1 ? "One level is" : `${already.length} levels are`} already reached and would close at once.` : ""}`;
       }
       case "drawdown_guard": {
         const pnl = (V.trader?.positions || []).reduce((a, x) => a + (x.unrealized_pnl_usdc ?? 0), 0);
