@@ -30,7 +30,7 @@ Verified:
   saved run (`data/shadow/demo-replay-4jFc9m-*.txt`): armed 61.87 → 61.74, cross fires at
   BTC 46,100 and closes 241 of 482 at 61.78, trail crosses at 61.73, backstop due at slot
   478301932, closes at 61.72.
-- With closes failing (our builder isn't onboarded), the runtime simulates exactly 78
+- With closes failing (our builder wasn't onboarded yet), the runtime simulates exactly 78
   transactions over the tape, as the saved `-ours` run did (1 ratchet, 3 cross closes,
   74 backstop retries).
 - Handle tests through the runtime thread: add/list/cancel, live feed drives an order,
@@ -60,12 +60,12 @@ Not verified:
 - Before: SOL 59.02 now vs 61.87 on the tape, so every close was limited ~4.5% above today's
   bids: "no fill", a demo artefact. After (mainnet run): the ratchet simulates OK (stop 58.92
   on chain after) and closes reach Phoenix's matching, where they fail with
-  `TraderCapabilityDenied`: our builder's trader account isn't onboarded. The sim error now
-  says that in plain words.
+  `TraderCapabilityDenied`: our builder's trader account wasn't onboarded yet. The sim error
+  said that in plain words. Since then our builder was onboarded on 8 Dec (a deposit), and closes through it now pay the builder fee.
 - A demo stops each backstop after 3 closes that leave the position open (state `error`).
   Live orders stop after 10 (about 80 s), see below.
 
-BLOCKED: Temi: with our builder every demo close fails `TraderCapabilityDenied` until
+Resolved 2026-12-08: our builder was onboarded on 8 Dec (a deposit), and closes through it now pay the builder fee. Was BLOCKED: Temi: with our builder every demo close fails `TraderCapabilityDenied` until
 Phoenix onboards `27M9Ac…`. `pao demo --stand-in-builder` shows fills with someone else's
 registered builder (public key only, labelled). Should the app's demo do the same, labelled
 "stand-in builder"? I can add it in one small PR; until then the demo shows the real failure.
@@ -109,7 +109,7 @@ Ping [runtime] in your PR; I'll review or do the wiring if you'd rather.
 - Still cached between adds: an armed order sees the account as of the last add or stream open, not a flip in between.
 ## Live backstops stop retrying (21:40)
 - A fired live trailing order whose closes kept failing simulated a close every 20 slots for
-  good (watchdog follow-up on #31): with our builder not onboarded that is every fired order,
+  good (watchdog follow-up on #31): with our builder not yet onboarded that was every fired order,
   forever. It now moves to `error` after 10 closes (`LIVE_BACKSTOP_TRIES`), with the detail
   "the backstop closed 10 times, 20 slots apart, and the position is still N lots: the engine
   stops retrying".

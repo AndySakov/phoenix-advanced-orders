@@ -28,7 +28,7 @@ use serde::{Deserialize, Serialize};
 use solana_pubkey::Pubkey;
 use tokio::sync::{broadcast, mpsc, oneshot};
 
-pub use chain::{ChainShadow, LiveMarks};
+pub use chain::{ChainShadow, LiveMarks, simulate_live};
 pub use health::{HEALTH_EVERY_MS, HealthRead};
 
 use crate::mark::MarkTick;
@@ -228,10 +228,39 @@ pub enum Event {
         fill: Option<Fill>,
         /// The order's native stop as the simulation left it on chain, as a price.
         stop_after: Option<f64>,
+        /// Live traders only: what was sent for real, or why nothing was.
+        #[serde(flatten)]
+        live: LiveView,
     },
     Order {
         order: OrderView,
     },
+}
+
+/// A transaction's live fields: all absent for a shadow trader. `live` is set for a live
+/// trader's; `signature` and `status` (`sent`, `confirmed`, `finalized`, `failed`) once
+/// something was sent; `refused` when a guard refused to send.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct LiveView {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused: Option<String>,
+}
+
+impl From<&crate::live::Outcome> for LiveView {
+    fn from(o: &crate::live::Outcome) -> Self {
+        Self {
+            live: Some(true),
+            signature: o.signature.clone(),
+            status: o.status.clone(),
+            refused: o.refused.clone(),
+        }
+    }
 }
 
 /// An event with who it is about: a live trader's, or a demo session's.
@@ -381,6 +410,15 @@ impl Tx {
     }
 }
 
+/// A live send that finished landing, for the live world.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Landing {
+    pub trader: Pubkey,
+    /// What the order sees: the shadow result with the send's outcome, failed if it didn't
+    /// land.
+    pub sim: SimResult,
+}
+
 /// A simulation's outcome, in lots and ticks.
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct SimResult {
@@ -391,6 +429,8 @@ pub struct SimResult {
     pub fill: Option<FillLots>,
     /// The stop's trigger (ticks) if the simulation left it on chain.
     pub stop_after: Option<u64>,
+    /// Live traders only: the send.
+    pub live: Option<crate::live::Outcome>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -406,7 +446,18 @@ pub struct FillLots {
 #[allow(async_fn_in_trait)]
 pub trait Shadow {
     async fn trader(&self, trader: Pubkey) -> anyhow::Result<TraderInfo>;
+    /// Simulates `tx`. Never sends.
     async fn simulate(&self, who: &TraderInfo, tx: &Tx) -> SimResult;
+    /// What the live world runs: [`Shadow::simulate`], and for a live trader, the send. A send
+    /// that is still landing comes back with live status `sending`; its result arrives later
+    /// on [`Shadow::landings`]. Demo sessions only ever call [`Shadow::simulate`].
+    async fn execute(&self, who: &TraderInfo, tx: &Tx) -> SimResult {
+        self.simulate(who, tx).await
+    }
+    /// The finished landings of sends [`Shadow::execute`] started; `Some` once at most.
+    fn landings(&self) -> Option<mpsc::UnboundedReceiver<Landing>> {
+        None
+    }
     /// Phoenix's margin for `trader` and its funding rate on `symbols` (Hawkeye). The world's
     /// `seq` and `after_shadow_fill` are left for it to set.
     async fn health(&self, _trader: Pubkey, _symbols: &[String]) -> anyhow::Result<HealthRead> {
@@ -463,6 +514,15 @@ impl Runtime {
     /// from [`DEMO_TAPE`], Phoenix's live mark feed, and `builder` as the Flight builder.
     /// Run from the repository root.
     pub fn mainnet(builder: Pubkey) -> anyhow::Result<Self> {
+        Self::mainnet_live(builder, None)
+    }
+
+    /// [`Runtime::mainnet`], sending for real for `live`'s traders through their Privy
+    /// wallets.
+    pub fn mainnet_live(
+        builder: Pubkey,
+        live: Option<(crate::live::LiveConfig, Arc<crate::privy::Privy>)>,
+    ) -> anyhow::Result<Self> {
         let metadata: &'static PhoenixMetadata = Box::leak(Box::new(
             crate::executor::metadata_from_json(&std::fs::read("data/exchange/exchange.json")?)?,
         ));
@@ -475,7 +535,7 @@ impl Runtime {
             move || {
                 let store = crate::executor::store_from_json(&snapshot)?;
                 Ok((
-                    ChainShadow::new(metadata, store, builder),
+                    ChainShadow::new(metadata, store, builder).with_live(live),
                     LiveMarks::default(),
                 ))
             },

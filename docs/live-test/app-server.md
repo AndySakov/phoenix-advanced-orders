@@ -3,7 +3,7 @@
 Live instance: http://127.0.0.1:8400 (origin/main). Public: https://ratchet-app.teminife.com
 once `live.sh` starts it with `--public-host ratchet-app.teminife.com`.
 
-- http://127.0.0.1:8400/api/health: `mode: "shadow"`, the builder, `builder_onboarded: false`,
+- http://127.0.0.1:8400/api/health: `mode: "shadow"`, the builder, `builder_onboarded: true`,
   and `stubs` listing what is still stubbed.
 - http://127.0.0.1:8400/api/stream?trader=EqnDH7VgPmY4bbtgUkCirb4cy3DzfuX41W5r3dBdTurU: a SOL
   mark every second. Failure: http://127.0.0.1:8400/api/stream is 400

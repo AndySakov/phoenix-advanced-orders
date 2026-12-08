@@ -67,6 +67,8 @@ pub(crate) struct World<S> {
     marks: BTreeMap<String, u64>,
     /// Positions with a close out: at most one per (trader, symbol).
     in_flight: BTreeSet<(Pubkey, String)>,
+    /// Live sends still landing, by trader: the order, the transaction and the slot.
+    landing: BTreeMap<Pubkey, (String, Tx, u64)>,
     next_id: u64,
     id_prefix: String,
     /// Phoenix's margin and funding by trader, for kinds that act on them, with when it was
@@ -97,6 +99,7 @@ impl<S: Shadow> World<S> {
             last: BTreeMap::new(),
             marks: BTreeMap::new(),
             in_flight: BTreeSet::new(),
+            landing: BTreeMap::new(),
             next_id: 1,
             id_prefix: id_prefix.to_string(),
             health: BTreeMap::new(),
@@ -141,6 +144,11 @@ impl<S: Shadow> World<S> {
                 detail,
             },
         );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn position(&self, trader: &Pubkey, symbol: &str) -> Option<i64> {
+        self.traders.get(trader)?.positions.get(symbol).copied()
     }
 
     /// Reads `trader` again; returns the markets it has positions in.
@@ -372,6 +380,19 @@ impl<S: Shadow> World<S> {
                     },
                 ),
                 Intent::Tx(tx) => {
+                    if self.landing.contains_key(&trader) {
+                        self.out.send(
+                            Some(&trader),
+                            Event::Step {
+                                order_id,
+                                kind,
+                                step: "skipped".into(),
+                                slot,
+                                detail: "a live send for this trader is still landing".into(),
+                            },
+                        );
+                        continue;
+                    }
                     let key = (trader, tx.symbol().to_string());
                     let close = matches!(tx, Tx::Close { .. });
                     if close && !self.in_flight.insert(key.clone()) {
@@ -391,16 +412,49 @@ impl<S: Shadow> World<S> {
                         continue;
                     }
                     let info = self.traders[&trader].clone();
-                    let sim = self.shadow.simulate(&info, &tx).await;
+                    // Only the live world sends; a demo session simulates, whoever its trader.
+                    let sim = if self.out.session.is_none() {
+                        self.shadow.execute(&info, &tx).await
+                    } else {
+                        self.shadow.simulate(&info, &tx).await
+                    };
                     self.sims.0 += 1;
                     self.sims.1 += u64::from(!sim.ok);
+                    if sim
+                        .live
+                        .as_ref()
+                        .is_some_and(|l| l.status.as_deref() == Some(super::chain::SENDING))
+                    {
+                        // Landing runs on its own; `on_landed` carries on from here. The
+                        // close stays in flight until then.
+                        self.landing.insert(trader, (order_id.clone(), tx, slot));
+                        self.out.send(
+                            Some(&trader),
+                            Event::Step {
+                                order_id,
+                                kind,
+                                step: "sending".into(),
+                                slot,
+                                detail: "sent for real; waiting for confirmation".into(),
+                            },
+                        );
+                        continue;
+                    }
                     if close {
                         self.in_flight.remove(&key);
                     }
                     if sim.fill.is_some_and(|f| f.base_lots > 0) && self.needs_health(&trader) {
                         self.margin_after_fill(&info, &tx).await;
                     }
-                    self.apply_fill(&trader, &tx, &sim);
+                    if sim.live.as_ref().is_some_and(|l| l.status.is_some()) {
+                        // Sent for real: the chain has the position, whatever the
+                        // simulation filled.
+                        if let Err(e) = self.refresh(trader).await {
+                            eprintln!("after a live send: {e}");
+                        }
+                    } else {
+                        self.apply_fill(&trader, &tx, &sim);
+                    }
                     let event = self.sim_event(order_id, &tx, &sim);
                     self.out.send(Some(&trader), event);
                     let more = {
@@ -432,6 +486,35 @@ impl<S: Shadow> World<S> {
                 },
             );
         }
+    }
+
+    /// A live send finished landing: re-read the trader from chain, publish the result and
+    /// hand it to its order, as if the simulation had just returned.
+    pub async fn on_landed(&mut self, l: super::Landing) {
+        let Some((order_id, tx, slot)) = self.landing.remove(&l.trader) else {
+            return;
+        };
+        self.in_flight.remove(&(l.trader, tx.symbol().to_string()));
+        if let Err(e) = self.refresh(l.trader).await {
+            eprintln!("after a live send: {e}");
+        }
+        let event = self.sim_event(order_id.clone(), &tx, &l.sim);
+        self.out.send(Some(&l.trader), event);
+        let Some(i) = self.orders.iter().position(|e| e.view.order_id == order_id) else {
+            return;
+        };
+        let more = {
+            let e = &mut self.orders[i];
+            let ctx = Ctx {
+                metadata: self.metadata,
+                marks: &self.marks,
+                positions: &self.traders[&l.trader].positions,
+                health: self.health.get(&l.trader).map(|(_, h)| h),
+                now_ms: self.now_ms,
+            };
+            e.machine.on_sim(&ctx, &tx, &l.sim)
+        };
+        self.run(i, slot, more).await;
     }
 
     fn needs_health(&self, trader: &Pubkey) -> bool {
@@ -552,6 +635,7 @@ impl<S: Shadow> World<S> {
                 .stop_after
                 .zip(calc)
                 .map(|(t, c)| c.ticks_to_price(Ticks::new(t))),
+            live: sim.live.as_ref().map(Into::into).unwrap_or_default(),
         }
     }
 }
@@ -561,8 +645,8 @@ impl<S: Shadow> World<S> {
 pub(crate) const DEMO_BACKSTOP_TRIES: u32 = 3;
 
 /// Backstop closes a live order makes before it stops retrying: about 80 s of closes 20 slots
-/// apart. Past that the close keeps failing for a reason retrying won't fix (an unonboarded
-/// builder, no liquidity inside the limit), and each try is another mainnet simulation.
+/// apart. Past that the close keeps failing for a reason retrying won't fix (no liquidity
+/// inside the limit), and each try is another mainnet simulation.
 pub(crate) const LIVE_BACKSTOP_TRIES: u32 = 10;
 
 /// The tape with each market's marks scaled so its first mark is that market's mark now
@@ -711,6 +795,7 @@ pub(crate) async fn drive<S: Shadow + 'static, M: MarkSource>(
     views: Views,
 ) {
     let shadow = Rc::new(shadow);
+    let mut landings = shadow.landings();
     let (tick_tx, mut ticks) = mpsc::channel::<MarkTick>(4096);
     let mut live = World::new(
         shadow.clone(),
@@ -729,6 +814,12 @@ pub(crate) async fn drive<S: Shadow + 'static, M: MarkSource>(
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
+            Some(l) = async {
+                match &mut landings {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => live.on_landed(l).await,
             _ = poll.tick() => {
                 for e in live.poll_protected().await {
                     eprintln!("pao runtime: auto-protect poll: {e}");

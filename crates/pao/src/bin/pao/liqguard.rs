@@ -14,9 +14,9 @@
 //! `runtime` arms the order in the app's runtime against mainnet and live marks, as
 //! `POST /api/orders` will, and prints every event it publishes for `--secs` (default 60).
 //!
-//! Flight transactions name our registered builder. Phoenix hasn't onboarded its trader
-//! account, so a fill that pays it fails with `Trader(CapabilityDenied)`. With
-//! `--stand-in-builder` they name someone else's registered builder instead, by public key only.
+//! Flight transactions name our registered builder, whose trader account Phoenix onboarded on
+//! 2026-12-08, so a fill pays it the builder fee. With `--stand-in-builder` they name someone
+//! else's registered builder instead, by public key only.
 
 use std::time::Duration;
 
