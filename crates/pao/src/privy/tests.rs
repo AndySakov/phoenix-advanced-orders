@@ -144,6 +144,23 @@ fn local_check_allows_a_flight_place_and_refuses_transfers_and_withdraws() {
     assert!(check(&bad).is_err());
 }
 
+#[test]
+fn local_check_refuses_a_flight_proxy_carrying_anything_but_a_placement() {
+    let w = Pubkey::new_unique();
+    let ix = Instruction {
+        program_id: FLIGHT,
+        accounts: vec![AccountMeta::new_readonly(w, true)],
+        data: PROXY_INSTRUCTION
+            .iter()
+            .chain(&WITHDRAW_FUNDS)
+            .copied()
+            .chain([0; 8])
+            .collect(),
+    };
+    let e = check(&unsigned_transaction(&[ix], w)).unwrap_err();
+    assert!(e.contains("Flight order placement"), "{e}");
+}
+
 async fn fake_privy(dir: &std::path::Path) -> (fake::Fake, Privy) {
     let f = fake::Fake::new("app-test", "secret-test");
     let url = f.spawn().await.unwrap();

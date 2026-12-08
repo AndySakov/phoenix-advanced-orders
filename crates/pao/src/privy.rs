@@ -25,6 +25,9 @@ pub const PRIVY_API: &str = "https://api.privy.io";
 /// sha256("global:<name>")[..8], written out by hand; `tests::discriminators_match_the_sdk`
 /// checks them against phoenix-rise.
 pub const PROXY_INSTRUCTION: [u8; 8] = [24, 154, 56, 104, 106, 8, 35, 7];
+/// The Phoenix placements the engine sends through Flight.
+pub const PLACE_MARKET_ORDER: [u8; 8] = [90, 118, 192, 252, 192, 99, 39, 145];
+pub const PLACE_POSITION_CONDITIONAL_ORDER: [u8; 8] = [65, 108, 83, 129, 76, 193, 92, 143];
 pub const CANCEL_CONDITIONAL_ORDER: [u8; 8] = [82, 104, 25, 51, 248, 54, 66, 184];
 pub const CREATE_CONDITIONAL_ORDERS_ACCOUNT: [u8; 8] = [201, 6, 112, 61, 231, 15, 57, 248];
 
@@ -37,6 +40,10 @@ pub struct Ix {
     /// `(name, anchor type)` in order: the whole of the data after the discriminator.
     #[serde(skip)]
     pub args: &'static [(&'static str, &'static str)],
+    /// For a proxy: the inner Phoenix instructions it may carry, by discriminator. The data
+    /// after the proxy's discriminator is the inner instruction's.
+    #[serde(skip)]
+    pub inner: &'static [[u8; 8]],
 }
 
 /// Who checks a rule's instructions, not just its program.
@@ -84,6 +91,7 @@ pub fn rules() -> Vec<Rule> {
                 name: "proxy_instruction",
                 discriminator: PROXY_INSTRUCTION,
                 args: &[],
+                inner: &[PLACE_MARKET_ORDER, PLACE_POSITION_CONDITIONAL_ORDER],
             }],
             enforced: Enforced::PrivyProgramRatchetInstruction,
         },
@@ -99,11 +107,13 @@ pub fn rules() -> Vec<Rule> {
                         ("disable_first", "bool"),
                         ("disable_second", "bool"),
                     ],
+                    inner: &[],
                 },
                 Ix {
                     name: "create_conditional_orders_account",
                     discriminator: CREATE_CONDITIONAL_ORDERS_ACCOUNT,
                     args: &[("capacity", "u8")],
+                    inner: &[],
                 },
             ],
             enforced: Enforced::PrivyInstruction,
@@ -197,16 +207,20 @@ pub fn check(tx: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// `rest` is exactly `ix`'s args. An instruction with no declared args (Flight's proxy)
-/// carries a payload of its own and is matched on its discriminator alone.
+/// `rest` (the data after the discriminator) is exactly `ix`'s args, or for a proxy, one of
+/// the inner instructions it may carry.
 fn args_fit(ix: &Ix, rest: &[u8]) -> bool {
-    ix.args.is_empty()
-        || (rest.len() == ix.args.len()
-            && ix.args.iter().zip(rest).all(|((_, t), b)| match *t {
-                "u8" => true,
-                "bool" => *b <= 1,
-                _ => false,
-            }))
+    if !ix.inner.is_empty() {
+        return rest
+            .get(..8)
+            .is_some_and(|d| ix.inner.iter().any(|a| a == d));
+    }
+    rest.len() == ix.args.len()
+        && ix.args.iter().zip(rest).all(|((_, t), b)| match *t {
+            "u8" => true,
+            "bool" => *b <= 1,
+            _ => false,
+        })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
