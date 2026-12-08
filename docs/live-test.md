@@ -3,12 +3,14 @@
 The live instance runs origin/main at http://127.0.0.1:8400.
 
 ## [delegation]
-Until `pao app` serves `/api/delegate`, from `~/Code/rust/pao-live`:
-- `cargo run -q --bin pao -- delegation delegate 4oHE2SqJ4udbdGFWodYpBPFbb9GKa9icqT92h4f3zYMZ PFaQCgKcY7Zq46Svam4GPveopudgUUD8cTvTXjjpibG --app-key 11111111111111111111111111111112`
-  -> `"signable": true`, two Phoenix instructions, every check `ok: true`, `lamports_out` 5000.
-- Same with `revoke` (no `--app-key`) -> one instruction, signable.
-- Failure: replace the owner with `GWK6bHRKQvkdTMip9h4Lr2fvX3cwYwyhiZG2UddyUAWN` -> `"signable": false`,
-  `tx_base64: null`, check "connected wallet owns the trader" false, "not simulated".
+- `curl -s -XPOST -H 'content-type: application/json' http://127.0.0.1:8400/api/delegate -d '{"owner":"4oHE2SqJ4udbdGFWodYpBPFbb9GKa9icqT92h4f3zYMZ","trader":"PFaQCgKcY7Zq46Svam4GPveopudgUUD8cTvTXjjpibG"}'`
+  -> `"signable": true`, two Phoenix instructions, every check `ok: true`, `lamports_out` 5000, a `tx_base64`.
+- Same at `/api/revoke` -> one instruction, signable.
+- Failure: owner `GWK6bHRKQvkdTMip9h4Lr2fvX3cwYwyhiZG2UddyUAWN` -> `"signable": false`, `tx_base64: null`,
+  "connected wallet owns the trader" false. Owner `nope` -> 400.
+- `POST /api/delegate/verify` with `{"owner":"HjWoAyZGTbPZz8NfdnB3dvYT8GACiPeVXt2nEb27Zj1e","trader":"27M9AcPRL32UngegXPuCDvW72m3dx43xRK42X4S9BpUh","action":"delegate","signature":"5d44ZY1PvNQ5EzoH38J4AxpgbqV4vKYsrrbe8HNrBTdXaqWSR87tyswc8Q696MFkcfLUppFFFvbReosqYHBGSe1v"}`
+  -> finalized, two warnings (ComputeBudget, Lighthouse), `swap_disabled: false`, `done: false` (Phoenix's own app left swaps on).
+- CLI, same review: `cargo run -q --bin pao -- delegation delegate|revoke <owner> <trader>`.
 
 ## app-ui (Ratchet app)
 Until `pao app` serves the UI: `python3 -m http.server 8411 --bind 127.0.0.1 -d crates/pao/web`, then use http://127.0.0.1:8411/?mock=1 (invented data, yellow "Mock API" flag in the banner). Once the server merges, use http://127.0.0.1:8400/ with no `?mock`.
@@ -33,6 +35,29 @@ Until `pao app` serves the UI: `python3 -m http.server 8411 --bind 127.0.0.1 -d 
   returns a `session_id`; open `/api/stream?session=<id>` to see the tape's SOL and BTC marks.
 - http://127.0.0.1:8400/api/trader/not-a-key: 400 `trader is not a Solana address`.
 
+## [account]
+
+Until `/api/trader` and `/api/wallet/{owner}/traders` are served by `pao app`, check from the
+repo root (read-only, public RPC):
+
+- `cargo run --bin pao -- account trader 4jFc9mvciEyVPYmtRMkvt9x935i7K75uj55GwngHvMAF`:
+  a SOL long of 0.83, its live mark, entry about 59.84, unrealized PnL, and one
+  `stop_loss` at 35.44. `swap_disabled: true`.
+- `cargo run --bin pao -- account trader aABWRcogguMZm6HQWbhstYDbTehVj3iWtf58M9W2zrB`:
+  four positions (SOL, BTC, ZEC, ANT); on SOL a `take_profit` at 53 and a `stop_loss` at 63
+  in the same conditional order (`conditional_id` 1).
+- `cargo run --bin pao -- account wallet 88ouqzB3LZH5i7w7Gb9azqKh8dF5GVr31jLCe9mx9iUk`:
+  that owner's trader accounts, sorted by pda index then subaccount.
+- `cargo run --bin pao -- account samples SOL`: about 30 s the first time, then cached for
+  5 minutes: 10 delegated traders with a SOL position (trader, side, size), those with a
+  live native stop listed first (`has_stop: true`). `account samples NOPE` prints
+  `unknown market NOPE`.
+- Failure case: `cargo run --bin pao -- account trader 11111111111111111111111111111111`
+  prints `no Phoenix trader account at 1111…`.
+
+Positions held when these were written (8 Dec 2026, about 20:00 EAT) can change; the
+fixtures in `data/accounts/trader-*.b64` keep that snapshot for the tests.
+
 ## [runtime]
 
 PR 1 adds the library only; it shows up at http://127.0.0.1:8400 once `pao app` calls it
@@ -44,23 +69,3 @@ PR 1 adds the library only; it shows up at http://127.0.0.1:8400 once `pao app` 
    firing at BTC 46100 and its closes.
 3. Failure case: the closes show `"error":"no fill: …"` (today's SOL book is far from the
    tape's prices), and the cross order ends in `state: "error"` after 3 tries.
-
-## [guard] Ratchet drawdown guard
-
-Not in the app yet (needs the app server's `/api/orders`). From the repo root:
-
-```sh
-cargo run --bin shadow -- guard jEvUqWNyqSvCMP1Tj6EEDwUurwdur2Vti4GkqBP155j 30 --snapshot --stand-in-builder
-```
-
-Expect PnL lines from 0.00 down, `tripped at slot 478301858 ... reached -30.00`, one
-`close 26326 SOL lots` whose simulation fills to `position after 0`, then `done`.
-Failure case: a limit of `1000` with `--snapshot` never trips and prints `nothing to close`.
-
-In the runtime (once `pao app` sends `/api/orders` to the runtime): arm a drawdown guard on
-`jEvUqWNyqSvCMP1Tj6EEDwUurwdur2Vti4GkqBP155j` with max loss `13000`. Within a few marks it
-goes to `fired` (`tripped ... reached -13000.00`), one `close 26326 SOL lots` step and its
-sim follow. With our builder (not onboarded) every close fails `TraderCapabilityDenied` and
-the order ends `error: 3 closes of SOL didn't flatten it`. With max loss `100000` it stays
-`armed`, showing PnL from entry and the % of the limit used. Without the app:
-`cargo test -p pao --lib runtime::tests::mainnet_guard -- --ignored --nocapture`.
