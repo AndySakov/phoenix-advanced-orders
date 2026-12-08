@@ -16,8 +16,10 @@ Works:
   `Filter::Trader(t)` gets live marks plus t's events; `Filter::Session(s)` gets one demo.
 - Live marks: the first order needing a symbol subscribes to Phoenix's mark feed for it.
   Repeated frames (same slot and slot index) are dropped before anything sees them.
-- One close in flight per (trader, symbol); a second close for the same position while
-  one is out is published as a `skipped` step.
+- One close in flight per (trader, symbol). Today that holds by construction: each world
+  awaits every simulation before it handles the next mark or order, so the `skipped` step
+  for a second close on the same position is never reached and has no test. The check is
+  there for when simulations run concurrently.
 - Demo: replays `data/marks/sol-btc-fresh-600s.det` against `4jFc9m…` (or any trader with a
   SOL position) with a 0.20% trailing stop and "BTC at or below 46,100: close 50% of SOL",
   the same orders as the saved `pao demo` runs. The first mark comes 1.5 s after
