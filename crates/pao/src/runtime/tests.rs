@@ -1055,7 +1055,10 @@ async fn a_time_exit_with_a_fractional_percent_is_refused_when_armed() {
 /// under 61.79. The tape goes from above that straight to 61.78 at slot 478301813, where
 /// 482 * (6,178 - 6,200) * 100 = -1,060,400 quote lots.
 async fn run_guard_world(fills: bool) -> (Vec<String>, Vec<Tx>) {
-    let mut fake = Fake::new(fills);
+    run_guard_world_with(Fake::new(fills)).await
+}
+
+async fn run_guard_world_with(mut fake: Fake) -> (Vec<String>, Vec<Tx>) {
     fake.info.get_mut().entries = BTreeMap::from([("SOL".to_string(), (482, -298_840_000))]);
     let (tx, mut rx) = broadcast::channel(1 << 16);
     let shadow = Rc::new(fake);
@@ -1141,7 +1144,7 @@ async fn when_its_closes_fail_the_guard_stops_after_three_with_an_error() {
     assert_eq!(sims.len(), 3);
     assert_eq!(
         lines.last().map(String::as_str),
-        Some("g1 order Error: 3 closes of SOL didn't flatten it; the guard stopped")
+        Some("g1 order Error: 3 closes of SOL in a row didn't reduce it; the guard stopped")
     );
 }
 
@@ -1408,5 +1411,27 @@ async fn a_guard_armed_mid_stream_measures_from_the_marks_the_runtime_already_ha
                 btc.slot
             ),
         ]
+    );
+}
+
+/// Closes that each fill only 100 of the 482 lots still make progress, so the guard keeps
+/// closing (482, 382, 282, 182, 82) until the position is flat. Only closes that leave the
+/// position where it was count toward the 3-try cap.
+#[tokio::test]
+async fn partial_closes_that_make_progress_dont_use_up_the_guards_tries() {
+    let mut fake = Fake::new(true);
+    fake.max_fill = Some(100);
+    let (lines, sims) = run_guard_world_with(fake).await;
+    let lots: Vec<u64> = sims
+        .iter()
+        .map(|tx| match tx {
+            Tx::Close { base_lots, .. } => *base_lots,
+            other => panic!("not a close: {other:?}"),
+        })
+        .collect();
+    assert_eq!(lots, [482, 382, 282, 182, 82]);
+    assert_eq!(
+        lines.last().map(String::as_str),
+        Some("g1 order Done: done: every position on the trader is closed")
     );
 }
