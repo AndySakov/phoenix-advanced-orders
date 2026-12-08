@@ -342,7 +342,7 @@ impl Machine for ScaleOutMachine {
                 }
                 out
             }
-            Tx::PlaceStop { .. } => Vec::new(),
+            Tx::PlaceStop { .. } | Tx::PlaceBracket { .. } => Vec::new(),
         }
     }
 

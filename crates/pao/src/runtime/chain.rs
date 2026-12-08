@@ -107,6 +107,64 @@ impl ChainShadow {
         })
     }
 
+    async fn place_bracket(&self, who: &TraderInfo, tx: &Tx) -> anyhow::Result<SimResult> {
+        let Tx::PlaceBracket {
+            symbol,
+            side,
+            stop,
+            take_profit,
+            replace,
+        } = tx
+        else {
+            unreachable!("place_bracket takes a PlaceBracket");
+        };
+        let d = delegation(who);
+        let stop_leg = NativeStop::with_slippage(*side, *stop, STOP_SLIPPAGE_BPS);
+        let tp_leg = NativeStop::with_slippage(*side, *take_profit, STOP_SLIPPAGE_BPS);
+        let ixs = match replace {
+            Some(index) => {
+                self.executor
+                    .ratchet_bracket(d, self.metadata, symbol, *index, stop_leg, tp_leg)?
+            }
+            None => vec![
+                self.executor.wrap(
+                    self.executor
+                        .place_bracket(d, self.metadata, symbol, stop_leg, tp_leg)?,
+                    d,
+                )?,
+            ],
+        };
+        let co = get_conditional_orders_address(&who.trader)?;
+        let sim =
+            simulate_reading(&self.rpc, &unsigned_transaction(&ixs, who.fee_payer), &[co]).await?;
+        let asset_id = self
+            .metadata
+            .get_market(symbol)
+            .ok_or_else(|| anyhow::anyhow!("unknown {symbol}"))?
+            .asset_id;
+        // The stop leg, if the simulation left an order holding both legs at our prices.
+        let stop_after = match (&sim.err, sim.accounts.first()) {
+            (None, Some(Some(after))) => crate::report::live_legs(
+                &ConditionalOrders::try_from_account_bytes(after)?,
+                asset_id,
+            )
+            .into_iter()
+            .find(|(_, less, greater)| match side {
+                PositionSide::Long => (*less, *greater) == (Some(*stop), Some(*take_profit)),
+                PositionSide::Short => (*less, *greater) == (Some(*take_profit), Some(*stop)),
+            })
+            .map(|_| *stop),
+            _ => None,
+        };
+        Ok(SimResult {
+            ok: sim.err.is_none(),
+            units: sim.units_consumed,
+            error: sim.err.as_ref().map(|e| e.to_string()),
+            fill: None,
+            stop_after,
+        })
+    }
+
     async fn place_take_profits(&self, who: &TraderInfo, tx: &Tx) -> anyhow::Result<SimResult> {
         let Tx::PlaceTakeProfits { symbol, side, legs } = tx else {
             unreachable!("place_take_profits takes a PlaceTakeProfits");
@@ -258,6 +316,20 @@ impl Shadow for ChainShadow {
                 positions.insert(symbol, *lots);
             }
         }
+        let mut entries = BTreeMap::new();
+        if let Some(data) = crate::chain::account_data(&self.rpc, trader).await? {
+            for (asset_id, p) in
+                phoenix_rise::accounts::trader::Trader::try_from_account_bytes(&data)?.positions()
+            {
+                let vq = p.to_position().virtual_quote_lot_position.as_inner();
+                if let Some(symbol) = self.symbol_of(asset_id)
+                    && vq != 0
+                    && positions.contains_key(&symbol)
+                {
+                    entries.insert(symbol, vq);
+                }
+            }
+        }
         let mut stops = BTreeMap::new();
         let co = get_conditional_orders_address(&trader)?;
         if let Some(data) = crate::chain::account_data(&self.rpc, co).await? {
@@ -299,6 +371,7 @@ impl Shadow for ChainShadow {
     async fn simulate(&self, who: &TraderInfo, tx: &Tx) -> SimResult {
         let r = match tx {
             Tx::PlaceStop { .. } => self.place(who, tx).await,
+            Tx::PlaceBracket { .. } => self.place_bracket(who, tx).await,
             Tx::Close { .. } => self.close(who, tx).await,
             Tx::PlaceTakeProfits { .. } => self.place_take_profits(who, tx).await,
         };

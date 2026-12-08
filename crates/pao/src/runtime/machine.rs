@@ -18,6 +18,9 @@ pub(crate) struct Ctx<'a> {
     pub metadata: &'a PhoenixMetadata,
     pub marks: &'a BTreeMap<String, u64>,
     pub positions: &'a BTreeMap<String, i64>,
+    /// When the mark being handled arrived (Unix milliseconds): the wall clock live, the
+    /// recorded arrival time in a replay.
+    pub now_ms: u64,
 }
 
 impl Ctx<'_> {
@@ -68,6 +71,9 @@ pub(crate) fn build(
     order_id: &str,
     backstop_tries: Option<u32>,
 ) -> Result<Box<dyn Machine>, String> {
+    if let OrderSpec::AutoProtect { trail_bps, symbols } = spec {
+        return super::protect::build_auto_protect(*trail_bps, symbols.clone(), trader, order_id);
+    }
     if let OrderSpec::DrawdownGuard { max_loss_usdc } = spec {
         return super::guard::build(*max_loss_usdc, trader, metadata, order_id);
     }
@@ -192,9 +198,25 @@ pub(crate) fn build(
         OrderSpec::ScaleOut { levels } => {
             super::scale_out::build(levels, symbol, metadata, lots, order_id)
         }
-        OrderSpec::Bracket { .. } | OrderSpec::TimeExit { .. } => {
-            Err(format!("{} orders aren't in the runtime yet", spec.kind()))
+        OrderSpec::Breakeven { trigger_profit_pct } => {
+            super::protect::build_breakeven(*trigger_profit_pct, symbol, side, trader, metadata)
         }
+        OrderSpec::AutoProtect { .. } => unreachable!("built before the position check"),
+        OrderSpec::Bracket {
+            trail_bps,
+            take_profit_price,
+        } => super::orders::bracket(
+            symbol,
+            side,
+            *trail_bps,
+            *take_profit_price,
+            trader,
+            metadata,
+        ),
+        OrderSpec::TimeExit {
+            at_unix_ms,
+            close_pct,
+        } => super::orders::time_exit(symbol, side, *at_unix_ms, *close_pct, order_id),
         OrderSpec::DrawdownGuard { .. } => unreachable!("built before the position check"),
     }
 }
@@ -569,6 +591,7 @@ impl Machine for CrossMachine {
                 }
                 out
             }
+            Tx::PlaceBracket { .. } => Vec::new(),
             Tx::PlaceStop { .. } => {
                 if sim.ok {
                     match self.cross.stop_placed(&self.id, self.read_slot, true) {
