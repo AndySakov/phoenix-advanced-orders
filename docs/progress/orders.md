@@ -50,3 +50,4 @@
   `ratchet_bracket`.
 - 19:55 EAT: `shadow bracket` with a keeper rehearsal; three saved runs.
 - 20:30 EAT: bracket and time exit in the runtime, 6 det-replay tests.
+- 20:40 EAT: the runtime path against mainnet (ignored test `mainnet_bracket`): bracket placed with both legs, time exit closed 41 of 83 lots; saved in `data/shadow/runtime-bracket-time-exit-4jFc9m-stand-in.txt`.

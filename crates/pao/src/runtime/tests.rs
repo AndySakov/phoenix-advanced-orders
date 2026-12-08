@@ -676,3 +676,64 @@ async fn a_time_exit_after_the_tape_never_fires() {
         ["o1 order Armed: closes 100% reduce-only at 2026-12-06 20:31:48 UTC"]
     );
 }
+
+/// A bracket and a time exit on a real delegated SOL long through the live runtime: the
+/// bracket's two-leg placement and the exit's close are simulated against mainnet. Needs the
+/// network and a trader that still holds the position; run with `cargo test -p pao --lib
+/// runtime::tests::mainnet_bracket -- --ignored --nocapture`, with
+/// `PAO_TRADER` and `PAO_TP` to pick another trader and take-profit.
+#[tokio::test]
+#[ignore = "network: reads and simulates against mainnet"]
+async fn mainnet_bracket_and_time_exit_simulate_against_a_live_account() {
+    crate::init_tls();
+    std::env::set_current_dir(ROOT).unwrap();
+    let trader = std::env::var("PAO_TRADER")
+        .unwrap_or_else(|_| "4jFc9mvciEyVPYmtRMkvt9x935i7K75uj55GwngHvMAF".into());
+    let take_profit_price: f64 =
+        std::env::var("PAO_TP").map_or(70.0, |s| s.parse().expect("PAO_TP is a price"));
+    let rt = Runtime::mainnet(crate::executor::stand_in_builder()).unwrap();
+    let mut events = rt.subscribe(Filter::Trader(trader.clone()));
+    let now = i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap();
+    for spec in [
+        OrderSpec::Bracket {
+            trail_bps: 80,
+            take_profit_price,
+        },
+        OrderSpec::TimeExit {
+            at_unix_ms: now + 5_000,
+            close_pct: 50,
+        },
+    ] {
+        rt.add_order(NewOrder {
+            trader: trader.clone(),
+            symbol: "SOL".into(),
+            spec,
+        })
+        .await
+        .unwrap();
+    }
+    let mut sims = 0;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+    while sims < 2 && tokio::time::Instant::now() < deadline {
+        let Ok(Some(e)) = tokio::time::timeout_at(deadline, events.recv()).await else {
+            break;
+        };
+        if matches!(e, Event::Mark { .. }) {
+            continue;
+        }
+        println!("{}", serde_json::to_string(&e).unwrap());
+        if matches!(e, Event::Sim { .. }) {
+            sims += 1;
+        }
+    }
+    assert_eq!(
+        sims, 2,
+        "expected the bracket placement and the exit's close"
+    );
+}
