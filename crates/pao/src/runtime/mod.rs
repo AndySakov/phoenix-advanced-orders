@@ -14,6 +14,7 @@
 mod chain;
 mod machine;
 mod orders;
+mod scale_out;
 mod world;
 
 use std::collections::BTreeMap;
@@ -74,6 +75,16 @@ pub enum OrderSpec {
     DrawdownGuard {
         max_loss_usdc: f64,
     },
+    ScaleOut {
+        levels: Vec<ScaleLevel>,
+    },
+}
+
+/// One `scale_out` level: close `pct` percent of the position (as armed) at `price`.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ScaleLevel {
+    pub price: f64,
+    pub pct: u8,
 }
 
 fn default_min_step() -> u64 {
@@ -97,6 +108,7 @@ impl OrderSpec {
             OrderSpec::Bracket { .. } => "bracket",
             OrderSpec::TimeExit { .. } => "time_exit",
             OrderSpec::DrawdownGuard { .. } => "drawdown_guard",
+            OrderSpec::ScaleOut { .. } => "scale_out",
         }
     }
 }
