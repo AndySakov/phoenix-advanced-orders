@@ -151,7 +151,7 @@ function startView() {
     panel("Your accounts", mine, ".s-accounts"),
     panel("Replay the recorded tape",
       replayCopy,
-      h("button.plate.plate-red", { type: "button", onclick: startDemo }, "Play the replay"),
+      h("button.plate.plate-primary", { type: "button", onclick: startDemo }, "Play the replay"),
       ".s-replay"),
     panel("Watch a public trader",
       h("p.muted", "Read-only: see any trader's positions and native stops, and arm orders against them in shadow mode. Nothing can be signed for an account you don't own."),
@@ -170,7 +170,7 @@ function startView() {
     mine.replaceChildren(
       h("p", "Connect Phantom or Solflare to see your Phoenix trader accounts, positions and stops, and delegate this app's key in one transaction you review and sign."),
       h("div.row", S.walletList.length
-        ? S.walletList.map((w) => h("button.plate.plate-red", { type: "button", onclick: () => doConnect(w) }, `Connect ${w.name}`))
+        ? S.walletList.map((w) => h("button.plate.plate-primary", { type: "button", onclick: () => doConnect(w) }, `Connect ${w.name}`))
         : h("p.muted", "No Solana wallet found in this browser. Unlock Phantom or Solflare and reload, or watch a public trader.")),
     );
   } else {
@@ -264,7 +264,7 @@ function traderView(traderAddr, sessionId) {
     const deleg = t.delegated_to_app;
     let action;
     if (sessionId) action = h("span.muted.small", "Replay: nothing to delegate.");
-    else if (isOwner()) action = h("button.plate", { type: "button", class: deleg ? "plate" : "plate plate-red", onclick: () => doReview(deleg ? "revoke" : "delegate") }, deleg ? "Revoke the app key" : "Delegate the app key");
+    else if (isOwner()) action = h("button.plate", { type: "button", class: deleg ? "plate plate-line" : "plate plate-primary", onclick: () => doReview(deleg ? "revoke" : "delegate") }, deleg ? "Revoke the app key" : "Delegate the app key");
     else if (S.session) action = h("span.muted.small", "Read-only: your wallet is not this trader's owner.");
     else action = h("span.muted.small", "Read-only. Connect the owner wallet to delegate or revoke.");
     els.head.replaceChildren(
@@ -296,7 +296,7 @@ function traderView(traderAddr, sessionId) {
           h("td", p.symbol), h("td", h(`span.side.${p.side}`, p.side)), h("td.r.mono", fmt.num(p.size)), h("td.r.mono", fmt.num(p.base_lots)),
           h("td.r.mono", p.entry_price == null ? h("span.muted", "unknown") : fmt.price(p.entry_price)),
           h("td.r.mono", (V.marks[p.symbol] ?? p.mark) == null ? h("span.muted", "no mark") : fmt.price(V.marks[p.symbol] ?? p.mark)),
-          h("td.r.mono", { class: `r mono ${p.unrealized_pnl_usdc < 0 ? "neg" : ""}` }, fmt.usd(p.unrealized_pnl_usdc)),
+          h("td.r.mono", { class: `r mono ${p.unrealized_pnl_usdc < 0 ? "neg" : p.unrealized_pnl_usdc > 0 ? "pos" : ""}` }, fmt.usd(p.unrealized_pnl_usdc)),
         ))),
       ) : h("p.muted", "No open positions. Orders need a position to act on; a drawdown guard watches the whole account."),
       t.stops.length ? tw("table.grid.mt",
@@ -357,7 +357,7 @@ function traderView(traderAddr, sessionId) {
       els.fees.replaceChildren(
         h("dl.facts.one",
           h("div", h("dt", "Builder"), h("dd", addr(f.builder), st ? h("span.small.muted", st.registered ? ` registered, ${st.fee_bps ?? "?"} bps` : " not registered") : null)),
-          st ? h("div", h("dt", "Can collect fees"), h("dd", st.can_deposit === true ? h("span.ok", "yes") : st.can_deposit === false ? h("span.bad", "not yet: Phoenix hasn't onboarded its trader account") : h("span.muted", "unknown"))) : null,
+          st ? h("div", h("dt", "Can collect fees"), h("dd", st.can_deposit === true ? h("span.ok", "yes") : st.can_deposit === false ? h("span", "not yet: Phoenix hasn't onboarded its trader account") : h("span.muted", "unknown"))) : null,
           h("div", h("dt", "Simulated builder fees"), h("dd.mono", `${fmt.usd6(f.simulated_builder_fees_usdc)} USDC`)),
           h("div", h("dt", "Simulated fills"), h("dd.mono", fmt.num(f.fills))),
         ),
@@ -579,7 +579,7 @@ function ticket(V, { onArmed, isReplay }) {
   const fields = h("div.fields");
   const preview = h("p.preview", { "aria-live": "polite" });
   const err = h("p.bad.small", { hidden: true });
-  const submit = h("button.plate.plate-red", { type: "submit" }, "Arm in shadow mode");
+  const submit = h("button.plate.plate-primary", { type: "submit" }, "Arm in shadow mode");
   wrap.append(seg,
     V.kind === "drawdown_guard" ? null : h("label.field", h("span", "Position"), positions.length ? symSel : h("span.muted", "no open positions")),
     fields, preview, err, submit,
@@ -771,7 +771,7 @@ function reviewPanel(r, which, trader, { onRebuild, onClose, onSent }) {
   const canSign = !!(r.signable && r.tx_base64 && !failed.length && !mineFailed.length && sim.ok && S.session);
   const note = h("p.small.muted", "Your wallet shows the transaction again before you approve. It may add a priority fee (ComputeBudget) or, in Phantom, Lighthouse guard instructions; anything else is not part of this review. A blockhash lasts about a minute: if the wallet says it expired, rebuild.");
   const status = h("div");
-  const sign = h("button.plate.plate-red", { type: "button", hidden: !canSign, onclick: async () => {
+  const sign = h("button.plate.plate-primary", { type: "button", hidden: !canSign, onclick: async () => {
     sign.disabled = true;
     try {
       const sig = await W.signAndSend(S.session, r.tx_base64);

@@ -57,3 +57,4 @@ repo root (read-only, public RPC):
 
 Positions held when these were written (8 Dec 2026, about 20:00 EAT) can change; the
 fixtures in `data/accounts/trader-*.b64` keep that snapshot for the tests.
+- Restyle: near-black panels with hairline borders, Inter Tight headings, Inter text, JetBrains Mono numbers. Green only for protected or positive (stop staircase, armed orders, delegated, gains, passed checks); red only for loss or failure (negative PnL, failed checks and simulations, errors).
