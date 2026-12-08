@@ -8,35 +8,7 @@ use super::types::*;
 use super::{AppState, Topic};
 use crate::mark::MarkTick;
 
-pub const ROUTES: &[&str] = &[
-    "delegate",
-    "revoke",
-    "orders_runtime",
-    "demo_engine",
-    "fees",
-    "stream_marks",
-];
-
-pub fn review(what: &str) -> Review {
-    Review {
-        tx_base64: None,
-        instructions: vec![],
-        checks: vec![Check {
-            name: "stub".into(),
-            ok: false,
-            detail: format!("{what} isn't wired in yet: no transaction is built"),
-        }],
-        simulation: ReviewSimulation {
-            ok: false,
-            error: Some("not simulated: stub".into()),
-            units: None,
-            logs: vec![],
-        },
-        lamports_out: None,
-        signable: false,
-        stub: true,
-    }
-}
+pub const ROUTES: &[&str] = &["orders_runtime", "demo_engine", "fees", "stream_marks"];
 
 /// The `n`th SOL mark of the recorded tape (cycling), stamped now: a placeholder live feed.
 pub fn tape_mark(tape: &[(u64, MarkTick)], n: usize) -> Option<Event> {

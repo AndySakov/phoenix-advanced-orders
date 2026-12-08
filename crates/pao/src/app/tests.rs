@@ -62,12 +62,7 @@ async fn health_says_shadow_mode_and_lists_stubs() {
         "FcweyJuwZBfkPfvvwu7gGi2LzvebgJZKvCAKnDEWaUA8"
     );
     assert_eq!(body["builder_onboarded"], false);
-    assert!(
-        body["stubs"]
-            .as_array()
-            .unwrap()
-            .contains(&json!("delegate"))
-    );
+    assert!(body["stubs"].as_array().unwrap().contains(&json!("fees")));
 }
 
 #[tokio::test]
@@ -78,20 +73,25 @@ async fn a_bad_address_is_a_400_with_the_reason() {
 }
 
 #[tokio::test]
-async fn delegate_review_is_not_signable_while_stubbed() {
+async fn delegate_refuses_a_bad_address_before_reading_the_chain() {
     let (status, body) = call(
         &app(),
         "POST",
         "/api/delegate",
-        Some(json!({ "owner": APP_KEY, "trader": TRADER })),
+        Some(json!({ "owner": "nope", "trader": TRADER })),
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["signable"], false);
-    assert_eq!(body["simulation"]["ok"], false);
-    assert_eq!(body["checks"][0]["ok"], false);
-    assert!(body.get("lamports_out").is_some());
-    assert!(body.get("instructions").is_some());
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"], "owner is not a Solana address: nope");
+    let (status, body) = call(
+        &app(),
+        "POST",
+        "/api/delegate/verify",
+        Some(json!({ "owner": APP_KEY, "trader": TRADER, "action": "steal", "signature": "x" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"], "action is delegate or revoke, not steal");
 }
 
 #[tokio::test]
