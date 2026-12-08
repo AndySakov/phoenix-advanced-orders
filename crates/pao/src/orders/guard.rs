@@ -414,6 +414,24 @@ mod tests {
     }
 
     #[test]
+    fn pnl_matches_phoenix_api_for_a_real_trader() {
+        // Phoenix's /v1/view/trader/jEvUqWNyqSvCMP1Tj6EEDwUurwdur2Vti4GkqBP155j on 2026-12-08:
+        // SOL positionSize 26326 lots, virtualQuotePosition -29429208500, positionValue
+        // 15558666000 (a mark of 591,000 quote lots per base lot), unrealizedPnl -13870542500.
+        let mut g = guard(u64::MAX);
+        g.on_positions(
+            1,
+            &[Position {
+                asset_id: SOL,
+                base_lots: 26_326,
+                virtual_quote_lots: Some(-29_429_208_500),
+            }],
+        );
+        g.on_mark(SOL, 2, 591_000);
+        assert_eq!(g.pnl(), Some(-13_870_542_500));
+    }
+
+    #[test]
     fn it_trips_once_when_the_loss_reaches_max_loss() {
         let mut g = guard(500_000);
         g.on_positions(10, &[sol_long()]);

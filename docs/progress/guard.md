@@ -18,12 +18,18 @@ a fresh read.
   - `data/shadow/guard-entry-long-jEvUqW-stand-in.txt`: limit 13,150 USDC from entry (the
     position starts the recording at -13,141.31), trips at slot 478300844 (-13,151.84),
     same close.
+  - `data/shadow/guard-snapshot-five-markets-5UZuLi-stand-in.txt`: five positions (SOL and
+    BTC from the recording; ETH, ZEC, JTO pinned at their live marks), limit 40 USDC, trips
+    at slot 478301830 (-41.94). Five closes each fill to 0, then done.
   - `data/shadow/guard-entry-long-jEvUqW-ours.txt`: same with our builder. Every close fails
     with `TraderCapabilityDenied` (builder not onboarded), and the guard retries it after
     each settle, one at a time.
 
+- Our PnL matches Phoenix's API to the quote lot: `/v1/view/trader/jEvUqW…` on 2026-12-08
+  gave unrealizedPnl -13,870,542,500 quote lots for the same position and mark (unit test
+  `pnl_matches_phoenix_api_for_a_real_trader`).
+
 ## Not verified
-- Our PnL against Phoenix's own API figure for the same trader.
 - Close limits are the live mark ±1%, because the simulation runs against today's book, not
   the recorded one.
 
