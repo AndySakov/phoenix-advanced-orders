@@ -20,11 +20,24 @@
   giving up with `error` after 3 closes that don't take the level's lots.
 
 ## Decisions
-- IOCs at the level, not native take-profit legs, for now. Phoenix's position conditional order
-  can be sized in base lots (`size_base_lots`), but it holds one trigger per direction; whether a
-  position can carry several such orders at once is not verified. Next: simulate placing two
-  sized take-profit legs on a real position and decide.
+- Native take-profit legs fit (`shadow scale-out-native`, 2026-12-08). One Flight-wrapped
+  transaction can place one `PlacePositionConditionalOrder` per level, each sized in base lots
+  (`size_base_lots`) with only the take-profit trigger set, and the conditional-orders account
+  holds them side by side next to an existing stop: 3 legs on PFaQ's long (90/91/121 lots), 2 on
+  nf6FHe's short, 2 beside aABWR's live stop. About 40k CU per leg. Placement simulates `ok`
+  with our builder too (no fill, so no builder fee at placement).
+- Limits seen: the account has 8 slots per trader, shared with stops and other legs, so a
+  ladder can use at most the free ones. Phoenix accepted a leg already through the mark (a
+  long's take profit below the mark); it would fire at once, so the caller must refuse levels
+  already reached before placing.
+- Tonight the runtime and `shadow scale-out` still use IOCs at the level: the keeper's native
+  fills can't be simulated, so IOCs are what shadow mode can show filling. Native placement in
+  the runtime (a `Tx` variant for sized take-profit legs) is the next step.
+
+## Not verified
+- Whether a keeper fill of a native leg pays a Flight builder fee (keeper fills don't go
+  through Flight, so probably not).
+- How Phoenix sizes a leg once the position is smaller than `max_size`.
 
 ## Next
-- `shadow scale-out` over a recording with a saved run in `data/shadow/`.
 - Wire `scale_out` into the runtime and `POST /api/orders` once the runtime merges.

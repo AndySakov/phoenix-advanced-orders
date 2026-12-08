@@ -29,6 +29,11 @@
 //! account as it is now; the engine's next read is the position less what the simulation
 //! filled.
 //!
+//! `shadow scale-out-native <trader_account> <SYMBOL> <PRICE:PCT>...`: the same ladder as
+//! native take-profit legs: one Flight-wrapped `PlacePositionConditionalOrder` per level, sized
+//! in base lots, all in one simulated transaction, then the conditional-orders account as the
+//! simulation left it. Shows whether one position can carry several sized legs at once.
+//!
 //! Flight transactions name our registered builder (`our_builder`, 5 bps). With
 //! `--stand-in-builder` they name someone else's registered builder instead, by public key
 //! only.
@@ -139,6 +144,9 @@ async fn main() -> anyhow::Result<()> {
             )
             .await
         }
+        (Some("scale-out-native"), 4..) => {
+            scale_out_native(args[1].parse()?, &args[2], &args[3..], builder).await
+        }
         (Some("scale-out"), 5..) => {
             scale_out(args[1].parse()?, &args[2], &args[3], &args[4..], builder).await
         }
@@ -148,7 +156,8 @@ async fn main() -> anyhow::Result<()> {
              shadow replay <trader> <SYMBOL> <recording.det> <trail_bps> | \
              shadow cross <trader> <TARGET> <REF> <below|above> <level> <recording.det> <close PCT|stop PRICE> | \
              shadow session <trader> <SYMBOL> <lead_minutes> [--rehearse] | \
-             shadow scale-out <trader> <SYMBOL> <recording.det> <PRICE:PCT>...; \
+             shadow scale-out <trader> <SYMBOL> <recording.det> <PRICE:PCT>... | \
+             shadow scale-out-native <trader> <SYMBOL> <PRICE:PCT>...; \
              add --stand-in-builder to name someone else's registered builder instead of ours"
         ),
     }
@@ -1221,6 +1230,211 @@ async fn scale_out(
     println!(
         "\n{transactions} simulated transaction(s) for {left} level(s); position at the end {position} lots (started {base}); nothing sent"
     );
+    Ok(())
+}
+
+async fn scale_out_native(
+    trader_account: Pubkey,
+    symbol: &str,
+    levels: &[String],
+    builder: Pubkey,
+) -> anyhow::Result<()> {
+    use pao::executor::simulate_reading;
+    use pao::orders::scale_out::{Level, ScaleOut, ScaleOutOrder};
+    use pao::trailing::PositionSide;
+    use phoenix_rise::accounts::conditional_orders::ConditionalOrders;
+    use phoenix_rise::ix::prelude::{
+        Direction, PlacePositionConditionalOrderParams, StopLossOrderKind, TriggerOrderParams,
+        create_place_position_conditional_order_ix, get_conditional_orders_address,
+    };
+    use phoenix_rise::math::quantities::Ticks;
+
+    let levels = levels
+        .iter()
+        .map(|l| {
+            let (price, pct) = l
+                .split_once(':')
+                .ok_or_else(|| anyhow::anyhow!("expected PRICE:PCT, got {l}"))?;
+            Ok(Level {
+                price_usd: price.parse()?,
+                percent: pct.parse()?,
+            })
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let metadata = metadata_from_json(&std::fs::read("data/exchange/exchange.json")?)?;
+    let store = store_from_json(&std::fs::read("data/exchange/snapshot.json")?)?;
+    let market = metadata
+        .get_market(symbol)
+        .ok_or_else(|| anyhow::anyhow!("unknown {symbol}"))?;
+    let calc = metadata
+        .get_market_calculator(symbol)
+        .expect("known market");
+    let executor = Executor::new(&metadata, store, builder);
+    let rpc = SolanaRpc::from_env();
+    let t = chain::trader(&rpc, trader_account).await?;
+    let base = t
+        .positions
+        .iter()
+        .find(|(id, _)| *id == u64::from(market.asset_id))
+        .map(|(_, b)| *b)
+        .filter(|b| *b != 0)
+        .ok_or_else(|| anyhow::anyhow!("{trader_account} has no {symbol} position"))?;
+    let side = if base > 0 {
+        PositionSide::Long
+    } else {
+        PositionSide::Short
+    };
+    println!(
+        "trader {trader_account} at slot {}: {symbol} {side:?} {base} base lots",
+        t.slot
+    );
+    println!(
+        "  position authority {} (signs; simulated, never sent)",
+        t.position_authority
+    );
+    let mut engine = ScaleOut::default();
+    let id = "native".to_string();
+    let chunks = engine
+        .arm(ScaleOutOrder {
+            id: id.clone(),
+            asset: market.asset_id,
+            side,
+            basis_lots: base.unsigned_abs(),
+            levels,
+        })
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    let armed = engine.order(&id).expect("armed").levels.clone();
+    let co_address = get_conditional_orders_address(&trader_account)?;
+    let keys = metadata.keys();
+    let parse = |s: &str| -> anyhow::Result<Pubkey> { Ok(s.parse()?) };
+    let who = Delegation {
+        trader_account,
+        signer: t.position_authority,
+        subaccount_index: t.subaccount_index,
+    };
+    let show = |data: &[u8]| -> anyhow::Result<Vec<String>> {
+        let orders = ConditionalOrders::try_from_account_bytes(data)?;
+        Ok(orders
+            .iter()
+            .enumerate()
+            .filter_map(|(i, o)| {
+                let o = o.ok()?;
+                (o.asset_id() == market.asset_id).then_some(())?;
+                let leg = |l: phoenix_rise::accounts::conditional_orders::TriggerOrder| {
+                    l.is_active()
+                        .then(|| format!("{}", calc.ticks_to_price(l.trigger_price())))
+                };
+                let (above, below) = (leg(o.greater_trigger_order()), leg(o.less_trigger_order()));
+                (above.is_some() || below.is_some()).then(|| {
+                    format!(
+                        "#{i}: above {} below {} max_size {} lots",
+                        above.as_deref().unwrap_or("-"),
+                        below.as_deref().unwrap_or("-"),
+                        o.max_size().as_inner()
+                    )
+                })
+            })
+            .collect())
+    };
+    let before = rpc
+        .call(
+            "getAccountInfo",
+            serde_json::json!([co_address.to_string(), {"encoding": "base64"}]),
+        )
+        .await?;
+    match before["value"]["data"][0].as_str() {
+        Some(b) => {
+            use base64::Engine as _;
+            let data = base64::engine::general_purpose::STANDARD.decode(b)?;
+            println!("{symbol} conditional orders now: {:?}", show(&data)?);
+        }
+        None => println!("no conditional-orders account yet"),
+    }
+    let mut ixs = Vec::new();
+    for (l, chunk) in armed.iter().zip(&chunks) {
+        let trigger = calc.price_to_ticks(l.price_usd)?.as_inner();
+        let (direction, trade_side, execution) = match side {
+            PositionSide::Long => (
+                Direction::GreaterThan,
+                Side::Ask,
+                calc.price_to_ticks(l.price_usd * (1.0 - SLIPPAGE))?
+                    .as_inner(),
+            ),
+            PositionSide::Short => (
+                Direction::LessThan,
+                Side::Bid,
+                calc.price_to_ticks(l.price_usd * (1.0 + SLIPPAGE))?
+                    .as_inner(),
+            ),
+        };
+        let leg = TriggerOrderParams::new(
+            direction,
+            trade_side,
+            StopLossOrderKind::IOC,
+            trigger,
+            execution,
+        );
+        let params = PlacePositionConditionalOrderParams::builder()
+            .payer(who.signer)
+            .position_authority(who.signer)
+            .trader_account(trader_account)
+            .perp_asset_map(parse(&keys.perp_asset_map)?)
+            .orderbook(parse(&market.market_pubkey)?)
+            .spline_collection(parse(&market.spline_pubkey)?)
+            .global_trader_index(
+                keys.global_trader_index
+                    .iter()
+                    .map(|k| parse(k))
+                    .collect::<anyhow::Result<_>>()?,
+            )
+            .active_trader_buffer(
+                keys.active_trader_buffer
+                    .iter()
+                    .map(|k| parse(k))
+                    .collect::<anyhow::Result<_>>()?,
+            )
+            .trader_conditional_orders(co_address)
+            .asset_id(market.asset_id)
+            .size_base_lots(*chunk);
+        let params = match side {
+            PositionSide::Long => params.greater_trigger_order(leg),
+            PositionSide::Short => params.less_trigger_order(leg),
+        };
+        let ix = create_place_position_conditional_order_ix(params.build()?)?.into();
+        ixs.push(executor.wrap(ix, who)?);
+        println!(
+            "  leg {}%: take profit {chunk} lots when the mark is {} {}, IOC at {}",
+            l.percent,
+            if side == PositionSide::Long {
+                "at or above"
+            } else {
+                "at or below"
+            },
+            l.price_usd,
+            calc.ticks_to_price(Ticks::new(execution))
+        );
+    }
+    for n in 1..=ixs.len() {
+        let sim = simulate_reading(
+            &rpc,
+            &unsigned_transaction(&ixs[..n], t.authority),
+            &[co_address],
+        )
+        .await?;
+        let outcome = match (&sim.err, sim.accounts.first()) {
+            (Some(e), _) => format!("FAILED {e}"),
+            (None, Some(Some(after))) => format!(
+                "ok, {:?} CU; {symbol} conditional orders after: {:?}",
+                sim.units_consumed,
+                show(after)?
+            ),
+            (None, _) => "ok, but no conditional-orders account to read".into(),
+        };
+        println!(
+            "first {n} leg(s) in one transaction\n    sim at slot {}: {outcome}",
+            sim.slot
+        );
+    }
     Ok(())
 }
 
