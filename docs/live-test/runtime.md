@@ -32,3 +32,5 @@ Until the runtime is wired into `pao app` (PR #46), from a checkout:
 1. Arm a tight live trailing order: POST `{"trader":"4jFc9mvciEyVPYmtRMkvt9x935i7K75uj55GwngHvMAF","symbol":"SOL","kind":"trailing","params":{"trail_bps":10}}` to `/api/orders` and watch `/api/stream?trader=4jFc9m…`.
 2. When SOL moves 0.1% against it, the stream shows `crossed`, then a `backstop` step and a failed `sim` (TraderCapabilityDenied) every ~8 s.
 3. After the 10th failed close the order goes `error`: "the backstop closed 10 times, 20 slots apart, …: the engine stops retrying". `GET /api/orders?trader=4jFc9m…` shows it `error`. Before this change it retried until restart.
+## Streams that fall behind
+Hard to trigger by hand (the channel holds 8192 events). Check: open `http://127.0.0.1:8400/api/stream?trader=4jFc9m…`, arm and cancel an order; the stream shows its `order` events as before. The lag case is pinned by `a_trader_stream_that_falls_behind_gets_its_orders_state_again`.

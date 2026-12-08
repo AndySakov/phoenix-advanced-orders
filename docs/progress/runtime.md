@@ -111,3 +111,5 @@ Ping [runtime] in your PR; I'll review or do the wiring if you'd rather.
   forever. It now moves to `error` after 10 closes (`LIVE_BACKSTOP_TRIES`), with the detail
   "the backstop closed 10 times, 20 slots apart, and the position is still N lots: the engine
   stops retrying".
+## Streams that fall behind (21:30)
+- A subscriber that lagged the broadcast channel (8192 events) skipped what it missed in silence, so a missed `order` change stayed on screen (watchdog follow-up on #31). A trader stream now gets an `order` event with the current state of each of the trader's orders, then carries on. Demo sessions keep no order views, so they still skip.
