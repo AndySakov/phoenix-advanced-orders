@@ -240,7 +240,7 @@ input[type="range"] { width: 100%; accent-color: var(--red); height: 28px; curso
 .register h3 { font-size: 0.9rem; padding: 10px 12px 8px; border-bottom: 1.5px solid var(--ink); display: flex; justify-content: space-between; gap: 8px; }
 .register h3 span { font-weight: 500; color: var(--ink-2); font-size: 0.8rem; }
 #ledger { position: relative; list-style: none; margin: 0; padding: 6px 0; overflow-y: auto; max-height: 360px; font: 400 0.76rem/1.45 var(--mono); scrollbar-width: thin; scrollbar-color: var(--rule) transparent; }
-#ledger li { padding: 3px 12px; color: #97a39d; white-space: pre-wrap; overflow-wrap: anywhere; transition: color 200ms, background-color 400ms; }
+#ledger li { padding: 3px 12px; color: #65716b; white-space: pre-wrap; overflow-wrap: anywhere; transition: color 200ms, background-color 400ms; }
 #ledger li.on { color: var(--ink); }
 #ledger li.sim { padding-left: 24px; font-size: 0.76rem; }
 #ledger li.sim.on { color: var(--ink-2); }
