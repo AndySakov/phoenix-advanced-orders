@@ -11,3 +11,7 @@ PR 1 adds the library only; it shows up at http://127.0.0.1:8400 once `pao app` 
    firing at BTC 46100 and its closes.
 3. Failure case: the closes show `"error":"no fill: …"` (today's SOL book is far from the
    tape's prices), and the cross order ends in `state: "error"` after 3 tries.
+
+## [orders]
+- Bracket and time exit state machines (no UI yet): `cargo test -p pao --lib orders` runs 29
+  tests on literal prices and times.
