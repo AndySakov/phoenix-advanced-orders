@@ -581,6 +581,138 @@ async fn a_scale_out_whose_legs_are_refused_takes_profit_with_iocs() {
     );
 }
 
+async fn run_protect_world(spec: OrderSpec, entries: &[(&str, i64)]) -> (Vec<String>, Vec<Tx>) {
+    let mut fake = Fake::new(true);
+    fake.info.entries = entries.iter().map(|(s, v)| (s.to_string(), *v)).collect();
+    let (tx, mut rx) = broadcast::channel(1 << 16);
+    let shadow = Rc::new(fake);
+    let mut world = World::new(
+        shadow.clone(),
+        metadata(),
+        Publisher {
+            tx,
+            session: None,
+            views: None,
+        },
+        "p",
+    );
+    world
+        .add(
+            NewOrder {
+                trader: DEMO_TRADER.into(),
+                symbol: "SOL".into(),
+                spec,
+            },
+            0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(world.symbols(), ["SOL".to_string()].into());
+    for (arrived, tick) in tape() {
+        world.on_tick(&tick, arrived).await;
+    }
+    let mut out = Vec::new();
+    while let Ok(p) = rx.try_recv() {
+        out.push(p);
+    }
+    let sims = shadow.sims.borrow().clone();
+    (render(&out), sims)
+}
+
+#[tokio::test]
+async fn auto_protect_arms_the_runtime_trail_on_the_traders_position() {
+    let (lines, sims) = run_protect_world(
+        OrderSpec::AutoProtect {
+            trail_bps: 30,
+            symbols: None,
+        },
+        &[],
+    )
+    .await;
+    assert_eq!(
+        lines,
+        [
+            "p1 order Armed: 1 open position(s); arms a 0.3% trailing stop on each at its first mark",
+            "p1 step guarding @478300601: SOL Long: trailing stop arms at the next SOL mark",
+            "p1 step armed @478300601: trailing stop armed at mark 61.87 → native stop 61.68",
+            "p1 sim ok=true fill=None stop_after=Some(61.68) error=None",
+            "p1 order Armed: SOL: native stop at 61.68",
+        ]
+    );
+    assert_eq!(
+        sims,
+        [Tx::PlaceStop {
+            symbol: "SOL".into(),
+            side: PositionSide::Long,
+            trigger: 6168,
+            replace: Some(1),
+        }]
+    );
+}
+
+#[tokio::test]
+async fn breakeven_moves_the_stop_to_entry_once_the_trigger_is_reached() {
+    // Entry 60.00: 482 lots of 0.01 SOL cost 289.20 USDC. +2% is 61.20; the tape opens at 61.87.
+    let (lines, sims) = run_protect_world(
+        OrderSpec::Breakeven {
+            trigger_profit_pct: 2.0,
+        },
+        &[("SOL", -289_200_000)],
+    )
+    .await;
+    assert_eq!(
+        lines,
+        [
+            "p1 order Armed: moves the SOL stop to entry 60 once the mark reaches 61.2 (+2%)",
+            "p1 step moved @478300601: mark 61.87 reached the trigger: stop → entry 60",
+            "p1 sim ok=true fill=None stop_after=Some(60.0) error=None",
+            "p1 order Done: native stop at entry 60",
+        ]
+    );
+    assert_eq!(
+        sims,
+        [Tx::PlaceStop {
+            symbol: "SOL".into(),
+            side: PositionSide::Long,
+            trigger: 6000,
+            replace: Some(1),
+        }]
+    );
+}
+
+#[tokio::test]
+async fn breakeven_is_refused_without_an_entry_price() {
+    let shadow = Rc::new(Fake::new(true));
+    let (tx, _rx) = broadcast::channel(16);
+    let mut world = World::new(
+        shadow,
+        metadata(),
+        Publisher {
+            tx,
+            session: None,
+            views: None,
+        },
+        "p",
+    );
+    let err = world
+        .add(
+            NewOrder {
+                trader: DEMO_TRADER.into(),
+                symbol: "SOL".into(),
+                spec: OrderSpec::Breakeven {
+                    trigger_profit_pct: 2.0,
+                },
+            },
+            0,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err,
+        "the SOL position has no entry price to move the stop to"
+    );
+}
+
 async fn run_orders(fake: Fake, orders: Vec<OrderSpec>) -> (Vec<Published>, Vec<Tx>) {
     let (tx, mut rx) = broadcast::channel(1 << 16);
     let shadow = Rc::new(fake);

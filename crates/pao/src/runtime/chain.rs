@@ -329,6 +329,20 @@ impl Shadow for ChainShadow {
                 positions.insert(symbol, *lots);
             }
         }
+        let mut entries = BTreeMap::new();
+        if let Some(data) = crate::chain::account_data(&self.rpc, trader).await? {
+            for (asset_id, p) in
+                phoenix_rise::accounts::trader::Trader::try_from_account_bytes(&data)?.positions()
+            {
+                let vq = p.to_position().virtual_quote_lot_position.as_inner();
+                if let Some(symbol) = self.symbol_of(asset_id)
+                    && vq != 0
+                    && positions.contains_key(&symbol)
+                {
+                    entries.insert(symbol, vq);
+                }
+            }
+        }
         let mut stops = BTreeMap::new();
         let co = get_conditional_orders_address(&trader)?;
         if let Some(data) = crate::chain::account_data(&self.rpc, co).await? {

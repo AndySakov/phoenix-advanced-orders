@@ -144,6 +144,15 @@ pub fn validate(spec: &OrderSpec) -> Result<(), String> {
                 .ok_or("sustain_minutes must be 0 to 10080 (a week)")?;
             pct(*close_pct).ok_or("close_pct must be in (0, 100]")?
         }
+        OrderSpec::AutoProtect { trail_bps, symbols } => {
+            bps(*trail_bps).ok_or("trail_bps must be 1..=5000")?;
+            if symbols.as_ref().is_some_and(Vec::is_empty) {
+                return Err("symbols, if given, must name at least one market".into());
+            }
+        }
+        OrderSpec::Breakeven { trigger_profit_pct } => {
+            crate::orders::breakeven::pct_to_bps(*trigger_profit_pct).map_err(|e| e.to_string())?;
+        }
     }
     Ok(())
 }
