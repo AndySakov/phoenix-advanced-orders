@@ -1,0 +1,16 @@
+builder: ours FcweyJuwZBfkPfvvwu7gGi2LzvebgJZKvCAKnDEWaUA8 (registered, 5 bps)
+  its trader account isn't onboarded (no CAN_DEPOSIT): Flight-wrapped fills that pay the builder fail with Trader(CapabilityDenied)
+live mark 59.05 at slot 479062891
+trader nf6FHeQZk5XJQgyupqKLWdFon4D5MJ3pRCXjqnrfE6G at slot 479062895: SOL Short -100 base lots
+  position authority 7N78GgZSzq3ksErXareRCnqhJXBfATkhah35VC7iJnx2
+  live orders on SOL (index, less-than, greater-than): []
+bracket at mark 59.05: stop leg 59.53 (IOC at 60.73), take-profit leg 57 (IOC at 58.14)
+
+== real position authority, flight: 933 bytes, slot 479062898, units Some(45060), err none (simulated, never sent)
+  live orders on SOL after (index, less-than, greater-than): [(1, Some(5700), Some(5953))]
+    #1: less-than 57, greater-than 59.53
+
+== keeper rehearsal: take-profit leg placed through the mark, then ExecuteConditionalOrders #1 LessThan as Phoenix's market authority 8wTcJdg4Xw3wnvmBu7Sokn3c2UnnHUhuB5g9sfeCMidR (signature checks off, simulated, never sent): 1054 bytes, units Some(213890), err none
+  live orders on SOL after the firing (index, less-than, greater-than): []
+  position after the firing: 0 base lots
+  keeper fill events for the trader: 1
