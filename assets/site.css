@@ -159,7 +159,7 @@ h1 { font-size: clamp(2.3rem, 4.4vw, 4.1rem); font-weight: 800; letter-spacing: 
 
 .board-grid { display: grid; grid-template-columns: minmax(0, 1fr) clamp(300px, 28vw, 380px); gap: clamp(14px, 2vw, 24px); }
 .tracks { min-width: 0; }
-#chart { width: 100%; height: clamp(300px, 25vw, 380px); border-radius: 6px; background: var(--board); border: 2px solid var(--ink); touch-action: pan-y; cursor: crosshair; }
+#chart { width: 100%; height: clamp(290px, 21.5vw, 360px); border-radius: 6px; background: var(--board); border: 2px solid var(--ink); touch-action: pan-y; cursor: crosshair; }
 
 .now { display: flex; flex-wrap: wrap; gap: 4px 18px; padding: 10px 4px 2px; font-size: 0.88rem; color: var(--ink-2); }
 .now b { font-weight: 600; color: var(--ink-2); margin-right: 4px; }
