@@ -51,3 +51,9 @@
 - 19:55 EAT: `shadow bracket` with a keeper rehearsal; three saved runs.
 - 20:30 EAT: bracket and time exit in the runtime, 6 det-replay tests.
 - 20:40 EAT: the runtime path against mainnet (ignored test `mainnet_bracket`): bracket placed with both legs, time exit closed 41 of 83 lots; saved in `data/shadow/runtime-bracket-time-exit-4jFc9m-stand-in.txt`.
+- 20:15 EAT: `place_bracket` refuses a take-profit not beyond the stop (watchdog follow-up).
+
+## Follow-ups (not in this stream's PRs)
+- app-server: refuse a `time_exit` whose `at_unix_ms` is already past when it is armed (the
+  state machine fires it on the first read, by design).
+- README: a short section on the bracket and the time exit for judges, once the stack merges.
