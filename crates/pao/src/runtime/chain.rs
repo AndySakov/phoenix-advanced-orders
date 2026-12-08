@@ -70,8 +70,12 @@ impl ChainShadow {
         self
     }
 
-    /// The instructions for `tx`, without the compute limit.
-    async fn instructions(&self, who: &TraderInfo, tx: &Tx) -> anyhow::Result<Vec<Instruction>> {
+    /// The instructions for `tx`, without the compute limit. `pao live check` builds with it.
+    pub async fn instructions(
+        &self,
+        who: &TraderInfo,
+        tx: &Tx,
+    ) -> anyhow::Result<Vec<Instruction>> {
         let d = delegation(who);
         Ok(match tx {
             Tx::PlaceStop {
@@ -148,7 +152,7 @@ impl ChainShadow {
 
     /// The most `tx`'s fills could be worth in USDC, with `held` base lots in the position: a
     /// close at its limit, a stop or take-profit at its worst execution price.
-    fn notional_bound(&self, tx: &Tx, held: u64) -> anyhow::Result<f64> {
+    pub fn notional_bound(&self, tx: &Tx, held: u64) -> anyhow::Result<f64> {
         let calc = self
             .metadata
             .get_market_calculator(tx.symbol())
@@ -611,40 +615,15 @@ impl Wire for ChainWire<'_> {
     }
 
     async fn simulate(&self, tx: &[u8], trader: Pubkey, symbol: &str) -> anyhow::Result<LiveSim> {
-        let sim = simulate_exact(self.rpc, tx, &[trader]).await?;
-        if let Some(e) = &sim.err {
-            return Ok(LiveSim {
-                error: Some(e.to_string()),
-                units: sim.units_consumed,
-                ..LiveSim::default()
-            });
-        }
-        let market = self
-            .metadata
-            .get_market(symbol)
-            .ok_or_else(|| anyhow::anyhow!("unknown {symbol}"))?;
-        let position_after = match sim.accounts.first() {
-            Some(Some(data)) => Some(
-                crate::orders::guard::positions_from_account(data)?
-                    .into_iter()
-                    .find(|p| p.asset_id == u64::from(market.asset_id))
-                    .map_or(0, |p| p.base_lots),
-            ),
-            _ => None,
-        };
-        let fill = fill_from_events(&sim.events, trader, self.builder_account);
-        let fill_usdc = self
-            .metadata
-            .get_market_calculator(symbol)
-            .map_or(f64::INFINITY, |c| {
-                c.quote_lots_to_usd(QuoteLots::new(fill.quote_lots))
-            });
-        Ok(LiveSim {
-            error: None,
-            units: sim.units_consumed,
-            position_after,
-            fill_usdc,
-        })
+        simulate_live(
+            self.rpc,
+            self.metadata,
+            self.builder_account,
+            tx,
+            trader,
+            symbol,
+        )
+        .await
     }
 
     async fn land(
@@ -660,6 +639,50 @@ impl Wire for ChainWire<'_> {
         // Stub until [live-landing]'s `landing::land` merges: fail closed, send nothing.
         anyhow::bail!("live sending isn't wired yet (landing::land not merged); nothing was sent")
     }
+}
+
+/// Simulates a live transaction exactly as it will be signed, reading the trader's position
+/// after and what it filled. Live mode's [`Wire::simulate`]; `pao live check` uses it too.
+pub async fn simulate_live(
+    rpc: &SolanaRpc,
+    metadata: &PhoenixMetadata,
+    builder_account: Pubkey,
+    tx: &[u8],
+    trader: Pubkey,
+    symbol: &str,
+) -> anyhow::Result<LiveSim> {
+    let sim = simulate_exact(rpc, tx, &[trader]).await?;
+    if let Some(e) = &sim.err {
+        return Ok(LiveSim {
+            error: Some(e.to_string()),
+            units: sim.units_consumed,
+            ..LiveSim::default()
+        });
+    }
+    let market = metadata
+        .get_market(symbol)
+        .ok_or_else(|| anyhow::anyhow!("unknown {symbol}"))?;
+    let position_after = match sim.accounts.first() {
+        Some(Some(data)) => Some(
+            crate::orders::guard::positions_from_account(data)?
+                .into_iter()
+                .find(|p| p.asset_id == u64::from(market.asset_id))
+                .map_or(0, |p| p.base_lots),
+        ),
+        _ => None,
+    };
+    let fill = fill_from_events(&sim.events, trader, builder_account);
+    let fill_usdc = metadata
+        .get_market_calculator(symbol)
+        .map_or(f64::INFINITY, |c| {
+            c.quote_lots_to_usd(QuoteLots::new(fill.quote_lots))
+        });
+    Ok(LiveSim {
+        error: None,
+        units: sim.units_consumed,
+        position_after,
+        fill_usdc,
+    })
 }
 
 /// Phoenix's live mark feed, one subscription per call, kept for the runtime's life.

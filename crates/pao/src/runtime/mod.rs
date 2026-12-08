@@ -28,7 +28,7 @@ use serde::{Deserialize, Serialize};
 use solana_pubkey::Pubkey;
 use tokio::sync::{broadcast, mpsc, oneshot};
 
-pub use chain::{ChainShadow, LiveMarks};
+pub use chain::{ChainShadow, LiveMarks, simulate_live};
 pub use health::{HEALTH_EVERY_MS, HealthRead};
 
 use crate::mark::MarkTick;

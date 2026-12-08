@@ -1,96 +1,129 @@
 # Live mode
 
-Ratchet runs in shadow mode by default: every transaction is built and simulated against mainnet, and none is sent. Live mode sends the same transactions for real, signed by the trader's Privy delegate wallet, but only for the trader accounts you list, and only within the limits below. Every other trader stays in shadow mode.
+Ratchet runs in shadow mode by default: every transaction is built and simulated against mainnet, and none is sent. Live mode sends the same transactions for real for the trader accounts you list, signed by each trader's Privy delegate wallet, which also pays the fees. Every other trader stays in shadow mode. The code is `crates/pao/src/live.rs` and the live path in `crates/pao/src/runtime/chain.rs`.
 
-The [live] PR implements the switches and guards below. This page follows the shared live-mode contract. If the [live] PR differs from it, the PR is right.
+Until [live-landing]'s `landing::land` is wired in, live mode refuses to send: every live transaction ends with `Live: live sending isn't wired yet (landing::land not merged); nothing was sent`.
 
 ## Before turning it on: `pao live check`
 
-Each trader's Privy wallet runs a deny-by-default policy, and it has never signed a real Phoenix order (issue #110). Before going live, check that Privy will sign every kind of transaction the runtime sends for the trader:
+The delegate wallet's Privy policy is deny-by-default and has never signed a real Phoenix order (issue #110). `pao live check` builds every kind of transaction live mode sends for the trader, and asks Privy to sign each one. Nothing is sent.
 
     PRIVY_APP_ID=cmxf12cji003k0hkzozft9byw ~/.bun/bin/2password run \
       --env "PRIVY_APP_SECRET=op://ywl4zds6jjefxqmey2u7nkdzke/ra6zidjxgvaqhf4kw2elyhowja/credential" \
       -- cargo run --bin pao -- live check 27M9AcPRL32UngegXPuCDvW72m3dx43xRK42X4S9BpUh
 
-Or on the Fly machine, where the secret is already set:
+Or on the Fly machine, where the secret is already set (not tried yet; if it says the Privy variables must be set, run it locally):
 
     flyctl ssh console --app ratchet-app -C "pao live check 27M9AcPRL32UngegXPuCDvW72m3dx43xRK42X4S9BpUh"
 
-It never creates a wallet or a policy, and it never sends. It reads the trader, finds its Privy wallet (by external id), checks that the wallet is the trader's position authority, then builds six transactions on the trader's SOL or BTC position, with the delegate wallet as signer and fee payer. These are the transactions live mode sends:
+It never creates a Privy wallet or policy. It reads the trader, finds its Privy wallet by external id, and stops unless that wallet is the trader's position authority. Then it uses the trader's SOL or BTC position and builds six transactions with live mode's own functions:
 
-| Transaction | Instructions | Sent by |
-|---|---|---|
-| place stop | Compute Budget, Flight `proxy_instruction` (Phoenix `place_position_conditional_order`) | trailing stop, auto-protect, breakeven, cross with a stop |
-| ratchet stop | Compute Budget, Phoenix `cancel_conditional_order`, Flight `proxy_instruction` | trailing stop moving up, breakeven, bracket moving |
-| cancel stop | Compute Budget, Phoenix `cancel_conditional_order` | stop removal |
-| place bracket | Compute Budget, Flight `proxy_instruction` (both legs) | bracket |
-| place take-profit | Compute Budget, Flight `proxy_instruction` | scale out |
-| reduce-only IOC close | Compute Budget, Flight `proxy_instruction` (Phoenix `place_market_order`, reduce-only) | time exit, cross close, drawdown guard, liquidation buffer, funding guard, any backstop |
+| Transaction | Sent for |
+|---|---|
+| place stop | trailing stop, auto-protect, breakeven, cross with a stop |
+| ratchet stop (Phoenix cancel + Flight place) | a trailing stop moving, breakeven over an existing stop |
+| place bracket | bracket |
+| ratchet bracket (Phoenix cancel + Flight place) | bracket moving |
+| place take-profit | scale out |
+| reduce-only IOC close | time exit, cross close, drawdown guard, liquidation buffer, funding guard, backstops |
 
-Stops are built 30% away from the mark, so none of them could trigger. For each transaction it prints:
+Stops and take-profits are built 30% from the mark, so none could trigger. For each transaction it prints:
 
-- `local check`: Ratchet's own allowlist (`privy::check`), the same check that runs before Privy is asked in the app.
-- `simulation`: the unsigned bytes simulated on mainnet.
-- `Privy`: ALLOWED (Privy signed, nothing sent) or REFUSED with Privy's message.
-- `signature`: the signed bytes simulated with signature checks on. "verified by the RPC" means Privy signed exactly those bytes with the wallet's key.
+- `live checks`: `live::market_orders`, the check live mode runs on the bytes before signing. It is Ratchet's Privy allowlist, exactly one signer, and every market order reduce-only and IOC.
+- `simulation`: the bytes simulated as live mode simulates them (`runtime::simulate_live`).
+- `limits`: `live::check_limits` on that simulation: allowlist, market, reduce-only and the notional cap, as the gate checks them. Not checked here: the rate limit and the in-flight check, which depend on what the server has sent.
+- `Privy`: ALLOWED (signed, nothing sent) or REFUSED with Privy's message.
+- `signature`: the signed bytes simulated with signature checks on. `verified by the RPC` means Privy signed exactly those bytes with the wallet's key.
 
-It ends with `Privy allowed N of 6. Nothing was sent.` and exits non-zero unless all six were allowed.
+It ends with `Privy signed N of 6. Nothing was sent.` and exits non-zero unless all six were signed.
+
+A pass means the bytes live mode builds pass live mode's own checks and Privy's policy. Two things still differ from a real send. Landing adds a compute-unit-price instruction (Compute Budget, allowed by both checks). And the server finds the wallet in its own store (`keys/privy-<app>.json` on the Fly volume), while the check asks Privy.
 
 How to read the results:
 
-- **Privy REFUSED** on any transaction: live mode can't send that kind. Fix the policy (`crates/pao/src/privy.rs`, `rules()`) before going live.
-- **simulation FAILED `InvalidAccountForFee`** (or `AccountNotFound`): the delegate wallet holds no SOL to pay fees. The [privy] proof already saw this. Live mode needs the fee payer funded, or a different fee payer (the [live] PR decides which).
-- **close simulation FAILED `TraderCapabilityDenied`**: Phoenix hasn't onboarded our Flight builder's trader account, so any fill that pays a builder fee is refused. Live mode simulates first and won't send a failing close, so every close-based kind (time exit, cross close, drawdown guard, liquidation buffer, funding guard) will be refused until the builder is onboarded. Placing a stop doesn't fill anything, so it isn't refused for this. Whether Phoenix's keeper fill of a triggered stop is affected is not known yet.
-- **cancel and ratchet simulation FAILED** when no stop is on the trader: expected. They target index 1, which is empty. Privy's answer still counts.
-- **no SOL or BTC position**: it builds for a 1-lot SOL long. Privy's answers are still valid, but the simulations don't show your real position.
+- **Privy REFUSED**: live mode can't send that kind. Fix the policy (`crates/pao/src/privy.rs`, `rules()`) before going live.
+- **simulation FAILED `InvalidAccountForFee`** (or `AccountNotFound`): the delegate wallet pays the fees and holds no SOL. Send it a little SOL (each transaction costs a base fee plus at most 0.0005 SOL of priority fee, and a first stop may pay rent).
+- **close simulation FAILED `TraderCapabilityDenied`**: Phoenix hasn't onboarded our Flight builder's trader account, so a fill that pays the builder fee is refused. Live mode won't send a failing close, so every close-based order will be refused until the builder is onboarded. Placing a stop fills nothing, so it isn't refused for this.
+- **ratchet simulation FAILED** with no stop on the trader: expected, they cancel index 1, which is empty. Privy's answer still counts.
+- **limits REFUSE `notional cap: …`**: the position is too big for the cap, and live mode would refuse that kind.
+- **no SOL or BTC position**: it builds for a 1-lot SOL long. Privy's answers still count, but live mode would refuse every send (`no SOL position to reduce`).
 
 ## Turning it on
 
-Live mode is on only when `RATCHET_LIVE_TRADERS` lists trader accounts (comma separated) and `RATCHET_LIVE` is not `0`. On Fly:
+Three environment variables, read when the server starts:
+
+| Variable | Meaning |
+|---|---|
+| `RATCHET_LIVE_TRADERS` | Trader accounts, comma separated. Unset or empty: shadow mode everywhere. |
+| `RATCHET_LIVE` | `0`, `false` or `off`: shadow mode everywhere, whatever the list says (the kill switch). |
+| `RATCHET_LIVE_MAX_USDC` | The notional cap in USDC. Default 15. |
+
+A trader that isn't an address, or a cap that isn't a positive number, stops the server from starting. Live mode also needs `PRIVY_APP_ID` and `PRIVY_APP_SECRET`. Without them the server prints `RATCHET_LIVE_TRADERS is set but Privy isn't …` and stays in shadow mode.
+
+On Fly:
 
     flyctl secrets set --app ratchet-app RATCHET_LIVE_TRADERS=27M9AcPRL32UngegXPuCDvW72m3dx43xRK42X4S9BpUh
 
-Setting a secret restarts the machine. Check it took:
+Setting a secret restarts the machine. Then:
 
     curl -s https://ratchet-app.teminife.com/api/health
 
-Expect `"mode":"live"` and `"live_traders":["27M9AcPRL32UngegXPuCDvW72m3dx43xRK42X4S9BpUh"]`. The trader page (`/api/trader/<trader>`) shows `"live":true`, and the app shows a Live badge on the header and on the account.
+Expect `"mode":"live"` and `"live_traders":["27M9AcPRL32UngegXPuCDvW72m3dx43xRK42X4S9BpUh"]`. The app shows the Live badge for this trader, and an order's response says `"live":true`.
 
 ## Turning it off
 
-Kill switch, fastest:
+Kill switch:
 
     flyctl secrets set --app ratchet-app RATCHET_LIVE=0
 
-Or remove the allowlist:
+Or remove the list:
 
     flyctl secrets unset --app ratchet-app RATCHET_LIVE_TRADERS
 
-Either one restarts the machine in shadow mode everywhere. `/api/health` says `"mode":"shadow"`. To turn live mode back on after the kill switch, `flyctl secrets unset --app ratchet-app RATCHET_LIVE`.
+Either one restarts the machine in shadow mode, and `/api/health` says `"mode":"shadow"`. To undo the kill switch: `flyctl secrets unset --app ratchet-app RATCHET_LIVE`.
 
-Turning it off stops new sends. It does not remove what is already on chain: native stops, brackets and take-profit legs that Ratchet placed stay on Phoenix and can still fill. Cancel them in Phoenix's UI if you don't want them. The app keeps armed orders in memory, so a restart also forgets the armed orders themselves.
+Turning it off stops new sends only. Stops, brackets and take-profit legs already placed stay on Phoenix and can still fill: cancel them in Phoenix's UI. Armed orders are kept in memory, so the restart also forgets them. Last resort: revoke the delegation in the app (one transaction you sign).
 
-Last resort: revoke the delegation in the app (one transaction you sign). Without it, the Privy wallet can't act on the trader at all.
+## What happens before a live send
 
-## The limits
+For a listed trader, every transaction the runtime wants to send goes through these steps in order. Nothing is sent if any step fails.
 
-The [live] PR checks all of these right before each send. If any check fails, the transaction is not sent, and the reason is logged and shown in the Transactions tab (`refused`).
+1. The usual shadow simulation must pass.
+2. The trader is read fresh from chain. Its position authority must be its Privy wallet.
+3. The instructions are rebuilt with the Privy wallet as signer and fee payer.
+4. `live::market_orders` decodes the bytes: Ratchet's Privy allowlist, one signer, and every market order reduce-only and IOC.
+5. The exact transaction is simulated, reading the position after and the fill.
+6. `live::check_limits`, then `Gate::send` checks everything again with the rate limit and the in-flight check. Only then does landing sign and send.
 
-- **Allowlist**: only traders in `RATCHET_LIVE_TRADERS`. Everyone else stays in shadow mode, and the RPC client still asserts it never calls `sendTransaction` for them.
-- **Simulate first**: a transaction is sent only if its simulation passes.
-- **Reduce-only**: a transaction may shrink or close an existing position, or place, move or cancel a stop. It may never open or grow a position. Both the instruction flags and the position after the simulation are checked.
-- **Notional cap**: refuses anything whose fill could exceed 15 USDC. Override with `RATCHET_LIVE_MAX_USDC`.
-- **Markets**: SOL and BTC only.
-- **One close in flight** per trader at a time.
-- **Rate limit**: at most 30 sends per hour per trader.
-- **Landing**: a capped priority fee (at most 0.0005 SOL per transaction), a fresh blockhash, and one retry on blockhash expiry. It never resends a transaction whose signature might have landed.
-- **Privy policy**: the delegate wallet signs only Compute Budget, Flight `proxy_instruction` carrying a Phoenix placement, and Phoenix's stop cancel and conditional-orders-account creation. Everything else is refused on Privy's side, whatever the app asks.
+## The limits and their refusal messages
+
+A refusal is logged (`live: not sent: …` in the Fly logs) and shows on the transaction in the app as `Live: not sent: <reason>`. The reasons are:
+
+| Limit | Refusal message |
+|---|---|
+| Shadow simulation first | `the shadow simulation failed` |
+| Delegation | `the position authority … isn't the trader's Privy wallet …`, `no Privy wallet for …` |
+| Simulation of the exact transaction | `the simulation failed: …`, `couldn't simulate: …`, `couldn't read a blockhash: …` |
+| Privy allowlist and one signer | `instruction N calls …, which no rule allows`, `instruction N is not one of …`, `a live transaction has exactly one signer` |
+| Allowlist | `… is not a live trader` |
+| Markets: SOL and BTC | `… is not a live market (only SOL and BTC)` |
+| A position must exist, on the order's side | `no SOL position to reduce`, `the order is for a Long position but the account holds … lots` |
+| Reduce-only, from the bytes | `reduce-only: a market order without the ReduceOnly flag`, `… that isn't immediate-or-cancel`, `reduce-only: a Bid order would grow a long position`, `reduce-only: a market order for N lots, the position M`, `reduce-only: the close is N lots, the position M` |
+| Reduce-only, from the simulation | `the simulation didn't return the position after`, `reduce-only: the position would flip from … to … lots`, `reduce-only: the position would grow from … to … lots` |
+| Notional cap (`RATCHET_LIVE_MAX_USDC`, default 15) | `notional cap: could fill X USDC, the cap is 15.00`, `notional cap: filled in simulation X USDC, the cap is 15.00` |
+| One send in flight per trader (any kind) | `a send is already in flight for this trader` |
+| 30 sends per trader in a rolling hour | `rate limit: 30 sends in the last hour` |
+
+How the notional bound is worked out: a close is lots × mark × 1.01. A stop or bracket is the whole position × its highest trigger × 1.02. Take-profit legs are the sum of the legs × 1.02. So the cap applies to stops too: on a 10 USD position, a bracket whose take-profit sits more than about 47% above the mark is refused (10 × 1.47 × 1.02 is just over 15).
+
+If landing fails after the gate passed, the transaction shows `Live: <error>` with status `failed`.
 
 ## What to watch
 
-- **Transactions tab**: every live transaction is marked Live, with a Solscan link and a status (`sent`, `confirmed`, `finalized`, `failed`). A refused one shows why.
-- **Solscan for the trader**: https://solscan.io/account/27M9AcPRL32UngegXPuCDvW72m3dx43xRK42X4S9BpUh. Every live transaction's signer is the Privy delegate wallet, not your wallet.
-- **Phoenix UI**: your position and its stops. A stop Ratchet placed should show up there as a native stop.
-- **Fly logs**: `flyctl logs --app ratchet-app`. Refusals and send results are logged there.
-- **The delegate wallet's SOL**, if it pays fees: each transaction costs a base fee plus the priority fee, and a first stop may pay rent for the conditional orders account.
+- **Transactions tab**: live transactions are marked Live, with a Solscan link and a status (`sent`, `confirmed`, `finalized`, `failed`). A refused one shows its reason.
+- **Solscan**: the trader https://solscan.io/account/27M9AcPRL32UngegXPuCDvW72m3dx43xRK42X4S9BpUh. Every live transaction is signed and paid for by the Privy delegate wallet, not your wallet.
+- **Phoenix UI**: the position and its stops.
+- **Fly logs**: `flyctl logs --app ratchet-app`. Look for `live: not sent: …` and `live: landing failed: …`.
+- **The delegate wallet's SOL**: it pays every fee.
+- **Position authority**: a Phoenix deposit or Phoenix's one-click trading sets the position authority back to your own wallet. Every live send is then refused (`the position authority … isn't the trader's Privy wallet …`) until you press Enable trading again.
 - **Anything unexpected**: kill switch first, look second.
