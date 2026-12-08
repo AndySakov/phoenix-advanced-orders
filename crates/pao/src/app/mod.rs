@@ -212,7 +212,10 @@ pub fn router(state: AppState, web_dir: &std::path::Path) -> Router {
         .layer(RequestBodyLimitLayer::new(MAX_BODY))
         .layer(cors(state.access.clone()));
     let app = if web_dir.join("index.html").is_file() {
-        api.fallback_service(ServeDir::new(web_dir))
+        api.fallback_service(
+            axum::routing::get_service(ServeDir::new(web_dir))
+                .layer(axum::middleware::map_response(revalidate)),
+        )
     } else {
         api.route("/", get(no_ui))
     };
@@ -388,6 +391,13 @@ fn bad(msg: impl Into<String>) -> ApiError {
 fn pubkey(s: &str, what: &str) -> Result<Pubkey, ApiError> {
     s.parse()
         .map_err(|_| bad(format!("{what} is not a Solana address: {s}")))
+}
+
+// No build step means no hashed file names, so a CDN must revalidate each file or it serves a mix of versions.
+async fn revalidate(mut res: Response) -> Response {
+    res.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    res
 }
 
 async fn no_ui() -> Html<&'static str> {

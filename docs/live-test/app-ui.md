@@ -75,3 +75,8 @@ At https://ratchet-app.teminife.com, Watch trader PFaQCgKcY7Zq46Svam4GPveopudgUU
 5. New alert, a Ratchet order, notify [a webhook], https://… address: the row shows "Webhook <host>" and "0 sent". Test shows "Test alert delivered: HTTP …"; Delete removes it. From another browser the row reads "A webhook for this trader was set up from another browser…".
 6. Transactions tab: chips All / Fills / Orders / System with counts. System lists "Connected to live prices" (and "Lost live prices, reconnecting" / "Reconnected…" if the server restarts). Fills with none: "No fills yet."
 7. Failure cases: a price of 0 says "Enter a price above zero."; a webhook that isn't https:// says "The webhook must be an https:// address."; with notifications blocked, browser order alerts say so and price alerts show on the page instead.
+
+## Fresh UI after a deploy
+1. `curl -sI https://ratchet-app.teminife.com/app.js | grep -i cache-control` prints `cache-control: no-cache`; same for `/app.css` and `/`.
+2. After a UI PR merges and `pao app` restarts, a normal reload of https://ratchet-app.teminife.com shows the new page, with no old styles next to new markup.
+3. Failure case (before this change): no Cache-Control header, `cf-cache-status: HIT` with a four-hour max-age, and the page could load a new app.js with an old app.css.
