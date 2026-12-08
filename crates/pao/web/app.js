@@ -85,15 +85,21 @@ function renderWallet() {
   if (S.session) {
     const a = S.session.account.address;
     box.replaceChildren(
-      h("span.walletname", S.session.wallet.name), addr(a),
+      addr(a),
       h("button.plate.plate-sm.plate-line", { type: "button", onclick: async () => { await W.disconnect(S.session); S.session = null; renderWallet(); route(); } }, "Disconnect"),
     );
   } else if (S.walletList.length) {
-    box.replaceChildren(...S.walletList.map((w) => h("button.plate.plate-sm", { type: "button", onclick: () => doConnect(w) },
-      w.icon ? h("img", { src: w.icon, alt: "", width: 18, height: 18 }) : null, `Connect ${w.name}`)));
+    box.replaceChildren(...connectButtons("plate-sm"));
   } else {
     box.replaceChildren(h("span.muted.small", "No Solana wallet found"));
   }
+}
+
+// One button per installed wallet, told apart by the wallet's own icon, never its name.
+function connectButtons(cls) {
+  const n = S.walletList.length;
+  return S.walletList.map((w, i) => h(`button.plate.${cls}`, { type: "button", onclick: () => doConnect(w), "aria-label": n > 1 ? `Connect wallet ${i + 1} of ${n}` : "Connect wallet" },
+    w.icon ? h("img", { src: w.icon, alt: "", width: 18, height: 18 }) : null, "Connect wallet"));
 }
 
 async function doConnect(w) {
@@ -103,7 +109,7 @@ async function doConnect(w) {
     location.hash = "#/";
     route();
   } catch (e) {
-    toast(`Couldn't connect ${w.name}: ${e.message || e}`);
+    toast(`Couldn't connect the wallet: ${e.message || e}`);
   }
 }
 
@@ -169,10 +175,10 @@ function startView() {
 
   if (!S.session) {
     mine.replaceChildren(
-      h("p", "Connect Phantom or Solflare to see your Phoenix trader accounts, positions and stops, and delegate this app's key in one transaction you review and sign."),
+      h("p", "Connect a wallet to see your Phoenix trader accounts, positions and stops, and delegate this app's key in one transaction you review and sign."),
       h("div.row", S.walletList.length
-        ? S.walletList.map((w) => h("button.plate.plate-primary", { type: "button", onclick: () => doConnect(w) }, `Connect ${w.name}`))
-        : h("p.muted", "No Solana wallet found in this browser. Unlock Phantom or Solflare and reload, or watch a public trader.")),
+        ? connectButtons("plate-primary")
+        : h("p.muted", "No Solana wallet found in this browser. Install or unlock a wallet and reload, or watch a public trader.")),
     );
   } else {
     mine.replaceChildren(h("p.muted.loading", "Reading your trader accounts from chain. This takes a few seconds on public RPC..."));
@@ -907,7 +913,7 @@ function reviewPanel(r, which, trader, { onRebuild, onClose, onSent }) {
     : [];
   const mineFailed = mine.filter((c) => !c.ok);
   const canSign = !!(r.signable && r.tx_base64 && !failed.length && !mineFailed.length && sim.ok && S.session);
-  const note = h("p.small.muted", "Your wallet shows the transaction again before you approve. It may add a priority fee (ComputeBudget) or, in Phantom, Lighthouse guard instructions; anything else is not part of this review. A blockhash lasts about a minute: if the wallet says it expired, rebuild.");
+  const note = h("p.small.muted", "Your wallet shows the transaction again before you approve. It may add a priority fee (ComputeBudget) or Lighthouse guard instructions; anything else is not part of this review. A blockhash lasts about a minute: if the wallet says it expired, rebuild.");
   const status = h("div");
   const sign = h("button.plate.plate-primary", { type: "button", hidden: !canSign, onclick: async () => {
     sign.disabled = true;
