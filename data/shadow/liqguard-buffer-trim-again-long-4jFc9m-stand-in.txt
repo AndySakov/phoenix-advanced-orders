@@ -1,0 +1,9 @@
+builder: stand-in E32qxm1PAH47vF3adQZR387PcSLseEYvuE9nPEy59pfJ (someone else's, public key only)
+liquidation buffer: trim the SOL position while effective collateral / maintenance margin < 40 (Phoenix can liquidate under 1.0)
+read slot 479074225: effective collateral 25.241215 USDC, maintenance margin 0.982388 USDC, ratio 25.6937, SOL base lots 83
+  step: trim 1, 21 base lots of the Long (sized from slot 479074225)
+  simulated: reduce-only IOC Ask 21 lots, limit 58.5882 (mark 59.1800), Flight-wrapped, builder E32qxm1PAH47vF3adQZR387PcSLseEYvuE9nPEy59pfJ, signer the position authority GQXd1bi9cQzBogjPxXGfc1PMWEDfEBmhwRCoTSDHeW1d: slot 479074231, units Some(223885), err none
+  fill: 21 base lots for 12.427800 USDC, Phoenix fee 0.004350 USDC, position after 62
+  builder fee 6211 quote lots from 4jFc9mvciEyVPYmtRMkvt9x935i7K75uj55GwngHvMAF to 8yg2JR7UxPgyjkLrT35pCAtvJ5HfwsBMVLUzbqdsAvoM
+simulated read after the trim (Phoenix's view_margin in the same transaction): ratio 34.3820, SOL base lots 62
+  next step: trim 2, 16 base lots. Not simulated: it would need trim 1 on chain first.

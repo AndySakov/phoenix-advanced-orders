@@ -67,3 +67,5 @@ a fresh read.
 - Done by #79: the runtime re-reads the trader whenever an order is added, so a guard
   sees markets opened since the trader's first order. Markets opened after the guard is
   armed still aren't watched.
+- Marks never go stale (watchdog, #84). The guard measures from every market's latest mark,
+  so a dead feed for one market keeps its last price. Ignore marks older than N slots.

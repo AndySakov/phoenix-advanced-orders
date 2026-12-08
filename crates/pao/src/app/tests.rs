@@ -180,6 +180,16 @@ async fn every_order_kind_parses_with_its_defaults() {
             json!({ "ref_symbol": "BTC", "direction": "above", "level": 46200.0, "action": { "stop_price": 61.5 } }),
         ),
         (
+            "liquidation_buffer",
+            json!({ "min_margin_ratio": 1.5, "trim_pct": 25.0 }),
+            json!({ "min_margin_ratio": 1.5, "trim_pct": 25.0 }),
+        ),
+        (
+            "funding_guard",
+            json!({ "max_funding_bps_per_hour": 1.0, "sustain_minutes": 30.0, "close_pct": 50.0 }),
+            json!({ "max_funding_bps_per_hour": 1.0, "sustain_minutes": 30.0, "close_pct": 50.0 }),
+        ),
+        (
             "auto_protect",
             json!({ "trail_bps": 150 }),
             json!({ "trail_bps": 150 }),
@@ -246,6 +256,50 @@ async fn impossible_order_params_are_refused() {
     )
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[tokio::test]
+async fn a_liquidation_floor_at_or_under_phoenix_liquidation_and_a_bad_funding_guard_are_refused() {
+    let app = app();
+    for (kind, params, error) in [
+        (
+            "liquidation_buffer",
+            json!({ "min_margin_ratio": 1.0, "trim_pct": 25.0 }),
+            "min_margin_ratio must be over 1.0 (Phoenix liquidates under 1.0) and at most 100",
+        ),
+        (
+            "liquidation_buffer",
+            json!({ "min_margin_ratio": 1.5, "trim_pct": 0.0 }),
+            "trim_pct must be in (0, 100]",
+        ),
+        (
+            "funding_guard",
+            json!({ "max_funding_bps_per_hour": 0.0, "sustain_minutes": 30.0, "close_pct": 50.0 }),
+            "max_funding_bps_per_hour must be positive",
+        ),
+        (
+            "funding_guard",
+            json!({ "max_funding_bps_per_hour": 1.0, "sustain_minutes": -1.0, "close_pct": 50.0 }),
+            "sustain_minutes must be 0 to 10080 (a week)",
+        ),
+    ] {
+        let (status, body) = call(
+            &app,
+            "POST",
+            "/api/orders",
+            Some(json!({ "trader": TRADER, "symbol": "SOL", "kind": kind, "params": params })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{kind} {params}");
+        assert_eq!(body["error"], error);
+    }
+}
+
+#[tokio::test]
+async fn health_refuses_a_trader_that_is_not_an_address() {
+    let (status, body) = call(&app(), "GET", "/api/trader/notakey/health", None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"], "trader is not a Solana address: notakey");
 }
 
 #[tokio::test]

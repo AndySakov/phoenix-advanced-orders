@@ -6,6 +6,7 @@
 //! unsigned transaction for the user's own wallet, after checks and a simulation.
 
 pub mod alerts;
+mod health;
 mod limit;
 pub mod types;
 
@@ -175,6 +176,7 @@ pub fn router(state: AppState, web_dir: &std::path::Path) -> Router {
         .route("/api/health", get(health))
         .route("/api/wallet/{owner}/traders", get(wallet_traders))
         .route("/api/trader/{trader}", get(trader))
+        .route("/api/trader/{trader}/health", get(health::trader_health))
         .route("/api/sample-traders", get(sample_traders))
         .route("/api/delegate", post(delegate))
         .route("/api/revoke", post(revoke))
