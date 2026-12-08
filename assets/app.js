@@ -175,9 +175,9 @@
       if (on) latest = idx;
     });
     if (latest !== lastOn) {
-      if (playing && latest >= 0) {
+      if (latest >= 0) {
         const li = ledgerItems[latest].li;
-        if (!reduceMotion && lastOn >= 0) {
+        if (playing && !reduceMotion && lastOn >= 0) {
           li.classList.add("fresh");
           setTimeout(() => li.classList.remove("fresh"), 700);
         }
@@ -228,13 +228,19 @@
     if (st.s.cross) {
       const c = st.s.cross;
       const cc = st.closes.find((x) => x.why === "cross");
-      rows.push(["BTC " + (c.below ? "≤ " : "≥ ") + int(c.level),
-        st.fired ? (cc ? "sold " + sol(cc.lots) + " SOL at " + px(cc.mark) : "fired, position flat") : "waiting"]);
+      let v = "waiting";
+      if (st.fired) {
+        if (!cc) v = "fired, position flat";
+        else if (real && preset === "cross") v = "sold 9.05 SOL for " + usd(real.fee.proceeds) + " USDC";
+        else v = "sold " + sol(cc.lots) + " SOL at ~" + px(cc.mark);
+      }
+      rows.push(["BTC " + (c.below ? "≤ " : "≥ ") + int(c.level), v]);
     }
     let fee = 0;
     let feeNote = "";
     if (real) {
-      if (st.slot >= real.fee.slot) { fee = real.fee.usdc; feeNote = "simulated"; }
+      feeNote = "simulated";
+      if (st.slot >= real.fee.slot) fee = real.fee.usdc;
       const txs = real.txs.filter(([sl]) => sl <= st.slot).length;
       rows.push(["Transactions built", txs + " simulated, 0 failed"]);
     } else {
