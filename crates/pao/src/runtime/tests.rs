@@ -213,10 +213,29 @@ fn events_serialize_to_the_contract_shapes() {
             units: None,
             error: Some("e".into()),
             fill: None,
-            stop_after: None
+            stop_after: None,
+            live: Default::default(),
         })
         .unwrap(),
         r#"{"type":"sim","order_id":"o","ok":false,"units":null,"error":"e","fill":null,"stop_after":null}"#
+    );
+    assert_eq!(
+        serde_json::to_string(&Event::Sim {
+            order_id: "o".into(),
+            ok: true,
+            units: Some(5),
+            error: None,
+            fill: None,
+            stop_after: None,
+            live: LiveView {
+                live: Some(true),
+                signature: Some("sig".into()),
+                status: Some("confirmed".into()),
+                refused: None,
+            },
+        })
+        .unwrap(),
+        r#"{"type":"sim","order_id":"o","ok":true,"units":5,"error":null,"fill":null,"stop_after":null,"live":true,"signature":"sig","status":"confirmed"}"#
     );
 }
 

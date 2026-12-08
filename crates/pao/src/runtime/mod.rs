@@ -228,10 +228,39 @@ pub enum Event {
         fill: Option<Fill>,
         /// The order's native stop as the simulation left it on chain, as a price.
         stop_after: Option<f64>,
+        /// Live traders only: what was sent for real, or why nothing was.
+        #[serde(flatten)]
+        live: LiveView,
     },
     Order {
         order: OrderView,
     },
+}
+
+/// A transaction's live fields: all absent for a shadow trader. `live` is set for a live
+/// trader's; `signature` and `status` (`sent`, `confirmed`, `finalized`, `failed`) once
+/// something was sent; `refused` when a guard refused to send.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct LiveView {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused: Option<String>,
+}
+
+impl From<&crate::live::Outcome> for LiveView {
+    fn from(o: &crate::live::Outcome) -> Self {
+        Self {
+            live: Some(true),
+            signature: o.signature.clone(),
+            status: o.status.clone(),
+            refused: o.refused.clone(),
+        }
+    }
 }
 
 /// An event with who it is about: a live trader's, or a demo session's.
@@ -391,6 +420,8 @@ pub struct SimResult {
     pub fill: Option<FillLots>,
     /// The stop's trigger (ticks) if the simulation left it on chain.
     pub stop_after: Option<u64>,
+    /// Live traders only: the send.
+    pub live: Option<crate::live::Outcome>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -463,6 +494,15 @@ impl Runtime {
     /// from [`DEMO_TAPE`], Phoenix's live mark feed, and `builder` as the Flight builder.
     /// Run from the repository root.
     pub fn mainnet(builder: Pubkey) -> anyhow::Result<Self> {
+        Self::mainnet_live(builder, None)
+    }
+
+    /// [`Runtime::mainnet`], sending for real for `live`'s traders through their Privy
+    /// wallets.
+    pub fn mainnet_live(
+        builder: Pubkey,
+        live: Option<(crate::live::LiveConfig, Arc<crate::privy::Privy>)>,
+    ) -> anyhow::Result<Self> {
         let metadata: &'static PhoenixMetadata = Box::leak(Box::new(
             crate::executor::metadata_from_json(&std::fs::read("data/exchange/exchange.json")?)?,
         ));
@@ -475,7 +515,7 @@ impl Runtime {
             move || {
                 let store = crate::executor::store_from_json(&snapshot)?;
                 Ok((
-                    ChainShadow::new(metadata, store, builder),
+                    ChainShadow::new(metadata, store, builder).with_live(live),
                     LiveMarks::default(),
                 ))
             },

@@ -14,6 +14,8 @@ pub struct Health {
     pub stubs: Vec<&'static str>,
     /// "privy": each trader delegates to its own Privy wallet; "local": to `app_key`.
     pub delegate_signer: &'static str,
+    /// Trader accounts whose transactions are sent for real; empty in shadow mode.
+    pub live_traders: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -25,6 +27,8 @@ pub struct TraderView {
     pub position_authority: String,
     pub delegated_to_app: bool,
     pub swap_disabled: bool,
+    /// This trader's transactions are sent for real.
+    pub live: bool,
     pub collateral_usdc: Option<f64>,
     pub positions: Vec<PositionView>,
     pub stops: Vec<StopView>,
