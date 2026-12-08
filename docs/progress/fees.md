@@ -15,6 +15,11 @@
     builder's trader account (`CAN_DEPOSIT`). `onboarded` = registered at 5 bps and can deposit.
   - `pao fees [--volume USDC] [--symbol SOL] [--builder PUBKEY]` prints both.
 
+- `/api/fees` and `/api/health` wired (PR 3): `AppState::publish` records every `sim` event with a
+  fill into the ledger. `/api/fees` returns `FeesView` with the live builder read and, given
+  `?volume=&symbol=`, an estimate at that market's listed taker fee. `/api/health`'s
+  `builder_onboarded` comes from the same cached read. The `fees` stub is gone.
+
 ## Observed
 - 2026-12-08 19:55 EAT, `pao fees`: our builder `FcweyJ…` has `builder_state` owned by Flight with
   fee_bps 5, and trader account `27M9Ac…` exists with CAN_DEPOSIT false: not onboarded. The
@@ -25,6 +30,6 @@
   Phoenix fee. Not investigated further.
 
 ## Next
-- Wire `FeesView` into `GET /api/fees` and feed the ledger from executor sim results (app-server
-  and runtime own those; offered in PR comments).
+- Runtime must emit `sim` events with `fill` from `FillLots::from_simulation(sim, trader, builder).to_fill(calc)`
+  for the ledger to fill up. Until then the panel shows 0 fills.
 - `pao report`: one table of every saved run in `data/shadow`.

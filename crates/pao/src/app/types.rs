@@ -253,14 +253,7 @@ pub struct OrderView {
     pub created_ms: u64,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
-pub struct Fill {
-    pub lots: u64,
-    pub avg_price: f64,
-    pub quote_usdc: f64,
-    pub phoenix_fee_usdc: f64,
-    pub builder_fee_usdc: f64,
-}
+pub use crate::fees::Fill;
 
 /// One server-sent event.
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -290,14 +283,6 @@ pub enum Event {
     Order {
         order: OrderView,
     },
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize)]
-pub struct Fees {
-    pub builder: String,
-    pub onboarded: bool,
-    pub simulated_builder_fees_usdc: f64,
-    pub fills: u64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]

@@ -34,6 +34,12 @@ Until `pao app` serves the UI: `python3 -m http.server 8411 --bind 127.0.0.1 -d 
 - http://127.0.0.1:8400/api/trader/not-a-key: 400 `trader is not a Solana address`.
 
 ## [fees]
+- In the app (http://127.0.0.1:8400): open any trader, scroll to **Builder fees**. Expect builder
+  `FcweyJ…` "registered, 5 bps", **Can collect fees** "not yet: Phoenix hasn't onboarded its
+  trader account", simulated builder fees 0. Enter 10000 USDC of SOL, press **Estimate**: Phoenix
+  3.5 bps = 3.500000 USDC, builder 4.998250 USDC. Pick EURUSD if listed: 0.35 bps.
+- Raw: http://127.0.0.1:8400/api/fees?volume=10000&symbol=SOL. Failure case:
+  `?volume=10000&symbol=NOPE` is a 400 `no listed taker fee for NOPE`; `?volume=-1` is a 400.
 - Builder state and the fee calculator, from the CLI (reads only, nothing is sent):
   `cargo run --bin pao -- fees --volume 1000000` from the repo root. Expect our builder
   `FcweyJ…` with `builder_state … owned by Flight, fee_bps 5`, `trader account … CAN_DEPOSIT

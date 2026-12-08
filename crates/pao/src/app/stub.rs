@@ -18,7 +18,6 @@ pub const ROUTES: &[&str] = &[
     "revoke",
     "orders_runtime",
     "demo_engine",
-    "fees",
     "stream_marks",
 ];
 

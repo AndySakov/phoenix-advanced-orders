@@ -67,12 +67,15 @@ pub struct AppState {
     /// The recorded tape's new marks (repeats dropped), with arrival ms, for the replay demo.
     tape: Arc<Vec<(u64, MarkTick)>>,
     app_key: String,
+    builder: Arc<crate::fees::StatusCache>,
+    taker_fees: Arc<BTreeMap<String, f64>>,
 }
 
 #[derive(Default)]
 struct Inner {
     orders: BTreeMap<String, OrderView>,
     next_id: u64,
+    ledger: crate::fees::Ledger,
 }
 
 impl AppState {
@@ -91,10 +94,49 @@ impl AppState {
             events: broadcast::channel(1024).0,
             tape: Arc::new(tape),
             app_key: app_key.to_string(),
+            builder: Arc::new(crate::fees::StatusCache::new(
+                None,
+                crate::executor::our_builder(),
+            )),
+            taker_fees: Arc::default(),
         }
     }
 
+    /// Reads our builder's state from chain through `rpc`, and estimates fees at the listed
+    /// taker fees in `snapshot`.
+    pub fn with_fees(
+        mut self,
+        rpc: crate::rpc::SolanaRpc,
+        snapshot: &[u8],
+    ) -> anyhow::Result<Self> {
+        self.builder = Arc::new(crate::fees::StatusCache::new(
+            Some(rpc),
+            crate::executor::our_builder(),
+        ));
+        self.taker_fees = Arc::new(crate::fees::taker_fee_rates(snapshot)?);
+        Ok(self)
+    }
+
     fn publish(&self, topic: Topic, event: Event) {
+        if let Event::Sim {
+            order_id,
+            fill: Some(fill),
+            ..
+        } = &event
+        {
+            let mut inner = self.inner.lock().expect("lock");
+            let (trader, symbol) = match (inner.orders.get(order_id), &topic) {
+                (Some(o), _) => (o.trader.clone(), o.symbol.clone()),
+                (None, Topic::Trader(t) | Topic::Session(t)) => (t.clone(), String::new()),
+            };
+            inner.ledger.record(crate::fees::LedgerEntry {
+                order_id: order_id.clone(),
+                trader,
+                symbol,
+                ts_ms: now_ms(),
+                fill: fill.clone(),
+            });
+        }
         let _ = self.events.send((topic, event));
     }
 }
@@ -185,7 +227,10 @@ pub async fn run_cli(mut args: Vec<String>) -> anyhow::Result<()> {
 pub async fn serve(config: Config) -> anyhow::Result<()> {
     let tape = tape_marks(&std::fs::read(TAPE)?)?;
     let app_key = crate::delegate::delegate_pubkey(std::path::Path::new("keys"))?;
-    let state = AppState::new(tape, app_key);
+    let state = AppState::new(tape, app_key).with_fees(
+        crate::rpc::SolanaRpc::from_env(),
+        &std::fs::read("data/exchange/snapshot.json")?,
+    )?;
     let app = router(state, &config.web_dir);
     let addr = SocketAddr::new(config.bind, config.port);
     let listener = tokio::net::TcpListener::bind(addr).await?;
@@ -231,7 +276,7 @@ async fn health(State(state): State<AppState>) -> Json<Health> {
         mode: "shadow",
         app_key: state.app_key.clone(),
         builder: crate::executor::our_builder().to_string(),
-        builder_onboarded: false,
+        builder_onboarded: state.builder.get().await.is_some_and(|s| s.onboarded),
         stubs: stub::ROUTES.to_vec(),
     })
 }
@@ -407,13 +452,35 @@ async fn stream(
     Ok(Sse::new(s).keep_alive(KeepAlive::default()))
 }
 
-async fn fees() -> Json<Fees> {
-    Json(Fees {
-        builder: crate::executor::our_builder().to_string(),
-        onboarded: false,
-        simulated_builder_fees_usdc: 0.0,
-        fills: 0,
-    })
+#[derive(Deserialize)]
+struct FeesQuery {
+    volume: Option<f64>,
+    symbol: Option<String>,
+}
+
+/// The fees ledger and our builder's state, with an estimate when `volume` is given.
+async fn fees(
+    State(state): State<AppState>,
+    Query(q): Query<FeesQuery>,
+) -> Result<Json<crate::fees::FeesView>, ApiError> {
+    let estimate = match q.volume {
+        None => None,
+        Some(v) if !(v.is_finite() && v >= 0.0) => return Err(bad("volume must be 0 or more")),
+        Some(v) => {
+            let symbol = q.symbol.as_deref().unwrap_or("SOL").to_uppercase();
+            let rate = state
+                .taker_fees
+                .get(&symbol)
+                .ok_or_else(|| bad(format!("no listed taker fee for {symbol}")))?;
+            Some(crate::fees::estimate(v, *rate))
+        }
+    };
+    let status = state.builder.get().await;
+    let inner = state.inner.lock().expect("lock");
+    let mut view =
+        crate::fees::FeesView::new(crate::executor::our_builder(), status, &inner.ledger);
+    view.estimate = estimate;
+    Ok(Json(view))
 }
 
 #[cfg(test)]

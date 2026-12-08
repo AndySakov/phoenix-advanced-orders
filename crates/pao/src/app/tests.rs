@@ -305,3 +305,74 @@ async fn the_root_explains_when_the_ui_is_missing() {
         .unwrap();
     assert_eq!(res.status(), StatusCode::OK);
 }
+
+fn snapshot() -> Vec<u8> {
+    std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../data/exchange/snapshot.json"
+    ))
+    .unwrap()
+}
+
+#[tokio::test]
+async fn a_simulated_fill_lands_in_the_fees_ledger() {
+    let state = AppState::new(Vec::new(), APP_KEY.parse().unwrap());
+    let app = router(state.clone(), std::path::Path::new("/nonexistent"));
+    let (_, empty) = call(&app, "GET", "/api/fees", None).await;
+    assert_eq!(empty["fills"], 0);
+    assert_eq!(empty["simulated_builder_fees_usdc"], 0.0);
+    assert_eq!(empty["onboarded"], false);
+    assert!(empty.get("estimate").is_none());
+
+    let fill = Fill {
+        lots: 1_811,
+        avg_price: 57.56,
+        quote_usdc: 1042.4116,
+        phoenix_fee_usdc: 0.32836,
+        builder_fee_usdc: 0.521041,
+    };
+    let sim = |order: &str, fill: Option<Fill>| Event::Sim {
+        order_id: order.into(),
+        ok: true,
+        units: Some(1),
+        error: None,
+        fill,
+        stop_after: None,
+    };
+    state.publish(Topic::Trader(TRADER.into()), sim("o1", Some(fill.clone())));
+    state.publish(Topic::Trader(TRADER.into()), sim("o1", None));
+    state.publish(Topic::Session("s1".into()), sim("o2", Some(fill)));
+
+    let (status, body) = call(&app, "GET", "/api/fees", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["fills"], 2);
+    assert_eq!(body["simulated_builder_fees_usdc"], 1.042082);
+    assert_eq!(body["by_order"]["o1"]["fills"], 1);
+    assert_eq!(body["entries"][0]["trader"], TRADER);
+    assert_eq!(body["entries"][1]["trader"], "s1");
+    assert_eq!(body["entries"][1]["fill"]["lots"], 1_811);
+}
+
+#[tokio::test]
+async fn fees_estimate_at_the_listed_taker_fee() {
+    let state = AppState::new(Vec::new(), APP_KEY.parse().unwrap());
+    let state = AppState {
+        taker_fees: Arc::new(crate::fees::taker_fee_rates(&snapshot()).unwrap()),
+        ..state
+    };
+    let app = router(state, std::path::Path::new("/nonexistent"));
+    let (status, body) = call(&app, "GET", "/api/fees?volume=1000000", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["estimate"]["phoenix_fee_usdc"], 350.0);
+    assert_eq!(body["estimate"]["builder_fee_bps"], 5);
+    assert!((body["estimate"]["builder_fee_usdc"].as_f64().unwrap() - 499.825).abs() < 1e-9);
+
+    let (_, fx) = call(&app, "GET", "/api/fees?volume=50000&symbol=eurusd", None).await;
+    assert!((fx["estimate"]["phoenix_taker_fee_bps"].as_f64().unwrap() - 0.35).abs() < 1e-9);
+
+    let (status, body) = call(&app, "GET", "/api/fees?volume=10&symbol=NOPE", None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"], "no listed taker fee for NOPE");
+    let (status, _) = call(&app, "GET", "/api/fees?volume=-1", None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
