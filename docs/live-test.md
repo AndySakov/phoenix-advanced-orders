@@ -3,12 +3,14 @@
 The live instance runs origin/main at http://127.0.0.1:8400.
 
 ## [delegation]
-Until `pao app` serves `/api/delegate`, from `~/Code/rust/pao-live`:
-- `cargo run -q --bin pao -- delegation delegate 4oHE2SqJ4udbdGFWodYpBPFbb9GKa9icqT92h4f3zYMZ PFaQCgKcY7Zq46Svam4GPveopudgUUD8cTvTXjjpibG --app-key 11111111111111111111111111111112`
-  -> `"signable": true`, two Phoenix instructions, every check `ok: true`, `lamports_out` 5000.
-- Same with `revoke` (no `--app-key`) -> one instruction, signable.
-- Failure: replace the owner with `GWK6bHRKQvkdTMip9h4Lr2fvX3cwYwyhiZG2UddyUAWN` -> `"signable": false`,
-  `tx_base64: null`, check "connected wallet owns the trader" false, "not simulated".
+- `curl -s -XPOST -H 'content-type: application/json' http://127.0.0.1:8400/api/delegate -d '{"owner":"4oHE2SqJ4udbdGFWodYpBPFbb9GKa9icqT92h4f3zYMZ","trader":"PFaQCgKcY7Zq46Svam4GPveopudgUUD8cTvTXjjpibG"}'`
+  -> `"signable": true`, two Phoenix instructions, every check `ok: true`, `lamports_out` 5000, a `tx_base64`.
+- Same at `/api/revoke` -> one instruction, signable.
+- Failure: owner `GWK6bHRKQvkdTMip9h4Lr2fvX3cwYwyhiZG2UddyUAWN` -> `"signable": false`, `tx_base64: null`,
+  "connected wallet owns the trader" false. Owner `nope` -> 400.
+- `POST /api/delegate/verify` with `{"owner":"HjWoAyZGTbPZz8NfdnB3dvYT8GACiPeVXt2nEb27Zj1e","trader":"27M9AcPRL32UngegXPuCDvW72m3dx43xRK42X4S9BpUh","action":"delegate","signature":"5d44ZY1PvNQ5EzoH38J4AxpgbqV4vKYsrrbe8HNrBTdXaqWSR87tyswc8Q696MFkcfLUppFFFvbReosqYHBGSe1v"}`
+  -> finalized, two warnings (ComputeBudget, Lighthouse), `swap_disabled: false`, `done: false` (Phoenix's own app left swaps on).
+- CLI, same review: `cargo run -q --bin pao -- delegation delegate|revoke <owner> <trader>`.
 
 ## app-ui (Ratchet app)
 Until `pao app` serves the UI: `python3 -m http.server 8411 --bind 127.0.0.1 -d crates/pao/web`, then use http://127.0.0.1:8411/?mock=1 (invented data, yellow "Mock API" flag in the banner). Once the server merges, use http://127.0.0.1:8400/ with no `?mock`.
@@ -46,6 +48,10 @@ repo root (read-only, public RPC):
   in the same conditional order (`conditional_id` 1).
 - `cargo run --bin pao -- account wallet 88ouqzB3LZH5i7w7Gb9azqKh8dF5GVr31jLCe9mx9iUk`:
   that owner's trader accounts, sorted by pda index then subaccount.
+- `cargo run --bin pao -- account samples SOL`: about 30 s the first time, then cached for
+  5 minutes: 10 delegated traders with a SOL position (trader, side, size), those with a
+  live native stop listed first (`has_stop: true`). `account samples NOPE` prints
+  `unknown market NOPE`.
 - Failure case: `cargo run --bin pao -- account trader 11111111111111111111111111111111`
   prints `no Phoenix trader account at 1111…`.
 
