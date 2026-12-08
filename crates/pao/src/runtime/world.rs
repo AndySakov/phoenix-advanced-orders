@@ -20,9 +20,6 @@ use super::{
 use crate::mark::MarkTick;
 use crate::trailing::PositionSide;
 
-/// Orders a world keeps, live and finished; the oldest finished goes first to make room.
-pub(crate) const MAX_ORDERS: usize = 2_000;
-
 /// Where a world's events go.
 pub(crate) struct Publisher {
     pub tx: broadcast::Sender<Published>,
@@ -67,8 +64,6 @@ pub(crate) struct World<S> {
     next_id: u64,
     id_prefix: String,
     backstop_tries: Option<u32>,
-    /// Transactions simulated, and how many failed.
-    sims: (u64, u64),
 }
 
 impl<S: Shadow> World<S> {
@@ -90,7 +85,6 @@ impl<S: Shadow> World<S> {
             next_id: 1,
             id_prefix: id_prefix.to_string(),
             backstop_tries: None,
-            sims: (0, 0),
         }
     }
 
@@ -101,46 +95,16 @@ impl<S: Shadow> World<S> {
 
     /// Publishes where the world's marks come from, as a `source` step of kind `demo`.
     pub fn source(&self, slot: u64, detail: String) {
-        self.demo_step("source", slot, detail);
-    }
-
-    /// Publishes the replay's end, with what it simulated, as an `end` step of kind `demo`.
-    pub fn finish(&self) {
-        let slot = self.last.values().map(|(s, _)| *s).max().unwrap_or(0);
-        self.demo_step(
-            "end",
-            slot,
-            format!(
-                "replay finished: {} transactions, {} failed",
-                self.sims.0, self.sims.1
-            ),
-        );
-    }
-
-    fn demo_step(&self, step: &str, slot: u64, detail: String) {
         self.out.send(
             None,
             Event::Step {
                 order_id: self.out.session.clone().unwrap_or_default(),
                 kind: "demo".into(),
-                step: step.into(),
+                step: "source".into(),
                 slot,
                 detail,
             },
         );
-    }
-
-    /// Reads `trader` if the world hasn't yet; returns the markets it has positions in.
-    pub async fn trader_symbols(&mut self, trader: Pubkey) -> Result<Vec<String>, String> {
-        if !self.traders.contains_key(&trader) {
-            let info = self
-                .shadow
-                .trader(trader)
-                .await
-                .map_err(|e| format!("couldn't read trader {trader}: {e}"))?;
-            self.traders.insert(trader, info);
-        }
-        Ok(self.traders[&trader].positions.keys().cloned().collect())
     }
 
     /// Symbols the world's open orders need marks of.
@@ -171,20 +135,6 @@ impl<S: Shadow> World<S> {
                 .await
                 .map_err(|e| format!("couldn't read trader {trader}: {e}"))?;
             self.traders.insert(trader, info);
-        }
-        if self.orders.len() >= MAX_ORDERS {
-            let oldest = self
-                .orders
-                .iter()
-                .position(|e| e.view.state.is_terminal())
-                .ok_or_else(|| format!("{MAX_ORDERS} orders are live: the order book is full"))?;
-            let gone = self.orders.remove(oldest);
-            if let Some(views) = &self.out.views {
-                views
-                    .lock()
-                    .expect("views lock")
-                    .remove(&gone.view.order_id);
-            }
         }
         let id = format!("{}{}", self.id_prefix, self.next_id);
         let machine = machine::build(
@@ -227,10 +177,10 @@ impl<S: Shadow> World<S> {
             .find(|e| e.view.order_id == id)
             .ok_or_else(|| format!("no order {id}"))?;
         if e.view.state.is_terminal() {
-            return Ok(());
+            return Err(format!("order {id} is already {:?}", e.view.state).to_lowercase());
         }
         e.view.state = OrderState::Cancelled;
-        e.view.detail = "cancelled".into();
+        e.view.detail = "cancelled: nothing more is simulated for it".into();
         self.out.send(
             Some(&e.trader),
             Event::Order {
@@ -336,8 +286,6 @@ impl<S: Shadow> World<S> {
                     }
                     let info = self.traders[&trader].clone();
                     let sim = self.shadow.simulate(&info, &tx).await;
-                    self.sims.0 += 1;
-                    self.sims.1 += u64::from(!sim.ok);
                     if close {
                         self.in_flight.remove(&key);
                     }
@@ -469,7 +417,7 @@ pub(crate) fn source_note(
     );
     if factors.is_empty() {
         return format!(
-            "replaying {recorded} as recorded: no live mark to rebase onto, so closes are priced from the tape and may not fill against today's book"
+            "replaying {recorded} as recorded: no live mark to rebase onto, so closes are priced from the tape and may not fill against today's book. Shadow mode: every transaction is simulated against mainnet, nothing is sent"
         );
     }
     let moves: Vec<String> = factors
@@ -482,7 +430,7 @@ pub(crate) fn source_note(
         })
         .collect();
     format!(
-        "replaying {recorded}, each market's moves rebased onto its mark now: {}",
+        "replaying {recorded}, each market's moves rebased onto its mark now: {}. Simulations run against today's accounts and book. Shadow mode: nothing is sent",
         moves.join(", ")
     )
 }
@@ -517,7 +465,7 @@ pub(crate) fn demo_orders(trader: &str, btc_level: f64) -> Vec<NewOrder> {
                 ref_symbol: "BTC".into(),
                 direction: super::Direction::Below,
                 level: btc_level,
-                action: super::CrossAction::Close { close_pct: 50.0 },
+                action: super::CrossAction::Close { close_pct: 50 },
             },
         },
     ]
@@ -548,7 +496,6 @@ pub(crate) async fn replay<S: Shadow>(
             .await;
         world.on_tick(tick, *arrived).await;
     }
-    world.finish();
 }
 
 /// The runtime thread's loop: commands, live marks, and demo sessions as local tasks.
@@ -593,18 +540,6 @@ pub(crate) async fn drive<S: Shadow + 'static, M: MarkSource>(
                 Some(Cmd::Cancel(id, reply)) => {
                     let _ = reply.send(live.cancel(&id));
                 }
-                Some(Cmd::Watch(trader)) => match live.trader_symbols(trader).await {
-                    Ok(symbols) => {
-                        let new: Vec<String> = symbols.into_iter().filter(|s| !subscribed.contains(s)).collect();
-                        if !new.is_empty() {
-                            match marks.subscribe(&new, tick_tx.clone()) {
-                                Ok(()) => subscribed.extend(new),
-                                Err(e) => eprintln!("pao runtime: mark feed for {new:?} failed: {e}"),
-                            }
-                        }
-                    }
-                    Err(e) => eprintln!("pao runtime: {e}"),
-                },
                 Some(Cmd::Demo(trader, speed, reply)) => {
                     sessions += 1;
                     let session = format!("demo-{sessions}");
@@ -629,12 +564,10 @@ pub(crate) async fn drive<S: Shadow + 'static, M: MarkSource>(
                     }
                     match armed {
                         Ok(()) => {
-                            let (done, ended) = tokio::sync::oneshot::channel();
                             tokio::task::spawn_local(async move {
                                 replay(world, &tape, speed, note).await;
-                                let _ = done.send(());
                             });
-                            let _ = reply.send(Ok(super::DemoStarted { session_id: session, ended }));
+                            let _ = reply.send(Ok(session));
                         }
                         Err(e) => {
                             let _ = reply.send(Err(e));
