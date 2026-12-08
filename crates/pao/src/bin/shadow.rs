@@ -28,6 +28,12 @@
 //! Flight-wrapped place), then decode both legs from the conditional-orders account as the
 //! simulation left it.
 //!
+//! `shadow time-exit <trader_account> <SYMBOL> <now|UNIX_MS> [close_pct]`: a time exit at
+//! `UNIX_MS` (or now). If the time has come, read the position, simulate the Flight-wrapped
+//! reduce-only IOC for `close_pct` (default 100) with the exit's client order id, and feed the
+//! simulated position back to show the exit finishing. A second clock read shows it doesn't
+//! fire again. Before the time, it prints when it would fire.
+//!
 //! Flight transactions name our registered builder (`our_builder`, 5 bps). With
 //! `--stand-in-builder` they name someone else's registered builder instead, by public key
 //! only.
@@ -125,6 +131,10 @@ async fn main() -> anyhow::Result<()> {
             )
             .await
         }
+        (Some("time-exit"), 4..=5) => {
+            let pct = args.get(4).map(|s| s.parse()).transpose()?.unwrap_or(100);
+            time_exit(args[1].parse()?, args[2].clone(), &args[3], pct, builder).await
+        }
         (Some("bracket"), 6) => {
             let mark = mark(&args[2], &args[5]).await?;
             bracket(
@@ -154,6 +164,7 @@ async fn main() -> anyhow::Result<()> {
             "usage: shadow close <trader> <SYMBOL> <mark|live> [percent] | \
              shadow ratchet <trader> <SYMBOL> <trail_bps> <mark|live> | \
              shadow bracket <trader> <SYMBOL> <trail_bps> <take_profit> <mark|live> | \
+             shadow time-exit <trader> <SYMBOL> <now|UNIX_MS> [close_pct] | \
              shadow replay <trader> <SYMBOL> <recording.det> <trail_bps> | \
              shadow cross <trader> <TARGET> <REF> <below|above> <level> <recording.det> <close PCT|stop PRICE> | \
              shadow session <trader> <SYMBOL> <lead_minutes> [--rehearse]; \
@@ -1414,5 +1425,148 @@ async fn keeper_rehearsal(
             .count();
         println!("  keeper fill events for the trader: {fills}");
     }
+    Ok(())
+}
+
+async fn time_exit(
+    trader_account: Pubkey,
+    symbol: String,
+    at: &str,
+    close_pct: u8,
+    builder: Pubkey,
+) -> anyhow::Result<()> {
+    use pao::executor::simulate_reading;
+    use pao::orders::time_exit::{Step, TimeExit};
+    use pao::trailing::PositionSide;
+
+    let iso = |ms: i64| {
+        chrono::DateTime::from_timestamp_millis(ms).map_or_else(
+            || format!("{ms} ms"),
+            |t| t.format("%Y-%m-%d %H:%M:%S%.3f UTC").to_string(),
+        )
+    };
+    let now_ms = || -> anyhow::Result<i64> {
+        Ok(i64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_millis(),
+        )?)
+    };
+    let at_ms = if at == "now" { now_ms()? } else { at.parse()? };
+
+    let metadata = metadata_from_json(&std::fs::read("data/exchange/exchange.json")?)?;
+    let store = store_from_json(&std::fs::read("data/exchange/snapshot.json")?)?;
+    let asset_id = metadata
+        .get_market(&symbol)
+        .ok_or_else(|| anyhow::anyhow!("unknown {symbol}"))?
+        .asset_id;
+    let executor = Executor::new(&metadata, store, builder);
+    let rpc = SolanaRpc::from_env();
+    let t = chain::trader(&rpc, trader_account).await?;
+    let base = t
+        .positions
+        .iter()
+        .find(|(id, _)| *id == u64::from(asset_id))
+        .map(|(_, b)| *b)
+        .filter(|b| *b != 0)
+        .ok_or_else(|| anyhow::anyhow!("{trader_account} has no {symbol} position"))?;
+    let side = if base > 0 {
+        PositionSide::Long
+    } else {
+        PositionSide::Short
+    };
+    println!(
+        "trader {trader_account} at slot {}: {symbol} {side:?} {base} base lots",
+        t.slot
+    );
+    let mut exit = TimeExit::new(
+        &format!("{trader_account}-{symbol}"),
+        side,
+        at_ms,
+        close_pct,
+    )
+    .map_err(|e| anyhow::anyhow!("{e}"))?;
+    println!(
+        "time exit: close {close_pct}% reduce-only at {} · client order id {:#034x}",
+        iso(at_ms),
+        exit.client_order_id()
+    );
+    let now = now_ms()?;
+    let Some(Step::Fired { .. }) = exit.on_clock(now) else {
+        println!(
+            "now {}: not yet, fires in {:.1} min",
+            iso(now),
+            (at_ms - now) as f64 / 60_000.0
+        );
+        return Ok(());
+    };
+    println!("now {}: FIRED", iso(now));
+
+    let who = Delegation {
+        trader_account,
+        signer: t.position_authority,
+        subaccount_index: t.subaccount_index,
+    };
+    let mut slot = t.slot;
+    let mut position = base;
+    for _ in 0..3 {
+        match exit.on_position(slot, position) {
+            Some(Step::Close {
+                base_lots,
+                client_order_id,
+                ..
+            }) => {
+                let mark_price = mark(&symbol, "live").await?;
+                let (order_side, limit_price) = match side {
+                    PositionSide::Long => (Side::Ask, mark_price * (1.0 - SLIPPAGE)),
+                    PositionSide::Short => (Side::Bid, mark_price * (1.0 + SLIPPAGE)),
+                };
+                let ioc = ReduceOnlyIoc {
+                    symbol: symbol.clone(),
+                    side: order_side,
+                    base_lots,
+                    limit_price,
+                    client_order_id,
+                };
+                let ix = executor.wrap(executor.reduce_only_ioc(who, &ioc).await?, who)?;
+                let sim = simulate_reading(
+                    &rpc,
+                    &unsigned_transaction(&[ix], t.authority),
+                    &[trader_account],
+                )
+                .await?;
+                println!(
+                    "CLOSE {base_lots} of {} lots, limit {limit_price:.4}, signed by position authority {} (simulated, never sent)\n    sim at slot {}: {}",
+                    position.unsigned_abs(),
+                    t.position_authority,
+                    sim.slot,
+                    report::fill_report(&sim, trader_account, asset_id)?
+                );
+                exit.close_settled(sim.slot);
+                slot = sim.slot;
+                match (&sim.err, sim.accounts.first()) {
+                    (None, Some(Some(data))) => {
+                        position = chain::base_lots(data, u64::from(asset_id))?;
+                    }
+                    _ => {
+                        println!(
+                            "  the close didn't land in simulation; a live engine retries from the next read"
+                        );
+                        break;
+                    }
+                }
+            }
+            Some(step) => {
+                println!("position {position} at slot {slot}: {step:?}");
+                break;
+            }
+            None => break,
+        }
+    }
+    println!(
+        "second clock read at {}: {:?} (it fires once)",
+        iso(now_ms()?),
+        exit.on_clock(now_ms()?)
+    );
     Ok(())
 }

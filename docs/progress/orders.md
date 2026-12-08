@@ -36,7 +36,13 @@
 - Sizing follows `cross`: the first read after the firing fixes how much the exit leaves, one
   close out at a time, retries sized from reads after the last settle.
 
+- Verified in simulation (`shadow time-exit`, 2026-12-08, `data/shadow/time-exit-*.txt`):
+  50% of an 83-lot SOL long closes 41 lots and the exit is done at 42; 100% of a 638-lot short
+  closes to 0; a second clock read does not fire. With our builder the Flight-wrapped close
+  fails with `TraderCapabilityDenied` (not onboarded), as for every fee-paying close.
+
 ## Log
 - 2026-12-08 19:40 EAT: state machines, unit tests, `Executor::place_bracket` and
   `ratchet_bracket`.
 - 19:55 EAT: `shadow bracket` with a keeper rehearsal; three saved runs.
+- 20:00 EAT: `shadow time-exit`; four saved runs.
