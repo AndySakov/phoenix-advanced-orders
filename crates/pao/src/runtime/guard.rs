@@ -178,19 +178,31 @@ impl GuardMachine {
 }
 
 impl Machine for GuardMachine {
-    fn on_mark(&mut self, ctx: &Ctx<'_>, tick: &MarkTick, mark: u64) -> Vec<Intent> {
+    /// Every market's latest mark goes to the guard, not only the one that ticked, so a guard
+    /// armed mid-stream measures from its first tick of any market.
+    fn on_mark(&mut self, ctx: &Ctx<'_>, tick: &MarkTick, _: u64) -> Vec<Intent> {
         if self.guard.phase() != Phase::Watching || self.state.is_terminal() {
             return Vec::new();
         }
         let read = self.read(ctx);
         let mut steps = self.guard.on_positions(tick.slot, &read);
-        if steps.is_empty()
-            && let Some(&asset_id) = self.asset.get(&tick.symbol)
-            && let Some((_, tick_size)) = self.markets.get(&asset_id)
-            && let Some(s) = self.guard.on_mark(asset_id, tick.slot, mark * tick_size)
-        {
-            steps.push(s);
-            steps.extend(self.guard.on_positions(tick.slot, &read));
+        if steps.is_empty() {
+            let marks: Vec<(u64, u64)> = ctx
+                .marks
+                .iter()
+                .filter_map(|(symbol, &m)| {
+                    let asset_id = *self.asset.get(symbol)?;
+                    let (_, tick_size) = self.markets.get(&asset_id)?;
+                    Some((asset_id, m * tick_size))
+                })
+                .collect();
+            if let Some(s) = marks
+                .into_iter()
+                .find_map(|(asset_id, qlpbl)| self.guard.on_mark(asset_id, tick.slot, qlpbl))
+            {
+                steps.push(s);
+                steps.extend(self.guard.on_positions(tick.slot, &read));
+            }
         }
         if steps.is_empty() {
             let pct = self.guard.pnl().map(|pnl| {
