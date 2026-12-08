@@ -28,6 +28,7 @@ solana-message = "4"
 solana-keypair = "3"
 solana-signer = "3"
 solana-compute-budget-interface = "3"
+solana-transaction = { version = "4", features = ["wincode"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
 tower-http = { version = "0.6", features = ["cors", "fs", "limit"] }
 tower = { version = "0.5", features = ["util"] }
