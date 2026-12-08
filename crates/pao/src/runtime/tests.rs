@@ -583,7 +583,7 @@ async fn a_scale_out_whose_legs_are_refused_takes_profit_with_iocs() {
 
 async fn run_protect_world(spec: OrderSpec, entries: &[(&str, i64)]) -> (Vec<String>, Vec<Tx>) {
     let mut fake = Fake::new(true);
-    fake.info.entries = entries.iter().map(|(s, v)| (s.to_string(), *v)).collect();
+    fake.info.get_mut().entries = entries.iter().map(|(s, v)| (s.to_string(), *v)).collect();
     let (tx, mut rx) = broadcast::channel(1 << 16);
     let shadow = Rc::new(fake);
     let mut world = World::new(
