@@ -109,33 +109,94 @@ pub async fn funding(
     }
 }
 
-async fn view(rpc: &SolanaRpc, ix: Instruction) -> anyhow::Result<(u64, HawkeyeReturnData)> {
-    let message = Message::new(
-        &[
-            ComputeBudgetInstruction::set_compute_unit_limit(COMPUTE_UNIT_LIMIT),
-            ix,
-        ],
-        Some(&FEE_PAYER),
-    );
-    let mut tx = vec![message.header.num_required_signatures];
-    tx.extend(std::iter::repeat_n(
-        0u8,
-        64 * usize::from(message.header.num_required_signatures),
-    ));
-    tx.extend(message.serialize());
-    let r = rpc
-        .call(
-            "simulateTransaction",
-            json!([B64.encode(&tx), {
-                "encoding": "base64",
-                "sigVerify": false,
-                "replaceRecentBlockhash": true,
-                "commitment": "confirmed",
-            }]),
-        )
-        .await?;
+/// The market's mark price in ticks, as Hawkeye reports it for the trader's position.
+pub async fn mark_ticks(
+    rpc: &SolanaRpc,
+    metadata: &PhoenixMetadata,
+    trader: Pubkey,
+    asset_id: u32,
+) -> anyhow::Result<(u64, u64)> {
+    let mut ixs = PhoenixTxBuilder::new(metadata)
+        .build_hawkeye_view_margin_for_asset_for_trader(trader, asset_id)?;
+    match view(rpc, ixs.remove(0)).await? {
+        (slot, HawkeyeReturnData::Asset(v)) => Ok((slot, v.mark_price_ticks)),
+        (_, other) => anyhow::bail!("expected an asset view, got {other:?}"),
+    }
+}
+
+/// A simulation of some instructions followed by a Hawkeye `view_margin` of `trader`: the
+/// margin is Phoenix's own, as the instructions left the account.
+pub struct AfterSim {
+    pub slot: u64,
+    pub err: Option<serde_json::Value>,
+    pub units_consumed: Option<u64>,
+    pub logs: Vec<String>,
+    pub events: Vec<phoenix_rise::events::MarketEvent>,
+    /// `None` if the simulation failed before the view ran.
+    pub margin: Option<Margin>,
+}
+
+pub async fn simulate_then_margin(
+    rpc: &SolanaRpc,
+    metadata: &PhoenixMetadata,
+    ixs: &[Instruction],
+    fee_payer: Pubkey,
+    trader: Pubkey,
+) -> anyhow::Result<AfterSim> {
+    let mut all = vec![ComputeBudgetInstruction::set_compute_unit_limit(
+        COMPUTE_UNIT_LIMIT,
+    )];
+    all.extend_from_slice(ixs);
+    all.extend(PhoenixTxBuilder::new(metadata).build_hawkeye_view_margin_for_trader(trader)?);
+    let message = Message::new(&all, Some(&fee_payer));
+    let keys: Vec<String> = message.account_keys.iter().map(Pubkey::to_string).collect();
+    let r = simulate_message(rpc, &message, true).await?;
     let v = &r["value"];
-    anyhow::ensure!(v["err"].is_null(), "Hawkeye view failed: {}", v["err"]);
+    let slot = r["context"]["slot"].as_u64().unwrap_or(0);
+    let err = (!v["err"].is_null()).then(|| v["err"].clone());
+    let margin = match (&err, decode_return(v)) {
+        (None, Ok(HawkeyeReturnData::Margin(m))) => Some(Margin::from_view(slot, &m)),
+        _ => None,
+    };
+    Ok(AfterSim {
+        slot,
+        err,
+        units_consumed: v["unitsConsumed"].as_u64(),
+        logs: v["logs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|l| l.as_str().map(str::to_string))
+            .collect(),
+        events: crate::events::phoenix_events(&keys, &v["innerInstructions"]),
+        margin,
+    })
+}
+
+async fn simulate_message(
+    rpc: &SolanaRpc,
+    message: &Message,
+    inner: bool,
+) -> anyhow::Result<serde_json::Value> {
+    let signers = message.header.num_required_signatures;
+    anyhow::ensure!(signers < 0x80, "one-byte shortvec");
+    let mut tx = vec![signers];
+    tx.extend(std::iter::repeat_n(0u8, 64 * usize::from(signers)));
+    tx.extend(message.serialize());
+    rpc.call(
+        "simulateTransaction",
+        json!([B64.encode(&tx), {
+            "encoding": "base64",
+            "sigVerify": false,
+            "replaceRecentBlockhash": true,
+            "commitment": "confirmed",
+            "innerInstructions": inner,
+        }]),
+    )
+    .await
+}
+
+fn decode_return(v: &serde_json::Value) -> anyhow::Result<HawkeyeReturnData> {
     let ret = &v["returnData"];
     anyhow::ensure!(
         ret["programId"].as_str() == Some(&HAWKEYE_PROGRAM_ID.to_string()),
@@ -146,8 +207,22 @@ async fn view(rpc: &SolanaRpc, ix: Instruction) -> anyhow::Result<(u64, HawkeyeR
             .as_str()
             .ok_or_else(|| anyhow::anyhow!("return data is not base64"))?,
     )?;
+    Ok(decode_hawkeye_return_data(&bytes)?)
+}
+
+async fn view(rpc: &SolanaRpc, ix: Instruction) -> anyhow::Result<(u64, HawkeyeReturnData)> {
+    let message = Message::new(
+        &[
+            ComputeBudgetInstruction::set_compute_unit_limit(COMPUTE_UNIT_LIMIT),
+            ix,
+        ],
+        Some(&FEE_PAYER),
+    );
+    let r = simulate_message(rpc, &message, false).await?;
+    let v = &r["value"];
+    anyhow::ensure!(v["err"].is_null(), "Hawkeye view failed: {}", v["err"]);
     Ok((
         r["context"]["slot"].as_u64().unwrap_or(0),
-        decode_hawkeye_return_data(&bytes)?,
+        decode_return(v)?,
     ))
 }

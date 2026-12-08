@@ -1,0 +1,14 @@
+builder: stand-in E32qxm1PAH47vF3adQZR387PcSLseEYvuE9nPEy59pfJ (someone else's, public key only)
+armed ord-1; printing events for 60 s (marks: first of each 15 s)
+ord-1 order Armed: waiting for Phoenix's funding rate; closes 50% of the SOL position after it pays over 0.1 bps/h for 0.5 min
+mark SOL 59.69 slot 479081199
+ord-1 step above @479081199: paying 0.2178 bps/h, over 0.1 bps/h: the clock started
+ord-1 order Armed: paying 0.2178 bps/h, over 0.1 bps/h: the clock started
+mark SOL 59.72 slot 479081269
+ord-1 order Armed: paying 0.2177 bps/h, over 0.1 bps/h for 15 s so far
+mark SOL 59.68 slot 479081339
+ord-1 step close @479081339: paid 0.2178 bps/h for 30 s: closing 42 lots reduce-only
+ord-1 sim ok=true units=Some(182610) fill=42 lots, 25.065600 USDC, Phoenix fee 0.008773, builder fee 0.012528 error=none
+ord-1 order Fired: close simulated; confirming from the next read
+ord-1 order Done: the SOL position was reduced
+mark SOL 59.67 slot 479081408

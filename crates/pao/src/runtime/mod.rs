@@ -13,6 +13,7 @@
 
 mod chain;
 mod guard;
+mod health;
 mod machine;
 mod orders;
 mod protect;
@@ -28,6 +29,7 @@ use solana_pubkey::Pubkey;
 use tokio::sync::{broadcast, mpsc, oneshot};
 
 pub use chain::{ChainShadow, LiveMarks};
+pub use health::{HEALTH_EVERY_MS, HealthRead};
 
 use crate::mark::MarkTick;
 use crate::trailing::PositionSide;
@@ -405,6 +407,16 @@ pub struct FillLots {
 pub trait Shadow {
     async fn trader(&self, trader: Pubkey) -> anyhow::Result<TraderInfo>;
     async fn simulate(&self, who: &TraderInfo, tx: &Tx) -> SimResult;
+    /// Phoenix's margin for `trader` and its funding rate on `symbols` (Hawkeye). The world's
+    /// `seq` and `after_shadow_fill` are left for it to set.
+    async fn health(&self, _trader: Pubkey, _symbols: &[String]) -> anyhow::Result<HealthRead> {
+        anyhow::bail!("this shadow can't read margin or funding")
+    }
+    /// Phoenix's (effective collateral, maintenance margin) for `who` after `tx`, from one
+    /// simulation of `tx` with a margin view after it.
+    async fn margin_after(&self, _who: &TraderInfo, _tx: &Tx) -> Option<(i64, u64)> {
+        None
+    }
 }
 
 /// Mark subscriptions.
