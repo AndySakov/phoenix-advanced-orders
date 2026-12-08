@@ -47,25 +47,3 @@ PR 1 adds the library only; it shows up at http://127.0.0.1:8400 once `pao app` 
    firing at BTC 46100 and its closes.
 3. Failure case: the closes show `"error":"no fill: …"` (today's SOL book is far from the
    tape's prices), and the cross order ends in `state: "error"` after 3 tries.
-## [account]
-
-Until `/api/trader` and `/api/wallet/{owner}/traders` are served by `pao app`, check from the
-repo root (read-only, public RPC):
-
-- `cargo run --bin pao -- account trader 4jFc9mvciEyVPYmtRMkvt9x935i7K75uj55GwngHvMAF`:
-  a SOL long of 0.83, its live mark, entry about 59.84, unrealized PnL, and one
-  `stop_loss` at 35.44. `swap_disabled: true`.
-- `cargo run --bin pao -- account trader aABWRcogguMZm6HQWbhstYDbTehVj3iWtf58M9W2zrB`:
-  four positions (SOL, BTC, ZEC, ANT); on SOL a `take_profit` at 53 and a `stop_loss` at 63
-  in the same conditional order (`conditional_id` 1).
-- `cargo run --bin pao -- account wallet 88ouqzB3LZH5i7w7Gb9azqKh8dF5GVr31jLCe9mx9iUk`:
-  that owner's trader accounts, sorted by pda index then subaccount.
-- `cargo run --bin pao -- account samples SOL`: about 30 s the first time, then cached for
-  5 minutes: 10 delegated traders with a SOL position (trader, side, size), those with a
-  live native stop listed first (`has_stop: true`). `account samples NOPE` prints
-  `unknown market NOPE`.
-- Failure case: `cargo run --bin pao -- account trader 11111111111111111111111111111111`
-  prints `no Phoenix trader account at 1111…`.
-
-Positions held when these were written (8 Dec 2026, about 20:00 EAT) can change; the
-fixtures in `data/accounts/trader-*.b64` keep that snapshot for the tests.
