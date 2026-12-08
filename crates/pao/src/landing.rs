@@ -20,12 +20,20 @@ use crate::register::COMPUTE_BUDGET;
 
 /// The most priority fee one transaction may pay: 0.0005 SOL.
 pub const MAX_PRIORITY_FEE_LAMPORTS: u64 = 500_000;
+/// The least compute unit price a send pays, so it never goes at zero priority: 2,000 lamports
+/// at a 200k compute limit. [`MAX_PRIORITY_FEE_LAMPORTS`] still wins over it.
+pub const MIN_PRIORITY_MICRO_LAMPORTS: u64 = 10_000;
 /// The compute limit Solana allows a transaction that sets none; the fee cap assumes it.
 const MAX_COMPUTE_UNITS: u64 = 1_400_000;
 const SET_COMPUTE_UNIT_LIMIT: u8 = 2;
 const SET_COMPUTE_UNIT_PRICE: u8 = 3;
 
 /// Signs a live transaction. [`crate::live`] implements it with the trader's Privy wallet.
+///
+/// `sign` gets the exact transaction that will be sent, only unsigned: the blockhash is set and
+/// the priority fee instructions are in. [`land`] changes nothing after it, and refuses a signed
+/// message that differs. So `sign` is the place to simulate the final transaction
+/// (`wire(&tx)`); an `Err` from it ends [`land`] before anything is sent, with no retry.
 pub trait LiveSigner: Send + Sync {
     fn sign(&self, tx: VersionedTransaction)
     -> BoxFuture<'_, anyhow::Result<VersionedTransaction>>;
@@ -277,14 +285,15 @@ fn landed(signature: &Signature, s: &SigStatus) -> Option<Landed> {
     })
 }
 
-/// The 75th percentile (nearest rank) of recent fees; 0 with none.
+/// The 75th percentile (nearest rank) of recent fees, at least [`MIN_PRIORITY_MICRO_LAMPORTS`].
 fn pick_price(fees: &[u64]) -> u64 {
-    if fees.is_empty() {
-        return 0;
-    }
     let mut sorted = fees.to_vec();
     sorted.sort_unstable();
-    sorted[(sorted.len() * 3).div_ceil(4) - 1]
+    let p75 = sorted
+        .len()
+        .checked_sub(1)
+        .map_or(0, |_| sorted[(sorted.len() * 3).div_ceil(4) - 1]);
+    p75.max(MIN_PRIORITY_MICRO_LAMPORTS)
 }
 
 /// Caps the price so `price * limit` stays within [`MAX_PRIORITY_FEE_LAMPORTS`].
