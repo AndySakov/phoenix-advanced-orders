@@ -1,6 +1,6 @@
 # app-ui progress
 
-User-facing name: Ratchet, "Advanced orders for Phoenix" (code stays pao). Wordmark and favicon are a red plate with a white staircase.
+User-facing name: Ratchet, "Smart orders for Phoenix" (code stays pao). Wordmark and favicon are a green staircase on a near-black tile.
 
 Static UI in `crates/pao/web/` (index.html, app.css, app.js, api.js, wallet.js, chart.js, mock.js, fonts). No build step; ES modules.
 

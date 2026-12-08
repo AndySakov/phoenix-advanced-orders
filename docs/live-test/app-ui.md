@@ -3,7 +3,7 @@
 Open http://127.0.0.1:8400/. For invented data without the server: `python3 -m http.server 8411 --bind 127.0.0.1 -d crates/pao/web`, then http://127.0.0.1:8411/?mock=1 (a dashed "Mock data" chip shows in the header).
 
 ## Look
-- Near-black page, hairline borders, white primary buttons. One quiet "Simulation" chip next to the wordmark (hover: nothing is sent unless you sign in your wallet); no other shadow-mode or "simulated" labels anywhere. Wordmark "Ratchet, Advanced orders for Phoenix"; the tab icon is a green staircase.
+- Near-black page, hairline borders, white primary buttons. One quiet "Simulation" chip next to the wordmark (hover: nothing is sent unless you sign in your wallet); no other shadow-mode or "simulated" labels anywhere. Wordmark "Ratchet, Smart orders for Phoenix"; the tab title is "Ratchet: smart orders for Phoenix"; the tab icon is a green staircase.
 - Green only for protected or positive (stop staircase, armed orders, delegated, gains, passed checks); red only for loss or failure (negative PnL, failed checks and simulations, errors).
 - Phone width: chart, ticket and orders come first; tables scroll sideways.
 
