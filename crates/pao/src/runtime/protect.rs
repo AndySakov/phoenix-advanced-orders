@@ -185,12 +185,11 @@ pub(crate) fn build_breakeven(
     let calc = metadata
         .get_market_calculator(symbol)
         .ok_or_else(|| format!("unknown market {symbol}"))?;
-    let base = trader.positions.get(symbol).copied().unwrap_or(0);
-    let vq = trader
+    let (base, vq) = trader
         .entries
         .get(symbol)
         .copied()
-        .filter(|v| *v != 0)
+        .filter(|(base, vq)| *base != 0 && *vq != 0)
         .ok_or_else(|| format!("the {symbol} position has no entry price to move the stop to"))?;
     let entry_price = calc.price_from_lots(
         BaseLots::new(base.unsigned_abs()),
