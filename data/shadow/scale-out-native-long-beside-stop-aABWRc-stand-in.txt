@@ -1,0 +1,11 @@
+builder: stand-in E32qxm1PAH47vF3adQZR387PcSLseEYvuE9nPEy59pfJ (someone else's, public key only)
+  its trader account can receive Flight fees
+trader aABWRcogguMZm6HQWbhstYDbTehVj3iWtf58M9W2zrB at slot 479076634: SOL Long 1627 base lots
+  position authority 4Z4KHt6yEdXwzW3Dv3w4Z9k2HYtYnYVVeoE3VtZKAJMe (signs; simulated, never sent)
+SOL conditional orders now: ["#1: above - below 59 max_size 1627 lots"]
+  leg 25%: take profit 406 lots when the mark is at or above 60, IOC at 59.4
+  leg 50%: take profit 814 lots when the mark is at or above 61, IOC at 60.39
+first 1 leg(s) in one transaction
+    sim at slot 479076635: ok, Some(40239) CU; SOL conditional orders after: ["#1: above - below 59 max_size 1627 lots", "#2: above 60 below - max_size 406 lots"]
+first 2 leg(s) in one transaction
+    sim at slot 479076636: ok, Some(80560) CU; SOL conditional orders after: ["#1: above - below 59 max_size 1627 lots", "#2: above 60 below - max_size 406 lots", "#5: above 61 below - max_size 814 lots"]
