@@ -26,3 +26,9 @@ Open http://127.0.0.1:8400/. For invented data without the server: `python3 -m h
 ## Wallet
 - With Phantom or Solflare unlocked, Connect appears top right; your traders list (takes a few seconds on public RPC).
 - On a trader you own: "Delegate the app key" shows the Review: instructions, server checks, the page's own decode of the bytes, lamports out, simulation. Sign shows only if every check passes. If any fails: "Signing is not offered". (failure)
+
+## Presets, breakeven and auto-protect
+- Ticket: a "Presets" row from `/api/templates` (Protect my gains, Weekend mode, Breakeven after +2%, Trailing stop 1%, Cap my loss at $100). Each fills the kind and values; hover shows the description.
+- Auto-protect hides the Position field (it covers the account); the sentence names the markets held now and says positions opened later are covered. "Cover: held now" limits it to those markets.
+- Breakeven: the sentence quotes entry and the trigger price, and says so if the mark is already past it. Trigger 0: "The trigger must be over 0 and under 100%". (failure)
+

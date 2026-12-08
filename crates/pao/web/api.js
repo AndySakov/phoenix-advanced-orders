@@ -58,6 +58,7 @@ export const api = {
   cancel: (id) => request("DELETE", `/api/orders/${enc(id)}`),
   demo: (body) => request("POST", "/api/demo", body || {}),
   fees: () => request("GET", "/api/fees"),
+  templates: () => request("GET", "/api/templates"),
   feesFor: (volume, symbol) => request("GET", `/api/fees?volume=${enc(volume)}&symbol=${enc(symbol)}`),
 };
 

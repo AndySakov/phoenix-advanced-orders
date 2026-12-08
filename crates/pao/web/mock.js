@@ -81,7 +81,9 @@ export function createMock() {
     ["POST", /^\/api\/orders$/, (_, b) => {
       const t = traders.get(b.trader);
       if (!t) throw new Error("unknown trader");
-      if (b.kind !== "drawdown_guard" && !t.positions.some((p) => p.symbol === b.symbol)) throw new Error(`no ${b.symbol} position on this trader`);
+      if (b.kind === "breakeven" && !(b.params.trigger_profit_pct > 0 && b.params.trigger_profit_pct < 100)) throw new Error("trigger_profit_pct must be over 0 and under 100");
+      if (b.kind === "auto_protect" && !(b.params.trail_bps >= 1 && b.params.trail_bps <= 5000)) throw new Error("trail_bps must be between 1 and 5000");
+      if (!["drawdown_guard", "auto_protect"].includes(b.kind) && !t.positions.some((p) => p.symbol === b.symbol)) throw new Error(`no ${b.symbol} position on this trader`);
       if ((b.kind === "trailing" || b.kind === "bracket") && !(b.params.trail_bps >= 1 && b.params.trail_bps <= 5000)) throw new Error("trail_bps must be between 1 and 5000");
       const id = `ord-${++seq}`;
       const o = { view: { order_id: id, trader: b.trader, symbol: b.symbol, kind: b.kind, params: b.params, state: "armed", detail: "armed", created_ms: Date.now() }, high: null, stop: null, last: 0 };
@@ -89,6 +91,13 @@ export function createMock() {
       emit({ type: "order", order: orderView(o) });
       return { order_id: id };
     }],
+    ["GET", /^\/api\/templates$/, () => [
+      { id: "protect-my-gains", name: "Protect my gains", description: "A 1.5% trailing stop on every position, and on any position you open later. Each stop only ever moves in your favour.", kind: "auto_protect", scope: "account", params: { trail_bps: 150 } },
+      { id: "weekend-mode", name: "Weekend mode", description: "A tighter 0.75% trailing stop on every position while you're away, including positions opened later.", kind: "auto_protect", scope: "account", params: { trail_bps: 75 } },
+      { id: "breakeven-after-2pct", name: "Breakeven after +2%", description: "Once the price has moved 2% in your favour from your entry, move the position's stop to the entry price. Never loosens a tighter stop.", kind: "breakeven", scope: "position", params: { trigger_profit_pct: 2.0 } },
+      { id: "trail-1pct", name: "Trailing stop 1%", description: "A native Phoenix stop 1% behind the best price since arming, ratcheted as the price moves your way.", kind: "trailing", scope: "position", params: { trail_bps: 100 } },
+      { id: "cap-loss-100", name: "Cap my loss at $100", description: "Close every position on the account, reduce-only, once their unrealized loss together reaches $100.", kind: "drawdown_guard", scope: "account", params: { max_loss_usdc: 100.0 } },
+    ]],
     ["GET", /^\/api\/orders/, (_, __, q) => [...orders.values()].filter((o) => !q.get("trader") || o.view.trader === q.get("trader")).map(orderView)],
     ["DELETE", /^\/api\/orders\/([^/]+)$/, ([id]) => {
       const o = orders.get(id);
