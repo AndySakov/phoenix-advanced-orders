@@ -20,10 +20,8 @@ Static UI in `crates/pao/web/` (index.html, app.css, app.js, api.js, wallet.js, 
 ## Open
 - Where app.ratchet.teminife.com gets its API: same origin if `pao app` is hosted there, else `?api=http://127.0.0.1:8400` to a local server (allowed). The server's CORS must then allow that origin.
 
-## Status (20:40 EAT)
-- Merged: #28 (the app), #39, #41, #44.
-- Open: #53 (near-black palette, Inter Tight, Inter, JetBrains Mono). Next PR: one "Simulation" chip in the header replaces every shadow-mode banner, label and footnote (Temi's call); the chart follows the trader's first position, not SOL by default.
-- Held: branch `ui/scale-out-2`, the scale-out ticket, until #54 accepts `scale_out` in `POST /api/orders`.
-- Checked on the live server: the page's own decode passes on the real delegate Review served by #45 (`signable: true`, every server check ok). Real account data from #36 renders: several markets, a stop on a market with no position, duplicate stop entries.
-- Not verified: the Sign button with a real wallet (only Temi signs).
-- Alerts (#57): trader view panel with browser notifications from `/api/alerts/stream` and webhook register, test, status and remove. `?api=` now also allows https://ratchet-app.teminife.com (the tunnel host).
+## Status (21:30 EAT)
+- Merged: #28 (the app), #39, #41, #44, #53 (near-black palette, Inter Tight, Inter, JetBrains Mono), #59 (one "Simulation" chip replaces every shadow-mode callout), #65 (Alerts panel: browser notifications, webhook with the #63 token), #74 (scale-out ticket), #75 ("Connect wallet", no wallet brand names), #70 (presets from `/api/templates`, breakeven and auto-protect, shown once the server serves presets; descriptor "Smart orders for Phoenix").
+- Checked on the live server, all stubs gone: trailing stop, bracket, time exit and scale-out arm from the ticket and run on the runtime (native stop 60.48; bracket legs 60.43 and 62.75; scale-out placed 3 native take-profit legs), then cancelled. Fees panel and estimate show real data (Phoenix 3.5 bps taker, builder 5 bps, can't collect until onboarded). Alerts: token kept per trader, sent in the `x-alert-token` header (#76); 403 without it; "set up from another browser" otherwise. The page's own decode passes on the real delegate Review (#45).
+- Not verified: the Sign button with a real wallet (only Temi signs); a real webhook delivery and real system notifications from a browser.
+- #61 (the alerts stream's own panel) is closed in favour of #65.
