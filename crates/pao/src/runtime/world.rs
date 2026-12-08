@@ -57,8 +57,11 @@ pub(crate) struct World<S> {
     shadow: Rc<S>,
     metadata: &'static PhoenixMetadata,
     out: Publisher,
-    /// Traders with orders, positions moved by simulated fills.
+    /// Traders with orders as last read, positions moved by simulated fills.
     traders: BTreeMap<Pubkey, TraderInfo>,
+    /// Lots simulated fills have closed, by trader and market: reapplied on every re-read,
+    /// since nothing is sent and the chain never shows them.
+    closed: BTreeMap<(Pubkey, String), i64>,
     orders: Vec<Entry>,
     last: BTreeMap<String, (u64, u32)>,
     marks: BTreeMap<String, u64>,
@@ -67,6 +70,8 @@ pub(crate) struct World<S> {
     next_id: u64,
     id_prefix: String,
     backstop_tries: Option<u32>,
+    /// The last mark's arrival time (Unix milliseconds).
+    now_ms: u64,
     /// Transactions simulated, and how many failed.
     sims: (u64, u64),
 }
@@ -83,6 +88,7 @@ impl<S: Shadow> World<S> {
             metadata,
             out,
             traders: BTreeMap::new(),
+            closed: BTreeMap::new(),
             orders: Vec::new(),
             last: BTreeMap::new(),
             marks: BTreeMap::new(),
@@ -90,6 +96,7 @@ impl<S: Shadow> World<S> {
             next_id: 1,
             id_prefix: id_prefix.to_string(),
             backstop_tries: None,
+            now_ms: 0,
             sims: (0, 0),
         }
     }
@@ -130,17 +137,33 @@ impl<S: Shadow> World<S> {
         );
     }
 
-    /// Reads `trader` if the world hasn't yet; returns the markets it has positions in.
+    /// Reads `trader` again; returns the markets it has positions in.
     pub async fn trader_symbols(&mut self, trader: Pubkey) -> Result<Vec<String>, String> {
-        if !self.traders.contains_key(&trader) {
-            let info = self
-                .shadow
-                .trader(trader)
-                .await
-                .map_err(|e| format!("couldn't read trader {trader}: {e}"))?;
-            self.traders.insert(trader, info);
-        }
+        self.refresh(trader).await?;
         Ok(self.traders[&trader].positions.keys().cloned().collect())
+    }
+
+    /// Reads `trader` from the chain, then takes off what simulated fills have closed.
+    async fn refresh(&mut self, trader: Pubkey) -> Result<(), String> {
+        let mut info = self
+            .shadow
+            .trader(trader)
+            .await
+            .map_err(|e| format!("couldn't read trader {trader}: {e}"))?;
+        for (symbol, p) in info.positions.iter_mut() {
+            let closed = self
+                .closed
+                .get(&(trader, symbol.clone()))
+                .copied()
+                .unwrap_or(0);
+            *p = if *p > 0 {
+                (*p - closed).max(0)
+            } else {
+                (*p + closed).min(0)
+            };
+        }
+        self.traders.insert(trader, info);
+        Ok(())
     }
 
     /// Symbols the world's open orders need marks of.
@@ -154,24 +177,27 @@ impl<S: Shadow> World<S> {
             if let OrderSpec::Cross { ref_symbol, .. } = &e.view.spec {
                 out.insert(ref_symbol.clone());
             }
+            if let (OrderSpec::AutoProtect { .. }, Some(t)) =
+                (&e.view.spec, self.traders.get(&e.trader))
+            {
+                out.extend(t.positions.keys().cloned());
+            }
+            if let (OrderSpec::DrawdownGuard { .. }, Some(t)) =
+                (&e.view.spec, self.traders.get(&e.trader))
+            {
+                out.extend(t.positions.keys().cloned());
+            }
         }
         out
     }
 
-    /// Arms `order`, reading the trader account the first time the world sees the trader.
+    /// Arms `order` against a fresh read of the trader account.
     pub async fn add(&mut self, order: NewOrder, now_ms: u64) -> Result<String, String> {
         let trader: Pubkey = order
             .trader
             .parse()
             .map_err(|_| format!("not a trader account address: {}", order.trader))?;
-        if !self.traders.contains_key(&trader) {
-            let info = self
-                .shadow
-                .trader(trader)
-                .await
-                .map_err(|e| format!("couldn't read trader {trader}: {e}"))?;
-            self.traders.insert(trader, info);
-        }
+        self.refresh(trader).await?;
         if self.orders.len() >= MAX_ORDERS {
             let oldest = self
                 .orders
@@ -269,6 +295,7 @@ impl<S: Shadow> World<S> {
         }
         self.last.insert(tick.symbol.clone(), at);
         self.marks.insert(tick.symbol.clone(), mark);
+        self.now_ms = ts;
         self.out.send(
             None,
             Event::Mark {
@@ -288,6 +315,7 @@ impl<S: Shadow> World<S> {
                     metadata: self.metadata,
                     marks: &self.marks,
                     positions: &self.traders[&e.trader].positions,
+                    now_ms: self.now_ms,
                 };
                 e.machine.on_mark(&ctx, tick, mark)
             };
@@ -350,6 +378,7 @@ impl<S: Shadow> World<S> {
                             metadata: self.metadata,
                             marks: &self.marks,
                             positions: &self.traders[&trader].positions,
+                            now_ms: self.now_ms,
                         };
                         e.machine.on_sim(&ctx, &tx, &sim)
                     };
@@ -381,6 +410,7 @@ impl<S: Shadow> World<S> {
             return;
         };
         let filled = i64::try_from(fill.base_lots).unwrap_or(i64::MAX);
+        *self.closed.entry((*trader, symbol.clone())).or_insert(0) += filled;
         let p = info.positions.entry(symbol.clone()).or_insert(0);
         *p = match side {
             PositionSide::Long => (*p - filled).max(0),

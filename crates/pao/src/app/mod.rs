@@ -1,4 +1,4 @@
-//! `pao app`: the HTTP API and static UI of Ratchet (advanced orders for Phoenix), the user
+//! `pao app`: the HTTP API and static UI of Ratchet (smart orders for Phoenix), the user
 //! half of PAO, in shadow mode.
 //!
 //! JSON over HTTP (contract in `types.rs`), server-sent events on `/api/stream`, and the UI
@@ -7,7 +7,6 @@
 
 pub mod alerts;
 mod limit;
-mod stub;
 pub mod types;
 
 use std::collections::BTreeMap;
@@ -70,6 +69,9 @@ pub struct AppState {
     limiter: Arc<limit::Limiter>,
     demos: Arc<limit::Slots>,
     streams: Arc<limit::Slots>,
+    ledger: Arc<Mutex<crate::fees::Ledger>>,
+    builder: Arc<crate::fees::StatusCache>,
+    taker_fees: Arc<BTreeMap<String, f64>>,
 }
 
 /// Who may call: the `Host` values this server answers to (anything else is DNS
@@ -133,8 +135,16 @@ struct Inner {
 impl AppState {
     /// `runtime` holds and runs the orders and demos.
     pub fn new(app_key: Pubkey, access: Access, runtime: crate::runtime::Runtime) -> Self {
+        let ledger = Arc::new(Mutex::new(crate::fees::Ledger::default()));
+        tokio::spawn(record_fills(runtime.published(), ledger.clone()));
         Self {
             inner: Arc::default(),
+            ledger,
+            builder: Arc::new(crate::fees::StatusCache::new(
+                None,
+                crate::executor::our_builder(),
+            )),
+            taker_fees: Arc::default(),
             runtime,
             app_key: app_key.to_string(),
             access: Arc::new(access),
@@ -142,6 +152,21 @@ impl AppState {
             demos: limit::Slots::new(MAX_DEMOS_PER_CLIENT, MAX_DEMOS),
             streams: limit::Slots::new(MAX_STREAMS_PER_CLIENT, MAX_STREAMS),
         }
+    }
+
+    /// Reads our builder's state from chain through `rpc`, and estimates fees at the listed
+    /// taker fees in `snapshot` (`data/exchange/snapshot.json`).
+    pub fn with_fees(
+        mut self,
+        rpc: crate::rpc::SolanaRpc,
+        snapshot: &[u8],
+    ) -> anyhow::Result<Self> {
+        self.builder = Arc::new(crate::fees::StatusCache::new(
+            Some(rpc),
+            crate::executor::our_builder(),
+        ));
+        self.taker_fees = Arc::new(crate::fees::taker_fee_rates(snapshot)?);
+        Ok(self)
     }
 }
 
@@ -159,6 +184,7 @@ pub fn router(state: AppState, web_dir: &std::path::Path) -> Router {
         .route("/api/demo", post(demo))
         .route("/api/stream", get(stream))
         .route("/api/fees", get(fees))
+        .route("/api/templates", get(templates))
         .merge(alerts::router(
             state.runtime.published(),
             alerts::Policy::from_env(),
@@ -246,7 +272,10 @@ fn cors(access: Arc<Access>) -> CorsLayer {
             origin.to_str().is_ok_and(|o| access.origin_ok(o))
         }))
         .allow_methods([Method::GET, Method::POST, Method::DELETE])
-        .allow_headers([header::CONTENT_TYPE])
+        .allow_headers([
+            header::CONTENT_TYPE,
+            header::HeaderName::from_static(alerts::TOKEN_HEADER),
+        ])
 }
 
 const USAGE: &str =
@@ -284,7 +313,10 @@ pub async fn serve(config: Config) -> anyhow::Result<()> {
     let app_key = crate::delegate::delegate_pubkey(std::path::Path::new("keys"))?;
     let access = Access::new(config.bind, config.port, &config.public_hosts);
     let runtime = crate::runtime::Runtime::mainnet(crate::executor::our_builder())?;
-    let state = AppState::new(app_key, access, runtime);
+    let state = AppState::new(app_key, access, runtime).with_fees(
+        crate::rpc::SolanaRpc::from_env(),
+        &std::fs::read("data/exchange/snapshot.json")?,
+    )?;
     // The first sample scan takes about 30 s on public RPC: start it now so it's cached by the
     // time someone opens the read-only demo.
     tokio::spawn(async {
@@ -296,7 +328,7 @@ pub async fn serve(config: Config) -> anyhow::Result<()> {
     let app = router(state, &config.web_dir);
     let addr = SocketAddr::new(config.bind, config.port);
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    println!("Ratchet, advanced orders for Phoenix (shadow mode): http://{addr}");
+    println!("Ratchet, smart orders for Phoenix (shadow mode): http://{addr}");
     for h in &config.public_hosts {
         println!("  also answering as https://{h}");
     }
@@ -328,7 +360,7 @@ fn pubkey(s: &str, what: &str) -> Result<Pubkey, ApiError> {
 
 async fn no_ui() -> Html<&'static str> {
     Html(
-        "<!doctype html><title>Ratchet</title><p>Ratchet, advanced orders for Phoenix. Shadow \
+        "<!doctype html><title>Ratchet</title><p>Ratchet, smart orders for Phoenix. Shadow \
          mode: every transaction is simulated against mainnet; nothing is sent. The UI isn't built \
          yet (crates/pao/web/index.html). The API is at <a href=/api/health>/api/health</a>.",
     )
@@ -340,8 +372,8 @@ async fn health(State(state): State<AppState>) -> Json<Health> {
         mode: "shadow",
         app_key: state.app_key.clone(),
         builder: crate::executor::our_builder().to_string(),
-        builder_onboarded: false,
-        stubs: stub::ROUTES.to_vec(),
+        builder_onboarded: state.builder.get().await.is_some_and(|s| s.onboarded),
+        stubs: Vec::new(),
     })
 }
 
@@ -644,13 +676,92 @@ async fn stream(
     Ok(Sse::new(s).keep_alive(KeepAlive::default()))
 }
 
-async fn fees() -> Json<Fees> {
-    Json(Fees {
-        builder: crate::executor::our_builder().to_string(),
-        onboarded: false,
-        simulated_builder_fees_usdc: 0.0,
-        fills: 0,
-    })
+/// Records every simulated fill the runtime publishes, live and demo, into `ledger`.
+async fn record_fills(
+    mut published: tokio::sync::broadcast::Receiver<crate::runtime::Published>,
+    ledger: Arc<Mutex<crate::fees::Ledger>>,
+) {
+    use tokio::sync::broadcast::error::RecvError;
+    let mut symbols = BTreeMap::new();
+    loop {
+        match published.recv().await {
+            Ok(p) => record_fill(&mut ledger.lock().expect("lock"), &mut symbols, p),
+            Err(RecvError::Lagged(_)) => {}
+            Err(RecvError::Closed) => return,
+        }
+    }
+}
+
+/// One published event: an order's symbol is remembered from its `order` events, and a
+/// `sim` with a fill becomes a ledger entry, marked with its demo session if it has one.
+fn record_fill(
+    ledger: &mut crate::fees::Ledger,
+    symbols: &mut BTreeMap<String, String>,
+    p: crate::runtime::Published,
+) {
+    match p.event {
+        Event::Order { order } => {
+            symbols.insert(order.order_id, order.symbol);
+        }
+        Event::Sim {
+            order_id,
+            fill: Some(f),
+            ..
+        } => ledger.record(crate::fees::LedgerEntry {
+            symbol: symbols.get(&order_id).cloned().unwrap_or_default(),
+            trader: p.trader.unwrap_or_default(),
+            session: p.session,
+            order_id,
+            ts_ms: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
+            fill: crate::fees::Fill {
+                lots: f.lots,
+                avg_price: f.avg_price,
+                quote_usdc: f.quote_usdc,
+                phoenix_fee_usdc: f.phoenix_fee_usdc,
+                builder_fee_usdc: f.builder_fee_usdc,
+            },
+        }),
+        _ => {}
+    }
+}
+
+#[derive(Deserialize)]
+struct FeesQuery {
+    volume: Option<f64>,
+    symbol: Option<String>,
+}
+
+/// The simulated fees ledger and our builder's state, with an estimate when `volume` is given.
+async fn fees(
+    State(state): State<AppState>,
+    Query(q): Query<FeesQuery>,
+) -> Result<Json<crate::fees::FeesView>, ApiError> {
+    let estimate = match q.volume {
+        None => None,
+        Some(v) if !(v.is_finite() && v >= 0.0) => return Err(bad("volume must be 0 or more")),
+        Some(v) => {
+            let symbol = q.symbol.as_deref().unwrap_or("SOL").to_uppercase();
+            let rate = state
+                .taker_fees
+                .get(&symbol)
+                .ok_or_else(|| bad(format!("no listed taker fee for {symbol}")))?;
+            Some(crate::fees::estimate(v, *rate))
+        }
+    };
+    let status = state.builder.get().await;
+    let mut view = crate::fees::FeesView::new(
+        crate::executor::our_builder(),
+        status,
+        &state.ledger.lock().expect("lock"),
+    );
+    view.estimate = estimate;
+    Ok(Json(view))
+}
+
+async fn templates() -> Json<Vec<crate::templates::Template>> {
+    Json(crate::templates::templates())
 }
 
 #[cfg(test)]

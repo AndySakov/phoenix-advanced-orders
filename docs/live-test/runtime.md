@@ -23,3 +23,8 @@ Until the runtime is wired into `pao app` (PR #46), from a checkout:
 3. Failure cases: `"symbol":"BTC"` gives 422 "…has no BTC position"; `"kind":"bracket"` gives 422
    "bracket orders aren't in the runtime yet" (until [orders] #38); `DELETE /api/orders/ord-1`
    twice returns it `cancelled` both times.
+
+## Re-reading traders
+1. POST a SOL trailing order for a trader (e.g. 4jFc9m…): 200.
+2. Open a position in another market on that trader in Phoenix, or pick a trader that has one, then POST an order for that market: it arms; before this change it was refused "…has no X position" until the server restarted.
+3. Failure case: an order for a market the trader has no position in still returns 422 "…has no X position".

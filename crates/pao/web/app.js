@@ -85,15 +85,21 @@ function renderWallet() {
   if (S.session) {
     const a = S.session.account.address;
     box.replaceChildren(
-      h("span.walletname", S.session.wallet.name), addr(a),
+      addr(a),
       h("button.plate.plate-sm.plate-line", { type: "button", onclick: async () => { await W.disconnect(S.session); S.session = null; renderWallet(); route(); } }, "Disconnect"),
     );
   } else if (S.walletList.length) {
-    box.replaceChildren(...S.walletList.map((w) => h("button.plate.plate-sm", { type: "button", onclick: () => doConnect(w) },
-      w.icon ? h("img", { src: w.icon, alt: "", width: 18, height: 18 }) : null, `Connect ${w.name}`)));
+    box.replaceChildren(...connectButtons("plate-sm"));
   } else {
     box.replaceChildren(h("span.muted.small", "No Solana wallet found"));
   }
+}
+
+// One button per installed wallet, told apart by the wallet's own icon, never its name.
+function connectButtons(cls) {
+  const n = S.walletList.length;
+  return S.walletList.map((w, i) => h(`button.plate.${cls}`, { type: "button", onclick: () => doConnect(w), "aria-label": n > 1 ? `Connect wallet ${i + 1} of ${n}` : "Connect wallet" },
+    w.icon ? h("img", { src: w.icon, alt: "", width: 18, height: 18 }) : null, "Connect wallet"));
 }
 
 async function doConnect(w) {
@@ -103,7 +109,7 @@ async function doConnect(w) {
     location.hash = "#/";
     route();
   } catch (e) {
-    toast(`Couldn't connect ${w.name}: ${e.message || e}`);
+    toast(`Couldn't connect the wallet: ${e.message || e}`);
   }
 }
 
@@ -169,10 +175,10 @@ function startView() {
 
   if (!S.session) {
     mine.replaceChildren(
-      h("p", "Connect Phantom or Solflare to see your Phoenix trader accounts, positions and stops, and delegate this app's key in one transaction you review and sign."),
+      h("p", "Connect a wallet to see your Phoenix trader accounts, positions and stops, and delegate this app's key in one transaction you review and sign."),
       h("div.row", S.walletList.length
-        ? S.walletList.map((w) => h("button.plate.plate-primary", { type: "button", onclick: () => doConnect(w) }, `Connect ${w.name}`))
-        : h("p.muted", "No Solana wallet found in this browser. Unlock Phantom or Solflare and reload, or watch a public trader.")),
+        ? connectButtons("plate-primary")
+        : h("p.muted", "No Solana wallet found in this browser. Install or unlock a wallet and reload, or watch a public trader.")),
     );
   } else {
     mine.replaceChildren(h("p.muted.loading", "Reading your trader accounts from chain. This takes a few seconds on public RPC..."));
@@ -525,7 +531,7 @@ function traderView(traderAddr, sessionId) {
         if (sym === V.symbol) drawChart();
       }
       pushEvent("sim", e.ok
-        ? (e.fill ? `fill: ${fmt.num(e.fill.lots)} lots at ${fmt.price(e.fill.avg_price)}, builder fee ${fmt.usd6(e.fill.builder_fee_usdc)} USDC` : `stop now ${fmt.price(e.stop_after)}`)
+        ? (e.fill ? `fill: ${fmt.num(e.fill.lots)} lots at ${fmt.price(e.fill.avg_price)}, builder fee ${fmt.usd6(e.fill.builder_fee_usdc)} USDC` : e.stop_after != null ? `stop now ${fmt.price(e.stop_after)}` : "succeeded")
         : `failed: ${e.error}`);
       renderSims();
       if (e.fill) renderFees();
@@ -542,6 +548,7 @@ function traderView(traderAddr, sessionId) {
   els.positions.replaceChildren(h("p.muted", "Reading positions and native stops..."));
   renderOrders(); renderSims(); renderFees(); renderTicket();
   loadTrader(); loadOrders();
+  api.templates().then((ts) => { V.templates = Array.isArray(ts) ? ts : []; renderTicket(); }).catch(() => { V.templates = []; });
   stream(sessionId ? { session: sessionId } : { trader: traderAddr }, onEvent, (st) => {
     els.streamState.textContent = st === "open" ? (sessionId ? "replaying" : "streaming") : st === "retrying" ? "reconnecting..." : "stream closed";
     els.streamState.className = `small ${st === "open" ? "ok" : "muted"}`;
@@ -646,7 +653,8 @@ function alertsPanel(where) {
 
 // ---------- order ticket ----------
 const STOP_KIND = { stop_loss: "stop loss", take_profit: "take profit", trigger_below: "trigger below (no position)", trigger_above: "trigger above (no position)" };
-const KIND_LABEL = { trailing: "Trailing stop", cross: "Cross-market", bracket: "Bracket", time_exit: "Time exit", drawdown_guard: "Drawdown guard", scale_out: "Scale out" };
+const KIND_LABEL = { trailing: "Trailing stop", cross: "Cross-market", bracket: "Bracket", time_exit: "Time exit", scale_out: "Scale out", breakeven: "Breakeven", drawdown_guard: "Drawdown guard", auto_protect: "Auto-protect" };
+const ACCOUNT_KINDS = new Set(["drawdown_guard", "auto_protect"]);
 const TICK = 0.01;
 
 function describeParams(o) {
@@ -657,6 +665,8 @@ function describeParams(o) {
     case "bracket": return `trail ${fmt.pct(p.trail_bps)}, take profit ${fmt.price(p.take_profit_price)}`;
     case "time_exit": return `close ${p.close_pct ?? 100}% at ${new Date(p.at_unix_ms).toLocaleString([], { weekday: "short", hour: "2-digit", minute: "2-digit" })}`;
     case "drawdown_guard": return `close all at a ${fmt.usd(p.max_loss_usdc)} USDC loss`;
+    case "breakeven": return `stop to entry after +${p.trigger_profit_pct}%`;
+    case "auto_protect": return `${fmt.pct(p.trail_bps)} trail on ${p.symbols?.length ? p.symbols.join(", ") : "every position"}`;
     case "scale_out": return (p.levels || []).map((l) => `${l.pct}% at ${fmt.price(l.price)}`).join(", ");
     default: return "";
   }
@@ -672,7 +682,8 @@ function ticket(V, { onArmed, isReplay }) {
   const wrap = h("form.ticket", { novalidate: true });
   if (!t) { wrap.append(h("p.muted", "Waiting for the trader account...")); return wrap; }
   const positions = t.positions;
-  const kinds = Object.keys(KIND_LABEL);
+  // The server learns breakeven and auto_protect in the same change that serves /api/templates.
+  const kinds = Object.keys(KIND_LABEL).filter((k) => !["breakeven", "auto_protect"].includes(k) || V.templates?.length || V.kind === k);
   const pos = () => positions.find((p) => p.symbol === V.ticketSymbol) || positions[0];
   if (!V.ticketSymbol || !positions.some((p) => p.symbol === V.ticketSymbol)) V.ticketSymbol = positions[0]?.symbol;
   const mark = (s) => V.marks[s] ?? positions.find((p) => p.symbol === s)?.mark;
@@ -686,8 +697,11 @@ function ticket(V, { onArmed, isReplay }) {
   const preview = h("p.preview", { "aria-live": "polite" });
   const err = h("p.bad.small", { hidden: true });
   const submit = h("button.plate.plate-primary", { type: "submit" }, "Arm order");
-  wrap.append(...[seg,
-    V.kind === "drawdown_guard" ? null : h("label.field", h("span", "Position"), positions.length ? symSel : h("span.muted", "no open positions")),
+  const presets = (V.templates || []).filter((tp) => KIND_LABEL[tp.kind]);
+  const presetRow = presets.length ? h("div.presets", h("span.small.muted", "Presets"), h("div.row", presets.map((tp) =>
+    h("button.plate.plate-sm.plate-line", { type: "button", title: tp.description, onclick: () => { V.kind = tp.kind; V.preset = tp; rebuild(); } }, tp.name)))) : null;
+  wrap.append(...[presetRow, seg,
+    ACCOUNT_KINDS.has(V.kind) ? null : h("label.field", h("span", "Position"), positions.length ? symSel : h("span.muted", "no open positions")),
     fields, preview, err, submit,
     isReplay ? h("p.small.muted", "On the replay, orders run against the recorded tape.") : null].filter(Boolean));
 
@@ -745,6 +759,13 @@ function ticket(V, { onArmed, isReplay }) {
       case "drawdown_guard":
         f = [num("max_loss_usdc", "Max loss (USDC)", 100, { min: 0.01 })];
         break;
+      case "breakeven":
+        f = [num("trigger_profit_pct", "Move stop to entry after (%)", 2, { min: 0.01, max: 99.99, step: 0.1 })];
+        break;
+      case "auto_protect":
+        f = [num("trail_bps", "Trail (bps)", 150, { min: 1, max: 5000, step: 1 }),
+          sel("cover", "Cover", [["all", "all, incl. later"], ["held", positions.length ? `held now: ${positions.map((x) => x.symbol).join(", ")}` : "held now"]], "all")];
+        break;
       case "scale_out": {
         const steps = [[0.02, 30], [0.04, 30], [0.06, 40], [null, null]];
         f = steps.flatMap(([d, pct], k) => [
@@ -754,11 +775,16 @@ function ticket(V, { onArmed, isReplay }) {
         break;
       }
     }
+    if (V.preset && V.preset.kind === V.kind) {
+      for (const [k, val] of Object.entries(V.preset.params || {})) if (inputs[k]) inputs[k].value = val;
+      if (inputs.cover && V.preset.params?.symbols?.length) inputs.cover.value = "held";
+    }
+    V.preset = null;
     fields.replaceChildren(...f);
     // keep the kind radio and position select in sync after a rebuild
     for (const r of seg.querySelectorAll("input")) r.checked = r.value === V.kind;
     const posField = wrap.querySelector("#tsym")?.closest(".field");
-    if (posField) posField.hidden = V.kind === "drawdown_guard";
+    if (posField) posField.hidden = ACCOUNT_KINDS.has(V.kind);
     update();
   }
 
@@ -815,6 +841,20 @@ function ticket(V, { onArmed, isReplay }) {
         if (!(max > 0)) return { error: "Set a loss above zero." };
         return { symbol: s || positions[0]?.symbol || "", params: { max_loss_usdc: max } };
       }
+      case "breakeven": {
+        const x = n("trigger_profit_pct");
+        if (!(x > 0 && x < 100)) return { error: "The trigger must be over 0 and under 100%." };
+        return { symbol: s, params: { trigger_profit_pct: x } };
+      }
+      case "auto_protect": {
+        const p = { trail_bps: Math.round(n("trail_bps")) };
+        if (!(p.trail_bps >= 1 && p.trail_bps <= 5000)) return { error: "Trail must be 1 to 5,000 bps." };
+        if (v("cover") === "held") {
+          if (!positions.length) return { error: "No positions are held now: cover every market instead." };
+          p.symbols = positions.map((x) => x.symbol);
+        }
+        return { symbol: s || positions[0]?.symbol || "SOL", params: p };
+      }
     }
     return { error: "unknown kind" };
   }
@@ -860,6 +900,16 @@ function ticket(V, { onArmed, isReplay }) {
         const known = (V.trader?.positions || []).some((x) => x.unrealized_pnl_usdc != null);
         return `If this trader's unrealized loss reaches ${fmt.usd(n("max_loss_usdc"))} USDC, close every position, reduce-only. ${known ? `Unrealized now ${fmt.usd(pnl)} USDC.` : "Unrealized PnL isn't known yet."}`;
       }
+      case "breakeven": {
+        const x = n("trigger_profit_pct"), entry = p?.entry_price;
+        const trig = entry != null && x > 0 && x < 100 ? entry * (long ? 1 + x / 100 : 1 - x / 100) : null;
+        return `Once ${s} moves ${x || "?"}% in your favour from entry ${entry != null ? fmt.price(entry) : "(unknown)"}${trig != null ? `, to ${fmt.price(trig)}` : ""}, move the ${side}'s stop to the entry price. Fires once, and never loosens a stop already past entry. ${now}${trig != null && m != null && (long ? m >= trig : m <= trig) ? `: already past the trigger, so the stop moves at the next mark` : ""}.`;
+      }
+      case "auto_protect": {
+        const held = (V.trader?.positions || []).map((x) => x.symbol);
+        const scope = v("cover") === "held" ? `every position held now (${held.join(", ") || "none"})` : `every position on this trader${held.length ? ` (now ${held.join(", ")})` : ""}, and on any opened later`;
+        return `A native stop ${fmt.pct(n("trail_bps"))} behind the best mark on ${scope}. Each stop only moves in your favour.`;
+      }
     }
     return "";
   }
@@ -869,7 +919,7 @@ function ticket(V, { onArmed, isReplay }) {
     const b = build();
     err.hidden = !b.error;
     err.textContent = b.error || "";
-    submit.disabled = !!b.error || (V.kind !== "drawdown_guard" && !positions.length);
+    submit.disabled = !!b.error || (!ACCOUNT_KINDS.has(V.kind) && !positions.length);
   }
 
   wrap.addEventListener("marks", update);
@@ -907,7 +957,7 @@ function reviewPanel(r, which, trader, { onRebuild, onClose, onSent }) {
     : [];
   const mineFailed = mine.filter((c) => !c.ok);
   const canSign = !!(r.signable && r.tx_base64 && !failed.length && !mineFailed.length && sim.ok && S.session);
-  const note = h("p.small.muted", "Your wallet shows the transaction again before you approve. It may add a priority fee (ComputeBudget) or, in Phantom, Lighthouse guard instructions; anything else is not part of this review. A blockhash lasts about a minute: if the wallet says it expired, rebuild.");
+  const note = h("p.small.muted", "Your wallet shows the transaction again before you approve. It may add a priority fee (ComputeBudget) or Lighthouse guard instructions; anything else is not part of this review. A blockhash lasts about a minute: if the wallet says it expired, rebuild.");
   const status = h("div");
   const sign = h("button.plate.plate-primary", { type: "button", hidden: !canSign, onclick: async () => {
     sign.disabled = true;

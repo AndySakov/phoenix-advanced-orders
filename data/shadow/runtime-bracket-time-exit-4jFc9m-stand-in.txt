@@ -1,0 +1,9 @@
+# cargo test -p pao --lib runtime::tests::mainnet_bracket -- --ignored --nocapture (stand-in builder), 2026-12-08 20:01 EAT
+{"type":"order","order":{"order_id":"ord-1","trader":"4jFc9mvciEyVPYmtRMkvt9x935i7K75uj55GwngHvMAF","symbol":"SOL","kind":"bracket","params":{"trail_bps":80,"take_profit_price":70.0},"state":"armed","detail":"waiting for the first SOL mark; take-profit at 70, replacing native stop #1","created_ms":1796749359017}}
+{"type":"order","order":{"order_id":"ord-2","trader":"4jFc9mvciEyVPYmtRMkvt9x935i7K75uj55GwngHvMAF","symbol":"SOL","kind":"time_exit","params":{"at_unix_ms":1796749364016,"close_pct":50},"state":"armed","detail":"closes 50% reduce-only at 2026-12-08 17:02:44 UTC","created_ms":1796749359989}}
+{"type":"step","order_id":"ord-1","kind":"bracket","step":"armed","slot":479068855,"detail":"bracket armed at mark 59.05 → one native order: stop leg 58.57, take-profit leg 70"}
+{"type":"sim","order_id":"ord-1","ok":true,"units":48339,"error":null,"fill":null,"stop_after":58.57}
+{"type":"order","order":{"order_id":"ord-1","trader":"4jFc9mvciEyVPYmtRMkvt9x935i7K75uj55GwngHvMAF","symbol":"SOL","kind":"bracket","params":{"trail_bps":80,"take_profit_price":70.0},"state":"armed","detail":"stop leg 58.57, take-profit leg 70","created_ms":1796749359017}}
+{"type":"step","order_id":"ord-2","kind":"time_exit","step":"fired","slot":479068868,"detail":"it is 2026-12-08 17:02:44 UTC: close 50% of the SOL position reduce-only, client order id 0xafb67d5e9f406663f36fe3966b92248c"}
+{"type":"step","order_id":"ord-2","kind":"time_exit","step":"close","slot":479068868,"detail":"close 41 of 83 lots reduce-only at mark 59.05"}
+{"type":"sim","order_id":"ord-2","ok":true,"units":203848,"error":null,"fill":{"lots":41,"avg_price":59.06,"quote_usdc":24.2146,"phoenix_fee_usdc":0.008476,"builder_fee_usdc":0.012103},"stop_after":null}

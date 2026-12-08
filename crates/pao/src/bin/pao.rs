@@ -17,6 +17,8 @@
 
 #[path = "pao/delegation.rs"]
 mod delegation;
+#[path = "pao/health.rs"]
+mod health;
 #[path = "pao/register_page.rs"]
 mod register_page;
 
@@ -761,11 +763,21 @@ async fn main() -> anyhow::Result<()> {
     if argv.first().map(String::as_str) == Some("register-page") {
         return register_page::run(argv[1..].to_vec()).await;
     }
+    if argv.first().map(String::as_str) == Some("health") {
+        return health::run(argv[1..].to_vec()).await;
+    }
     if argv.first().map(String::as_str) == Some("delegation") {
         return delegation::run(argv[1..].to_vec()).await;
     }
     if argv.first().map(String::as_str) == Some("app") {
         return pao::app::run_cli(argv[1..].to_vec()).await;
+    }
+    if argv.first().map(String::as_str) == Some("templates") {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&pao::templates::templates())?
+        );
+        return Ok(());
     }
     if argv.first().map(String::as_str) == Some("account") {
         return pao::account::cli(&argv[1..]).await;

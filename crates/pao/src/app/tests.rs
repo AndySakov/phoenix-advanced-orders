@@ -69,7 +69,7 @@ async fn health_says_shadow_mode_and_lists_stubs() {
         "FcweyJuwZBfkPfvvwu7gGi2LzvebgJZKvCAKnDEWaUA8"
     );
     assert_eq!(body["builder_onboarded"], false);
-    assert!(body["stubs"].as_array().unwrap().contains(&json!("fees")));
+    assert_eq!(body["stubs"], json!([]));
 }
 
 #[tokio::test]
@@ -179,6 +179,31 @@ async fn every_order_kind_parses_with_its_defaults() {
             json!({ "ref_symbol": "BTC", "direction": "above", "level": 46200.0, "action": { "stop_price": 61.5 } }),
             json!({ "ref_symbol": "BTC", "direction": "above", "level": 46200.0, "action": { "stop_price": 61.5 } }),
         ),
+        (
+            "auto_protect",
+            json!({ "trail_bps": 150 }),
+            json!({ "trail_bps": 150 }),
+        ),
+        (
+            "auto_protect",
+            json!({ "trail_bps": 75, "symbols": ["SOL", "BTC"] }),
+            json!({ "trail_bps": 75, "symbols": ["SOL", "BTC"] }),
+        ),
+        (
+            "bracket",
+            json!({ "trail_bps": 50, "take_profit_price": 63.0 }),
+            json!({ "trail_bps": 50, "take_profit_price": 63.0 }),
+        ),
+        (
+            "time_exit",
+            json!({ "at_unix_ms": 1_765_000_000_000u64 }),
+            json!({ "at_unix_ms": 1_765_000_000_000u64, "close_pct": 100.0 }),
+        ),
+        (
+            "drawdown_guard",
+            json!({ "max_loss_usdc": 25.0 }),
+            json!({ "max_loss_usdc": 25.0 }),
+        ),
     ] {
         let (status, body) = call(
             &app,
@@ -198,28 +223,6 @@ async fn every_order_kind_parses_with_its_defaults() {
             .unwrap();
         assert_eq!(o["kind"], kind);
         assert_eq!(o["params"], echoed);
-    }
-    // These parse, but the runtime doesn't run them yet.
-    for (kind, params) in [
-        (
-            "bracket",
-            json!({ "trail_bps": 50, "take_profit_price": 63.0 }),
-        ),
-        ("time_exit", json!({ "at_unix_ms": 1_765_000_000_000u64 })),
-        ("drawdown_guard", json!({ "max_loss_usdc": 25.0 })),
-    ] {
-        let (status, body) = call(
-            &app,
-            "POST",
-            "/api/orders",
-            Some(json!({ "trader": TRADER, "symbol": "SOL", "kind": kind, "params": params })),
-        )
-        .await;
-        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-        assert_eq!(
-            body["error"],
-            format!("{kind} orders aren't in the runtime yet")
-        );
     }
 }
 
@@ -310,6 +313,40 @@ async fn the_root_explains_when_the_ui_is_missing() {
         .await
         .unwrap();
     assert_eq!(res.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn impossible_scale_out_ladders_are_refused() {
+    let app = app();
+    for (levels, error) in [
+        (json!([]), "levels must name at least one level"),
+        (
+            json!([{ "price": 63.0, "pct": 60 }, { "price": 65.0, "pct": 50 }]),
+            "the levels' pct add up to more than 100",
+        ),
+        (
+            json!([{ "price": 63.0, "pct": 10 }, { "price": 63.0, "pct": 10 }]),
+            "two levels have the same price",
+        ),
+        (
+            json!([{ "price": 0.0, "pct": 10 }]),
+            "every level's price must be positive",
+        ),
+        (
+            json!([{ "price": 63.0, "pct": 0 }]),
+            "every level's pct must be 1..=100",
+        ),
+    ] {
+        let (status, body) = call(
+            &app,
+            "POST",
+            "/api/orders",
+            Some(json!({ "trader": TRADER, "symbol": "SOL", "kind": "scale_out", "params": { "levels": levels } })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{levels}");
+        assert_eq!(body["error"], error);
+    }
 }
 
 #[tokio::test]
@@ -520,4 +557,201 @@ async fn only_whoever_placed_an_order_can_cancel_it() {
     let (status, body) = call_with(&app, "DELETE", "/api/orders/ord-1", None, &alice).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["state"], "cancelled");
+}
+
+#[tokio::test]
+async fn templates_lists_the_presets() {
+    let (status, body) = call(&app(), "GET", "/api/templates", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let first = &body[0];
+    assert_eq!(first["id"], "protect-my-gains");
+    assert_eq!(first["kind"], "auto_protect");
+    assert_eq!(first["scope"], "account");
+    assert_eq!(first["params"]["trail_bps"], 150);
+    assert_eq!(body.as_array().unwrap().len(), 5);
+}
+
+#[test]
+fn every_template_parses_and_validates_as_an_order() {
+    for t in crate::templates::templates() {
+        let spec: OrderSpec =
+            serde_json::from_value(json!({ "kind": t.kind, "params": t.params })).unwrap();
+        assert_eq!(validate(&spec), Ok(()), "{}", t.id);
+    }
+}
+
+#[tokio::test]
+async fn breakeven_is_refused_without_an_entry_price() {
+    // The fake trader account carries no entry cost.
+    let (status, body) = call(
+        &app(),
+        "POST",
+        "/api/orders",
+        Some(json!({ "trader": TRADER, "symbol": "SOL", "kind": "breakeven", "params": { "trigger_profit_pct": 2.0 } })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        body["error"],
+        "the SOL position has no entry price to move the stop to"
+    );
+}
+
+#[tokio::test]
+async fn bad_protect_and_breakeven_params_are_refused() {
+    let app = app();
+    for (kind, params, error) in [
+        (
+            "breakeven",
+            json!({ "trigger_profit_pct": 0.0 }),
+            "trigger_profit_pct must be over 0 and under 100",
+        ),
+        (
+            "auto_protect",
+            json!({ "trail_bps": 150, "symbols": [] }),
+            "symbols, if given, must name at least one market",
+        ),
+        (
+            "auto_protect",
+            json!({ "trail_bps": 6000 }),
+            "trail_bps must be 1..=5000",
+        ),
+    ] {
+        let (status, body) = call(
+            &app,
+            "POST",
+            "/api/orders",
+            Some(json!({ "trader": TRADER, "symbol": "SOL", "kind": kind, "params": params })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{kind}");
+        assert_eq!(body["error"], error);
+    }
+}
+fn fees_state() -> AppState {
+    let state = AppState::new(
+        APP_KEY.parse().unwrap(),
+        Access::new([127, 0, 0, 1].into(), 8400, &[PUBLIC.into()]),
+        crate::runtime::testing::spawn_runtime().0,
+    );
+    let snapshot = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../data/exchange/snapshot.json"
+    ))
+    .unwrap();
+    AppState {
+        taker_fees: Arc::new(crate::fees::taker_fee_rates(&snapshot).unwrap()),
+        ..state
+    }
+}
+
+#[test]
+fn a_published_fill_is_recorded_with_its_order_s_symbol() {
+    let mut ledger = crate::fees::Ledger::default();
+    let mut symbols = BTreeMap::new();
+    let order: OrderView = serde_json::from_value(json!({
+        "order_id": "o1", "trader": TRADER, "symbol": "SOL", "kind": "trailing",
+        "params": { "trail_bps": 50 }, "state": "armed", "detail": "", "created_ms": 1
+    }))
+    .unwrap();
+    let published =
+        |trader: Option<&str>, session: Option<&str>, event| crate::runtime::Published {
+            trader: trader.map(str::to_string),
+            session: session.map(str::to_string),
+            event,
+        };
+    let sim = |order: &str, fill: Option<Fill>| Event::Sim {
+        order_id: order.into(),
+        ok: true,
+        units: Some(1),
+        error: None,
+        fill,
+        stop_after: None,
+    };
+    let fill = Fill {
+        lots: 1_811,
+        avg_price: 57.56,
+        quote_usdc: 1042.4116,
+        phoenix_fee_usdc: 0.32836,
+        builder_fee_usdc: 0.521041,
+    };
+    record_fill(
+        &mut ledger,
+        &mut symbols,
+        published(Some(TRADER), None, Event::Order { order }),
+    );
+    record_fill(
+        &mut ledger,
+        &mut symbols,
+        published(Some(TRADER), None, sim("o1", Some(fill.clone()))),
+    );
+    record_fill(
+        &mut ledger,
+        &mut symbols,
+        published(Some(TRADER), None, sim("o1", None)),
+    );
+    record_fill(
+        &mut ledger,
+        &mut symbols,
+        published(None, Some("demo-0"), sim("d1", Some(fill))),
+    );
+
+    assert_eq!(ledger.fills(), 2);
+    assert_eq!(ledger.simulated_builder_fees_usdc(), 1.042082);
+    let e: Vec<_> = ledger.entries().collect();
+    assert_eq!(
+        (e[0].symbol.as_str(), e[0].trader.as_str()),
+        ("SOL", TRADER)
+    );
+    assert_eq!(e[0].session, None);
+    assert_eq!(
+        (e[1].symbol.as_str(), e[1].session.as_deref()),
+        ("", Some("demo-0"))
+    );
+    assert_eq!(e[1].fill.lots, 1_811);
+}
+
+#[tokio::test]
+async fn fees_serve_the_ledger_and_an_estimate_at_the_listed_taker_fee() {
+    let app = router(fees_state(), std::path::Path::new("/nonexistent"));
+    let (status, body) = call(&app, "GET", "/api/fees", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["fills"], 0);
+    assert_eq!(body["onboarded"], false);
+    assert_eq!(body["builder"], APP_KEY);
+    assert!(body.get("estimate").is_none());
+
+    let (status, body) = call(&app, "GET", "/api/fees?volume=1000000", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["estimate"]["phoenix_fee_usdc"], 350.0);
+    assert_eq!(body["estimate"]["builder_fee_bps"], 5);
+    assert!((body["estimate"]["builder_fee_usdc"].as_f64().unwrap() - 499.825).abs() < 1e-9);
+    let (_, fx) = call(&app, "GET", "/api/fees?volume=50000&symbol=eurusd", None).await;
+    assert!((fx["estimate"]["phoenix_taker_fee_bps"].as_f64().unwrap() - 0.35).abs() < 1e-9);
+
+    let (status, body) = call(&app, "GET", "/api/fees?volume=10&symbol=NOPE", None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"], "no listed taker fee for NOPE");
+    let (status, _) = call(&app, "GET", "/api/fees?volume=-1", None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn a_demo_s_simulated_closes_land_in_the_fees_ledger() {
+    let app = router(fees_state(), std::path::Path::new("/nonexistent"));
+    let (status, _) = call(&app, "POST", "/api/demo", Some(json!({ "speed": 64 }))).await;
+    assert_eq!(status, StatusCode::OK);
+    for _ in 0..200 {
+        let (_, body) = call(&app, "GET", "/api/fees", None).await;
+        if body["fills"].as_u64().unwrap_or(0) > 0 {
+            let entry = &body["entries"][0];
+            assert_eq!(entry["trader"], TRADER);
+            assert!(entry["session"].is_string());
+            assert_eq!(entry["symbol"], "SOL");
+            assert!(entry["fill"]["lots"].as_u64().unwrap() > 0);
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("no fill reached the ledger within 10 s");
 }
