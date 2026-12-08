@@ -121,6 +121,29 @@ pub fn validate(spec: &OrderSpec) -> Result<(), String> {
             positive(*max_loss_usdc).ok_or("max_loss_usdc must be positive")?
         }
         OrderSpec::ScaleOut { levels } => scale_out_levels(levels)?,
+        OrderSpec::LiquidationBuffer {
+            min_margin_ratio,
+            trim_pct,
+        } => {
+            (min_margin_ratio.is_finite() && *min_margin_ratio > 1.0 && *min_margin_ratio <= 100.0)
+                .then_some(())
+                .ok_or("min_margin_ratio must be over 1.0 (Phoenix liquidates under 1.0) and at most 100")?;
+            pct(*trim_pct).ok_or("trim_pct must be in (0, 100]")?
+        }
+        OrderSpec::FundingGuard {
+            max_funding_bps_per_hour,
+            sustain_minutes,
+            close_pct,
+        } => {
+            positive(*max_funding_bps_per_hour)
+                .ok_or("max_funding_bps_per_hour must be positive")?;
+            (sustain_minutes.is_finite()
+                && *sustain_minutes >= 0.0
+                && *sustain_minutes <= 10_080.0)
+                .then_some(())
+                .ok_or("sustain_minutes must be 0 to 10080 (a week)")?;
+            pct(*close_pct).ok_or("close_pct must be in (0, 100]")?
+        }
         OrderSpec::AutoProtect { trail_bps, symbols } => {
             bps(*trail_bps).ok_or("trail_bps must be 1..=5000")?;
             if symbols.as_ref().is_some_and(Vec::is_empty) {

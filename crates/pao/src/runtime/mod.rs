@@ -80,6 +80,15 @@ pub enum OrderSpec {
     ScaleOut {
         levels: Vec<ScaleLevel>,
     },
+    LiquidationBuffer {
+        min_margin_ratio: f64,
+        trim_pct: f64,
+    },
+    FundingGuard {
+        max_funding_bps_per_hour: f64,
+        sustain_minutes: f64,
+        close_pct: f64,
+    },
     AutoProtect {
         trail_bps: u32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -119,6 +128,8 @@ impl OrderSpec {
             OrderSpec::TimeExit { .. } => "time_exit",
             OrderSpec::DrawdownGuard { .. } => "drawdown_guard",
             OrderSpec::ScaleOut { .. } => "scale_out",
+            OrderSpec::LiquidationBuffer { .. } => "liquidation_buffer",
+            OrderSpec::FundingGuard { .. } => "funding_guard",
             OrderSpec::AutoProtect { .. } => "auto_protect",
             OrderSpec::Breakeven { .. } => "breakeven",
         }
