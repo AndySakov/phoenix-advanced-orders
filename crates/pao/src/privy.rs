@@ -459,7 +459,12 @@ pub struct Privy {
     client: Client,
     path: PathBuf,
     store: tokio::sync::Mutex<Store>,
+    /// Wallets this process may still create: the delegate route is public.
+    new_wallets_left: std::sync::atomic::AtomicUsize,
 }
+
+/// Default for [`Privy::new_wallets_left`].
+pub const MAX_NEW_WALLETS: usize = 200;
 
 impl Privy {
     pub fn new(config: Config, keys_dir: &std::path::Path) -> anyhow::Result<Self> {
@@ -473,6 +478,7 @@ impl Privy {
             client: Client::new(config),
             path,
             store: tokio::sync::Mutex::new(store),
+            new_wallets_left: MAX_NEW_WALLETS.into(),
         })
     }
 
@@ -480,6 +486,13 @@ impl Privy {
         Config::from_env()
             .map(|c| Self::new(c, keys_dir))
             .transpose()
+    }
+
+    /// Lets this process create at most `n` more wallets.
+    pub fn with_new_wallet_cap(self, n: usize) -> Self {
+        self.new_wallets_left
+            .store(n, std::sync::atomic::Ordering::SeqCst);
+        self
     }
 
     pub fn client(&self) -> &Client {
@@ -524,6 +537,15 @@ impl Privy {
                 w
             }
             None => {
+                let left = self
+                    .new_wallets_left
+                    .load(std::sync::atomic::Ordering::SeqCst);
+                anyhow::ensure!(
+                    left > 0,
+                    "this server has created its quota of Privy wallets"
+                );
+                self.new_wallets_left
+                    .store(left - 1, std::sync::atomic::Ordering::SeqCst);
                 let w = self
                     .client
                     .create_wallet(&policy_id, &format!("ratchet-delegate-{key}"))

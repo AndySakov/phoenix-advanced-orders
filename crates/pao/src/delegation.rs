@@ -258,6 +258,9 @@ pub struct Review {
     pub lamports_out: Option<u64>,
     pub network_fee: Option<u64>,
     pub signable: bool,
+    /// The trader's Privy wallet and its policy, when the delegate key is one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub privy: Option<crate::privy::WalletView>,
 }
 
 /// A trader account's owner wallet, position authority and preference bits.
@@ -471,6 +474,15 @@ async fn fetch(rpc: &SolanaRpc, keys: &[Pubkey]) -> anyhow::Result<Vec<Option<Fe
         .collect()
 }
 
+/// The owner wallet of `trader` if it is a Phoenix trader account.
+pub async fn owner_of(rpc: &SolanaRpc, trader: Pubkey) -> anyhow::Result<Option<Pubkey>> {
+    let account = fetch(rpc, &[trader]).await?.pop().flatten();
+    Ok(account
+        .filter(|a| a.program == PHOENIX)
+        .and_then(|a| state(&a.data).ok())
+        .map(|s| s.authority))
+}
+
 /// Delegating `trader` to `app_key`, reviewed: see [`prepare`].
 pub async fn prepare_delegate(
     rpc: &SolanaRpc,
@@ -515,6 +527,7 @@ pub async fn prepare(
         lamports_out: None,
         network_fee: None,
         signable: false,
+        privy: None,
     };
     let before = fetch(rpc, &[owner, trader]).await?;
     let account = before[1].as_ref().map(|a| (&a.program, a.data.as_slice()));
@@ -1049,6 +1062,7 @@ mod tests {
             lamports_out: None,
             network_fee: None,
             signable: false,
+            privy: None,
         };
         let v = serde_json::to_value(&r).unwrap();
         assert_eq!(v["tx_base64"], Value::Null);
