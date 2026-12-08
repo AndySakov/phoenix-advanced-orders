@@ -339,7 +339,7 @@ impl Shadow for ChainShadow {
                 if let (Some(symbol), Some(vq)) = (self.symbol_of(p.asset_id), p.virtual_quote_lots)
                     && positions.contains_key(&symbol)
                 {
-                    entries.insert(symbol, vq);
+                    entries.insert(symbol, (p.base_lots, vq));
                 }
             }
         }

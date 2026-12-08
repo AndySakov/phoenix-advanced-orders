@@ -835,7 +835,7 @@ async fn a_time_exit_with_a_fractional_percent_is_refused_when_armed() {
 /// 482 * (6,178 - 6,200) * 100 = -1,060,400 quote lots.
 async fn run_guard_world(fills: bool) -> (Vec<String>, Vec<Tx>) {
     let mut fake = Fake::new(fills);
-    fake.info.entries = BTreeMap::from([("SOL".to_string(), -298_840_000)]);
+    fake.info.entries = BTreeMap::from([("SOL".to_string(), (482, -298_840_000))]);
     let (tx, mut rx) = broadcast::channel(1 << 16);
     let shadow = Rc::new(fake);
     let mut world = World::new(
@@ -965,7 +965,7 @@ async fn mainnet_guard_trips_and_closes_a_real_position() {
 #[tokio::test]
 async fn a_guard_armed_mid_stream_measures_from_the_marks_the_runtime_already_has() {
     let mut fake = Fake::new(true);
-    fake.info.entries = BTreeMap::from([("SOL".to_string(), -298_840_000)]);
+    fake.info.entries = BTreeMap::from([("SOL".to_string(), (482, -298_840_000))]);
     let (tx, mut rx) = broadcast::channel(1 << 16);
     let shadow = Rc::new(fake);
     let mut world = World::new(
@@ -1023,4 +1023,73 @@ async fn a_guard_armed_mid_stream_measures_from_the_marks_the_runtime_already_ha
             ),
         ]
     );
+}
+
+/// A cross closes half of the demo trader's 482-lot SOL long (entry 62.00) on the first BTC
+/// mark, and a guard at 1 USDC is armed after that. The 241 lots left keep the 62.00 entry,
+/// so the guard would only trip at or under 61.58, below anything on the tape (61.69 at
+/// the lowest). Sized against the whole position's entry cost, they'd show a loss of about
+/// half the notional and trip at once.
+#[tokio::test]
+async fn a_guard_armed_after_a_partial_close_prices_the_rest_at_its_entry() {
+    let mut fake = Fake::new(true);
+    fake.info.entries = BTreeMap::from([("SOL".to_string(), (482, -298_840_000))]);
+    let (tx, mut rx) = broadcast::channel(1 << 16);
+    let shadow = Rc::new(fake);
+    let mut world = World::new(
+        shadow.clone(),
+        metadata(),
+        Publisher {
+            tx,
+            session: None,
+            views: None,
+        },
+        "g",
+    );
+    let order = |spec| NewOrder {
+        trader: DEMO_TRADER.into(),
+        symbol: "SOL".into(),
+        spec,
+    };
+    world
+        .add(
+            order(OrderSpec::Cross {
+                ref_symbol: "BTC".into(),
+                direction: Direction::Below,
+                level: 1_000_000.0,
+                action: CrossAction::Close { close_pct: 50.0 },
+            }),
+            0,
+        )
+        .await
+        .unwrap();
+    let mut ticks = tape().into_iter();
+    for (arrived, tick) in ticks.by_ref() {
+        world.on_tick(&tick, arrived).await;
+        if !shadow.sims.borrow().is_empty() {
+            break;
+        }
+    }
+    world
+        .add(order(OrderSpec::DrawdownGuard { max_loss_usdc: 1.0 }), 0)
+        .await
+        .unwrap();
+    for (arrived, tick) in ticks {
+        world.on_tick(&tick, arrived).await;
+    }
+    let mut out = Vec::new();
+    while let Ok(p) = rx.try_recv() {
+        out.push(p);
+    }
+    let guard: Vec<String> = render(&out)
+        .into_iter()
+        .filter(|l| l.starts_with("g2 ") && !l.contains("of the limit used"))
+        .collect();
+    assert_eq!(
+        guard,
+        [
+            "g2 order Armed: watching 1 position(s) on this trader; closes all of them reduce-only when unrealized loss reaches 1 USDC"
+        ]
+    );
+    assert_eq!(shadow.sims.borrow().len(), 1);
 }
