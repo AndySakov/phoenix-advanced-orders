@@ -42,6 +42,7 @@ a fresh read.
   market it ends in `error`. Tests over the demo tape: `runtime::tests::the_guard_*` and
   `when_its_closes_fail_the_guard_*`.
 
-## Not verified (runtime)
-- The runtime path against mainnet (`ChainShadow`): only through the fake shadow in tests.
-  The chain read uses the same `positions_from_account` as `shadow guard`.
+- Runtime against mainnet (`runtime::tests::mainnet_guard_*`, ignored, needs network): live
+  marks, entries read from chain, stand-in builder. `jEvUqW…` at a 13,000 USDC limit trips on
+  the first marks and one close of 26,326 lots fills in simulation, then done. Output in
+  `data/shadow/guard-runtime-live-jEvUqW-stand-in.txt`.

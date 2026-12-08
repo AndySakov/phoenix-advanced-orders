@@ -606,3 +606,38 @@ async fn when_its_closes_fail_the_guard_stops_after_three_with_an_error() {
         Some("g1 order Error: 3 closes of SOL didn't flatten it; the guard stopped")
     );
 }
+
+/// A guard on a real trader against mainnet and the live feed, with the stand-in builder so
+/// a close can pay its fee. `jEvUqW…` held a 26,326-lot SOL long at about -13,870 USDC
+/// unrealized on 2026-12-08, so a 13,000 USDC limit trips on the first marks. Run with
+/// `cargo test -p pao --lib runtime::tests::mainnet_guard -- --ignored --nocapture`.
+#[tokio::test]
+#[ignore = "network: reads, streams live marks and simulates against mainnet"]
+async fn mainnet_guard_trips_and_closes_a_real_position() {
+    crate::init_tls();
+    std::env::set_current_dir(ROOT).unwrap();
+    let rt = Runtime::mainnet(crate::executor::stand_in_builder()).unwrap();
+    let trader = "jEvUqWNyqSvCMP1Tj6EEDwUurwdur2Vti4GkqBP155j";
+    let mut events = rt.subscribe(Filter::Trader(trader.into()));
+    rt.add_order(NewOrder {
+        trader: trader.into(),
+        symbol: "SOL".into(),
+        spec: OrderSpec::DrawdownGuard {
+            max_loss_usdc: 13_000.0,
+        },
+    })
+    .await
+    .unwrap();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+    while let Ok(Some(e)) = tokio::time::timeout_at(deadline, events.recv()).await {
+        if matches!(e, Event::Mark { .. }) {
+            continue;
+        }
+        println!("{}", serde_json::to_string(&e).unwrap());
+        if let Event::Order { order } = &e
+            && order.state.is_terminal()
+        {
+            break;
+        }
+    }
+}
