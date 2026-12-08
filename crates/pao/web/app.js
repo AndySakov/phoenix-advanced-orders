@@ -30,8 +30,39 @@ const fmt = {
   short: (a) => a ? `${a.slice(0, 4)}…${a.slice(-4)}` : "–",
   time: (ms) => new Date(ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" }),
   pct: (bps) => `${(bps / 100).toFixed(2)}%`,
-  lamports: (n) => n == null ? "unknown" : `${n.toLocaleString("en-US")} lamports (${(n / 1e9).toFixed(6)} SOL)`,
 };
+
+// Server-written details (order and step text) carry runtime terms; say them the way a trader would.
+const PLAIN = [
+  [/Phoenix's keeper fires the native stop/g, "Phoenix fills the stop"],
+  [/Phoenix's keeper fires it/g, "Phoenix fills it"],
+  [/Phoenix's keeper would fill the native leg/g, "Phoenix fills the take-profit order"],
+  [/\bthe backstop closed (\d+) times/g, "Ratchet tried closing it $1 times"],
+  [/\s*\((?:not simulated|shadow mode[^)]*|the trader's own)\)/g, ""],
+  [/[;,]?\s*backstop due at slot \d+/g, ""],
+  [/\s*(?:at|@) slot \d+/g, ""],
+  [/\bslot \d+/g, ""],
+  [/\b\d+ slots? (?:after|later)\b/g, "shortly after"],
+  [/\b\d+ slots? apart\b/g, "a few seconds apart"],
+  [/\s*\bin simulation\b/g, ""],
+  [/[;,]\s*nothing sent\b/g, ""],
+  [/\blive, /g, ""],
+  [/Phoenix's keeper/g, "Phoenix"],
+  [/\bthe engine\b/g, "Ratchet"],
+  [/\bthe backstop\b/g, "Ratchet's follow-up close"],
+  [/\bnative stop #\d+/g, "your stop"],
+  [/\bnative take-profit leg(\(s\)|s)?/g, (m, pl) => `take-profit order${pl || ""}`],
+  [/\bnative (?:order|leg)\b/g, "order on Phoenix"],
+  [/\bnative stops?\b/g, (m) => (m.endsWith("s") ? "stops on Phoenix" : "stop on Phoenix")],
+  [/\bnative\s+/g, ""],
+  [/\bbackstop\b/g, "follow-up close"],
+  [/\b[\w./-]+\.(?:det|json|jsonl)\b/g, ""],
+  [/\(\s*\)/g, ""],
+  [/\s{2,}/g, " "],
+  [/\s+([,;:.])/g, "$1"],
+];
+const plain = (t) => (t == null ? t : PLAIN.reduce((a, [re, to]) => a.replace(re, to), String(t)).trim());
+const sol = (lamports) => (lamports == null ? "unknown" : `${(lamports / 1e9).toFixed(6)} SOL`);
 
 function addr(a, label) {
   const b = h("button.addr", { type: "button", title: `${a}\nClick to copy`, onclick: async () => {
@@ -69,7 +100,7 @@ async function readHealth() {
     $("#health").replaceChildren(...[
       API_REFUSED ? h("span.bad", `Ignored ?api=${API_REFUSED}: this page only talks to its own server, one on this machine, or Ratchet's hosts. `) : null,
       h("span", MOCK ? "Showing invented data." : `Connected to ${BASE || location.host}.`),
-      stubs.length ? h("span.stubnote", ` Placeholder data from: ${stubs.join(", ")}.`) : null,
+      stubs.length ? h("span.stubnote", " Some figures are placeholders.") : null,
     ].filter(Boolean));
   } catch (e) {
     S.health = null;
@@ -171,7 +202,7 @@ function startView() {
         : h("p.muted", "No Solana wallet found in this browser. Install or unlock a wallet and reload, or watch a public trader.")),
     );
   } else {
-    mine.replaceChildren(h("p.muted.loading", "Reading your trader accounts from chain. This takes a few seconds on public RPC..."));
+    mine.replaceChildren(h("p.muted.loading", "Reading your Phoenix accounts. This takes a few seconds..."));
     const owner = S.session.account.address;
     api.traders(owner).then((list) => {
       if (!list.length) {
@@ -335,7 +366,7 @@ function traderView(traderAddr, sessionId) {
     if (o.kind === "trailing") text = `Trail ${fmt.pct(p.trail_bps)}${stop != null ? ` · ${fmt.price(stop)}` : ""}`;
     else if (o.kind === "auto_protect") text = `Protect ${fmt.pct(p.trail_bps)}${stop != null ? ` · ${fmt.price(stop)}` : ""}`;
     else if (o.kind === "bracket") text = `Bracket ${fmt.pct(p.trail_bps)} · TP ${fmt.price(p.take_profit_price)}`;
-    return h("span.ochip", { title: `${KIND_LABEL[o.kind] || o.kind}: ${describeParams(o)}${o.detail ? `\n${o.detail}` : ""}` }, text);
+    return h("span.ochip", { title: `${KIND_LABEL[o.kind] || o.kind}: ${describeParams(o)}${o.detail ? `\n${plain(o.detail)}` : ""}` }, text);
   }
   function stopsFor(sym, kind) {
     return [...new Set((V.trader?.stops || []).filter((s) => s.symbol === sym && s.kind === kind).map((s) => s.trigger_price))];
@@ -395,7 +426,7 @@ function traderView(traderAddr, sessionId) {
         list.map((o) => h("tr",
           td("Market", ".sym", o.symbol),
           td("Type", "", KIND_LABEL[o.kind] || o.kind),
-          td("Trigger", ".trig", h("span", describeParams(o)), o.detail ? h("span.sub", { title: o.detail }, ` ${o.detail}`) : null),
+          td("Trigger", ".trig", h("span", describeParams(o)), o.detail ? h("span.sub", ` ${plain(o.detail)}`) : null),
           td("Status", "", chip(o.state)),
           td("Created", ".r.mono.muted", o.created_ms ? fmt.time(o.created_ms) : "–"),
           td("", ".r", h("button.textbtn.always", { type: "button", onclick: async (ev) => {
@@ -514,8 +545,7 @@ function traderView(traderAddr, sessionId) {
         if (l && v.confirmation) {
           l.replaceChildren(h("table.kv",
             h("tr", h("th", "Confirmation"), h("td", v.confirmation)),
-            h("tr", h("th", "Programs it ran"), h("td", (v.programs || []).join(", ") || "–")),
-            h("tr", h("th", "Left your wallet"), h("td.mono", fmt.lamports(v.lamports_out))),
+                        h("tr", h("th", "Left your wallet"), h("td.mono", sol(v.lamports_out))),
             h("tr", h("th", "Who can trade now"), h("td", v.position_authority ? addr(v.position_authority) : "–")),
             (v.warnings || []).length ? h("tr", h("th", "Beyond what was reviewed"), h("td.bad", v.warnings.map((w) => h("div", w)))) : null,
           ));
@@ -525,7 +555,7 @@ function traderView(traderAddr, sessionId) {
           say("ok", want ? "Done: Ratchet can now place and move stops on this account. It can't withdraw." : "Done: trading is off. Only your wallet can trade this account.");
           return;
         }
-        if (v.confirmation) say("muted", `Transaction ${v.confirmation}; waiting for the trader account to show it...`);
+        if (v.confirmation) say("muted", "Confirmed. Waiting for the account to show it...");
         continue;
       }
       try {
@@ -589,11 +619,14 @@ function traderView(traderAddr, sessionId) {
       throttle("ticketPreview", () => els.ticket.firstChild && els.ticket.firstChild.dispatchEvent(new Event("marks")), 500);
     } else if (e.type === "step") {
       if (e.kind === "demo") {
-        els.note.replaceChildren(h("p.note", { role: "status" }, h("strong", "About this demo: "), e.detail || e.step));
-        pushFeed({ kind: "system", text: `Demo ${e.step}${e.detail ? `: ${e.detail}` : ""}` });
+        const d = /recorded on (\d{4})-(\d{2})-(\d{2})/.exec(e.detail || "");
+        const day = d ? ` from ${new Date(Date.UTC(+d[1], +d[2] - 1, +d[3])).toLocaleDateString("en-GB", { day: "numeric", month: "short", timeZone: "UTC" })}` : "";
+        const line = `Demo: ten minutes of real Phoenix prices${day}, shifted to today's prices.`;
+        if (e.step === "source" || !els.note.firstChild) els.note.replaceChildren(h("p.note", { role: "status" }, line));
+        if (e.step === "source") pushFeed({ kind: "system", text: line });
         return;
       }
-      pushFeed({ kind: "orders", text: `${KIND_LABEL[e.kind] || e.kind} ${e.order_id}: ${e.step}${e.detail ? `, ${e.detail}` : ""}`, symbol: V.orders.get(e.order_id)?.symbol });
+      pushFeed({ kind: "orders", text: `${KIND_LABEL[e.kind] || e.kind} ${e.order_id}: ${plain(e.step)}${e.detail ? `, ${plain(e.detail)}` : ""}`, symbol: V.orders.get(e.order_id)?.symbol });
     } else if (e.type === "sim") {
       const o = V.orders.get(e.order_id);
       const sym = o?.symbol || V.symbol;
@@ -606,10 +639,10 @@ function traderView(traderAddr, sessionId) {
       pushFeed(e.fill
         ? { kind: "fills", text: `${label} ${e.order_id} filled`, symbol: sym, size: lotsToSize(sym, e.fill.lots), price: e.fill.avg_price, fee: e.fill.phoenix_fee_usdc, bfee: e.fill.builder_fee_usdc }
         : e.ok ? { kind: "orders", text: e.stop_after != null ? `${label} ${e.order_id}: stop now ${fmt.price(e.stop_after)}` : `${label} ${e.order_id}: transaction succeeded`, symbol: sym, price: e.stop_after }
-        : { kind: "orders", bad: true, text: `${label} ${e.order_id}: transaction failed, ${e.error || "unknown"}`, symbol: sym });
+        : { kind: "orders", bad: true, text: `${label} ${e.order_id}: transaction failed, ${plain(e.error) || "unknown"}`, symbol: sym });
     } else if (e.type === "order") {
       V.orders.set(e.order.order_id, e.order);
-      pushFeed({ kind: "orders", bad: e.order.state === "error", text: `${KIND_LABEL[e.order.kind] || e.order.kind} ${e.order.order_id} ${e.order.state}${e.order.detail ? `: ${e.order.detail}` : ""}`, symbol: e.order.symbol });
+      pushFeed({ kind: "orders", bad: e.order.state === "error", text: `${KIND_LABEL[e.order.kind] || e.order.kind} ${e.order.order_id} ${e.order.state}${e.order.detail ? `: ${plain(e.order.detail)}` : ""}`, symbol: e.order.symbol });
       renderOrders(); renderPositions(); renderTabs();
     }
   }
@@ -809,7 +842,7 @@ function alertsPanel(where, live = {}) {
   let refresh = 0;
   alertStream(where, (a) => {
     const stop = a.event === "ratcheted";
-    if (a.event !== "test" && flag(stop ? RATCHET_KEY : NOTIFY_KEY) === "1") { notify(a.title, a.detail, a.order_id || a.event); fired(stop ? "ratchet" : "orders"); renderList(); }
+    if (a.event !== "test" && flag(stop ? RATCHET_KEY : NOTIFY_KEY) === "1") { notify(plain(a.title), plain(a.detail), a.order_id || a.event); fired(stop ? "ratchet" : "orders"); renderList(); }
     clearTimeout(refresh); refresh = setTimeout(loadHook, 1500);
   }).then((close) => {
     if (!root.isConnected) return close();
@@ -1175,13 +1208,25 @@ function reviewPanel(r, which, trader, { onRebuild, onClose, onSent }) {
     : [];
   const mineFailed = mine.filter((c) => !c.ok);
   const canSign = !!(r.signable && r.tx_base64 && !failed.length && !mineFailed.length && sim.ok && S.session);
+  const checks = (r.checks || []).length + mine.length;
+  const problems = [
+    ...failed.map((c) => `${c.name}${c.detail ? `: ${c.detail}` : ""}`),
+    ...mineFailed.map((c) => `This page: ${c.name}${c.detail ? `: ${c.detail}` : ""}`),
+    ...(sim.ok ? [] : [`The test run of this transaction failed${sim.error ? `: ${sim.error}` : ""}.`]),
+  ];
+  const swaps = (r.instructions || []).some((i) => /preference/.test(i.name || ""));
+  const does = which === "delegate"
+    ? ["Lets Ratchet place, move and cancel stops and closes on this account. It can't withdraw.",
+      swaps ? "Turns off swaps made by Ratchet's key." : null,
+      r.privy ? "Ratchet trades through a wallet made only for this account, which can sign nothing else." : null].filter(Boolean)
+    : ["Takes trading back: only your wallet can trade this account again."];
   const note = h("p.small.muted", "Your wallet shows the transaction again before you approve. It may add a priority fee or its own safety check; anything else is not part of this review. If you wait more than a minute, the wallet may say it expired: rebuild it.");
   const status = h("div");
   const sign = h("button.plate.plate-primary", { type: "button", hidden: !canSign, onclick: async () => {
     sign.disabled = true;
     try {
       const sig = await W.signAndSend(S.session, r.tx_base64);
-      status.replaceChildren(h("p", "Sent by your wallet. Signature ", h("code", sig), " ", h("a", { href: `https://solscan.io/tx/${sig}`, target: "_blank", rel: "noopener noreferrer" }, "View on Solscan")),
+      status.replaceChildren(h("p", "Sent by your wallet. ", h("a", { href: `https://solscan.io/tx/${sig}`, target: "_blank", rel: "noopener noreferrer", title: sig }, "View on Solscan")),
         h("p.sigstatus.muted", "Waiting for confirmation..."), h("div.landed"));
       onSent(sig);
     } catch (e) {
@@ -1193,17 +1238,25 @@ function reviewPanel(r, which, trader, { onRebuild, onClose, onSent }) {
     h("div.panelhead", h("h2", which === "delegate" ? "Review: enable trading" : "Review: turn off trading"),
       h("button.plate.plate-sm.plate-line", { type: "button", onclick: onClose }, "Close")),
     h("table.kv",
-      h("tr", h("th", "What it does"), h("td", (r.instructions || []).map((i) => h("div", h("strong", i.program), ` ${i.name}`, i.detail ? h("span.muted", `: ${i.detail}`) : null)))),
-      r.privy ? h("tr", h("th", "Delegate key"), h("td", privyLines(r.privy))) : null,
-      h("tr", h("th", "Ratchet's checks"), h("td", (r.checks || []).map(checkLine))),
-      h("tr", h("th", "Checked in this page"), h("td", mine.length ? mine.map(checkLine) : h("span.muted", r.tx_base64 ? "connect the owner wallet to check" : "no transaction to decode"))),
-      h("tr", h("th", "Leaves your wallet"), h("td", h("span.mono", fmt.lamports(r.lamports_out)), r.network_fee != null ? h("span.muted.small", `, of which network fee ${fmt.lamports(r.network_fee)}`) : null)),
-      h("tr", h("th", "Simulation"), h("td", sim.ok ? h("span.ok", "succeeded") : h("span.bad", `failed: ${sim.error || "unknown"}`), sim.units != null ? h("span.muted", ` ${fmt.num(sim.units)} compute units`) : null)),
+      h("tr", h("th", "What it does"), h("td", does.map((d) => h("div", d)))),
+      h("tr", h("th", "Checks"), h("td", problems.length
+        ? problems.map((p) => h("div.bad", p))
+        : h("span.ok", mine.length ? `All ${checks} checks passed, including this page's own reading of the transaction.` : `All ${checks} of Ratchet's checks passed.`),
+        !mine.length && r.tx_base64 && !S.session ? h("div.small.muted", "Connect the owner wallet and this page checks the transaction too.") : null)),
+      h("tr", h("th", "Leaves your wallet"), h("td", h("span.mono", sol(r.lamports_out)), r.network_fee != null ? h("span.muted.small", `, of which network fee ${sol(r.network_fee)}`) : null)),
     ),
-    h("details", h("summary.small.muted", "Technical details"), h("pre", (sim.logs || []).join("\n"))),
-    r.stub ? h("p.bad", "Placeholder review from a stub: there is nothing real to sign.") : null,
+    h("details", h("summary.small.muted", "Technical details"),
+      h("table.kv",
+        h("tr", h("th", "Instructions"), h("td", (r.instructions || []).map((i) => h("div", h("strong", i.program), ` ${i.name}`, i.detail ? h("span.muted", `: ${i.detail}`) : null)))),
+        r.privy ? h("tr", h("th", "Trading wallet"), h("td", privyLines(r.privy))) : null,
+        h("tr", h("th", "Server checks"), h("td", (r.checks || []).map(checkLine))),
+        h("tr", h("th", "This page's checks"), h("td", mine.length ? mine.map(checkLine) : h("span.muted", "none yet"))),
+        h("tr", h("th", "Test run"), h("td", sim.ok ? "succeeded" : `failed: ${sim.error || "unknown"}`, sim.units != null ? h("span.muted", `, ${fmt.num(sim.units)} compute units`) : null)),
+      ),
+      h("pre", (sim.logs || []).join("\n"))),
+    r.stub ? h("p.bad", "This is a sample review: there is nothing real to sign.") : null,
     canSign ? null : h("p.bad", !S.session ? "Connect the owner wallet to sign." : "You can't sign this: one of the checks failed."),
-    h("div.row", sign, h("button.plate.plate-line", { type: "button", onclick: onRebuild }, "Rebuild with a fresh blockhash")),
+    h("div.row", sign, h("button.plate.plate-line", { type: "button", onclick: onRebuild }, "Rebuild")),
     canSign ? note : null,
     status,
   );

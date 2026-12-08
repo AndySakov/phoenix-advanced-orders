@@ -75,3 +75,10 @@ At https://ratchet-app.teminife.com, Watch trader PFaQCgKcY7Zq46Svam4GPveopudgUU
 5. New alert, a Ratchet order, notify [a webhook], https://… address: the row shows "Webhook <host>" and "0 sent". Test shows "Test alert delivered: HTTP …"; Delete removes it. From another browser the row reads "A webhook for this trader was set up from another browser…".
 6. Transactions tab: chips All / Fills / Orders / System with counts. System lists "Connected to live prices" (and "Lost live prices, reconnecting" / "Reconnected…" if the server restarts). Fills with none: "No fills yet."
 7. Failure cases: a price of 0 says "Enter a price above zero."; a webhook that isn't https:// says "The webhook must be an https:// address."; with notifications blocked, browser order alerts say so and price alerts show on the page instead.
+
+## No internal terms on screen
+1. Start page, Play the demo: the note under the header reads "Demo: ten minutes of real Phoenix prices from 6 Dec, shifted to today's prices." No file path, no rebasing numbers.
+2. Transactions and Open orders read "stop on Phoenix at 60.38", "Phoenix fills the stop", "shortly after"; never slot numbers, keeper, backstop, engine, native, "not simulated" or file names.
+3. The chart has no slot range under it.
+4. Owner wallet, Enable trading: the Review says what it does in three plain lines, "All N checks passed…", and what leaves your wallet in SOL. Program and instruction names, the per-check list and logs sit under "Technical details". After signing: "Sent by your wallet. View on Solscan".
+5. Failure case: if a check fails, the Checks row names it in red and Sign is not offered.
