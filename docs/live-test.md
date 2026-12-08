@@ -20,3 +20,4 @@ Until `pao app` serves the UI: `python3 -m http.server 8411 --bind 127.0.0.1 -d 
 - Ticket: Trail 6000 is refused ("1 to 5,000 bps", the server's range).
 - Builder fees: "What would a close pay?" with 10000 USDC of SOL shows Phoenix's taker fee and the builder's 5 bps of the rest. Before the fees route lands it says "the server returned no estimate". (failure case)
 - Positions with no Phoenix mark show "no mark", not 0.
+- Scale out (once `/api/orders` accepts `scale_out`): pick "Scale out"; three levels are pre-filled 2/4/6% past the mark at 30/30/40%. Set level 3 to 60%: "The levels close 120% in total; at most 100%". (failure case) Move a level past the mark: the preview warns it would fire at once.
