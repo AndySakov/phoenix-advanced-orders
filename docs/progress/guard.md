@@ -33,5 +33,15 @@ a fresh read.
 - Close limits are the live mark ±1%, because the simulation runs against today's book, not
   the recorded one.
 
-## Next
-- Wire `drawdown_guard { max_loss_usdc }` into `POST /api/orders` once the app server lands.
+- Runtime: `drawdown_guard { max_loss_usdc }` arms through `pao::runtime` (`runtime/guard.rs`).
+  It is account level: no position needed in the posted symbol, and the runtime subscribes to
+  marks for every market the trader holds. `TraderInfo.entries` carries each position's
+  `virtual_quote_lot_position` from the chain read. The entry price is kept across simulated
+  partial fills. The order's `detail` is refreshed each whole percent of the limit used (the
+  runtime publishes an order event on every detail change). After 3 failed closes of one
+  market it ends in `error`. Tests over the demo tape: `runtime::tests::the_guard_*` and
+  `when_its_closes_fail_the_guard_*`.
+
+## Not verified (runtime)
+- The runtime path against mainnet (`ChainShadow`): only through the fake shadow in tests.
+  The chain read uses the same `positions_from_account` as `shadow guard`.

@@ -213,6 +213,16 @@ impl Shadow for ChainShadow {
                 }
             }
         }
+        let mut entries = BTreeMap::new();
+        if let Some(data) = crate::chain::account_data(&self.rpc, trader).await? {
+            for p in crate::orders::guard::positions_from_account(&data)? {
+                if let (Some(symbol), Some(vq)) = (self.symbol_of(p.asset_id), p.virtual_quote_lots)
+                    && positions.contains_key(&symbol)
+                {
+                    entries.insert(symbol, vq);
+                }
+            }
+        }
         Ok(TraderInfo {
             trader,
             signer: t.position_authority,
@@ -220,6 +230,7 @@ impl Shadow for ChainShadow {
             subaccount_index: t.subaccount_index,
             positions,
             stops,
+            entries,
         })
     }
 
