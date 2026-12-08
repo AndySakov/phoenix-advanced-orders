@@ -10,7 +10,7 @@ function apiBase(raw) {
   try { u = new URL(raw, location.href); } catch { return null; }
   if (u.origin === location.origin) return "";
   const local = (u.protocol === "http:" || u.protocol === "https:") && ["127.0.0.1", "localhost", "[::1]"].includes(u.hostname);
-  const ours = u.protocol === "https:" && (u.hostname === "ratchet.teminife.com" || u.hostname.endsWith(".ratchet.teminife.com"));
+  const ours = u.protocol === "https:" && (u.hostname === "ratchet.teminife.com" || u.hostname === "ratchet-app.teminife.com" || u.hostname.endsWith(".ratchet.teminife.com"));
   return local || ours ? u.origin : null;
 }
 const asked = apiBase(params.get("api"));
@@ -18,18 +18,18 @@ export const API_REFUSED = asked === null ? params.get("api") : null;
 export const BASE = asked || "";
 
 let mock = null;
-async function mockServer() {
-  if (!mock) mock = (await import("./mock.js")).createMock();
+function mockServer() {
+  mock ||= import("./mock.js").then((m) => m.createMock());
   return mock;
 }
 
-async function request(method, path, body) {
+async function request(method, path, body, headers = {}) {
   if (MOCK) return (await mockServer()).handle(method, path, body);
   let r;
   try {
     r = await fetch(BASE + path, {
       method,
-      headers: body ? { "content-type": "application/json" } : {},
+      headers: { ...(body ? { "content-type": "application/json" } : {}), ...headers },
       body: body ? JSON.stringify(body) : undefined,
     });
   } catch {
@@ -58,8 +58,26 @@ export const api = {
   cancel: (id) => request("DELETE", `/api/orders/${enc(id)}`),
   demo: (body) => request("POST", "/api/demo", body || {}),
   fees: () => request("GET", "/api/fees"),
+  templates: () => request("GET", "/api/templates"),
   feesFor: (volume, symbol) => request("GET", `/api/fees?volume=${enc(volume)}&symbol=${enc(symbol)}`),
+  // `topic` carries the registration's token when this browser holds one. It goes in a header or the body, never
+  // the URL, so it stays out of browser history and proxy logs.
+  alerts: (topic) => request("GET", `/api/alerts?${alertWhere(topic)}`, null, alertToken(topic)),
+  alertRegister: (topic, webhook_url) => request("POST", "/api/alerts", { ...topic, webhook_url }),
+  alertRemove: (topic) => request("DELETE", `/api/alerts?${alertWhere(topic)}`, null, alertToken(topic)),
+  alertTest: (topic) => request("POST", "/api/alerts/test", topic),
 };
+
+// Alerts only (armed, ratcheted, fired, filled, closed, cancelled, error, test), as the webhook gets them.
+function alertWhere({ token, ...where }) { return new URLSearchParams(where).toString(); }
+function alertToken({ token }) { return token ? { "x-alert-token": token } : {}; }
+
+export async function alertStream(topic, onAlert) {
+  const qs = alertWhere(topic);
+  const src = MOCK ? (await mockServer()).alertStream() : new EventSource(`${BASE}/api/alerts/stream?${qs}`);
+  src.onmessage = (m) => { try { onAlert(JSON.parse(m.data)); } catch { /* not an alert */ } };
+  return () => src.close();
+}
 
 // Server-Sent Events: one JSON object per message. Returns a close function.
 export async function stream(query, onEvent, onState) {

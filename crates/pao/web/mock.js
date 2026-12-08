@@ -21,6 +21,9 @@ export function createMock() {
   const traders = new Map();
   const orders = new Map();
   const listeners = new Set();
+  const alertListeners = new Set();
+  const alertRegs = new Map();
+  const lastState = new Map();
   let seq = 0;
   let fees = 0, fills = 0;
 
@@ -46,7 +49,22 @@ export function createMock() {
     }
     return structuredClone(t);
   }
-  function emit(e) { for (const l of listeners) l(e); }
+  function emit(e) {
+    for (const l of listeners) l(e);
+    if (e.type === "order" && lastState.get(e.order.order_id) !== e.order.state) {
+      lastState.set(e.order.order_id, e.order.state);
+      const ev = { armed: "armed", fired: "fired", done: "closed", cancelled: "cancelled", error: "error" }[e.order.state];
+      if (ev) alert(ev, e.order, `${e.order.kind} ${e.order.order_id} ${ev}`, e.order.detail);
+    }
+  }
+  const topicKey = (t) => (t.trader ? `t:${t.trader}` : `s:${t.session}`);
+  function alert(event, o, title, detail) {
+    const a = { source: "ratchet", event, trader: o.trader ?? null, session: null, order_id: o.order_id ?? null, symbol: o.symbol ?? null, kind: o.kind ?? null, title, detail, ts_ms: Date.now() };
+    for (const l of alertListeners) l(a);
+    const r = alertRegs.get(topicKey(o));
+    if (r) { r.webhook.delivered++; r.webhook.last = { ok: true, attempts: 1, status: 200, error: null, ts_ms: a.ts_ms }; }
+    return a;
+  }
   function orderView(o) { return structuredClone(o.view); }
 
   function review(owner, trader, name) {
@@ -81,13 +99,35 @@ export function createMock() {
     ["POST", /^\/api\/orders$/, (_, b) => {
       const t = traders.get(b.trader);
       if (!t) throw new Error("unknown trader");
-      if (b.kind !== "drawdown_guard" && !t.positions.some((p) => p.symbol === b.symbol)) throw new Error(`no ${b.symbol} position on this trader`);
+      if (b.kind === "breakeven" && !(b.params.trigger_profit_pct > 0 && b.params.trigger_profit_pct < 100)) throw new Error("trigger_profit_pct must be over 0 and under 100");
+      if (b.kind === "auto_protect" && !(b.params.trail_bps >= 1 && b.params.trail_bps <= 5000)) throw new Error("trail_bps must be between 1 and 5000");
+      if (!["drawdown_guard", "auto_protect"].includes(b.kind) && !t.positions.some((p) => p.symbol === b.symbol)) throw new Error(`no ${b.symbol} position on this trader`);
       if ((b.kind === "trailing" || b.kind === "bracket") && !(b.params.trail_bps >= 1 && b.params.trail_bps <= 5000)) throw new Error("trail_bps must be between 1 and 5000");
       const id = `ord-${++seq}`;
-      const o = { view: { order_id: id, trader: b.trader, symbol: b.symbol, kind: b.kind, params: b.params, state: "armed", detail: "armed in shadow mode", created_ms: Date.now() }, high: null, stop: null, last: 0 };
+      const o = { view: { order_id: id, trader: b.trader, symbol: b.symbol, kind: b.kind, params: b.params, state: "armed", detail: "armed", created_ms: Date.now() }, high: null, stop: null, last: 0 };
       orders.set(id, o);
       emit({ type: "order", order: orderView(o) });
       return { order_id: id };
+    }],
+    ["GET", /^\/api\/templates$/, () => [
+      { id: "protect-my-gains", name: "Protect my gains", description: "A 1.5% trailing stop on every position, and on any position you open later. Each stop only ever moves in your favour.", kind: "auto_protect", scope: "account", params: { trail_bps: 150 } },
+      { id: "weekend-mode", name: "Weekend mode", description: "A tighter 0.75% trailing stop on every position while you're away, including positions opened later.", kind: "auto_protect", scope: "account", params: { trail_bps: 75 } },
+      { id: "breakeven-after-2pct", name: "Breakeven after +2%", description: "Once the price has moved 2% in your favour from your entry, move the position's stop to the entry price. Never loosens a tighter stop.", kind: "breakeven", scope: "position", params: { trigger_profit_pct: 2.0 } },
+      { id: "trail-1pct", name: "Trailing stop 1%", description: "A native Phoenix stop 1% behind the best price since arming, ratcheted as the price moves your way.", kind: "trailing", scope: "position", params: { trail_bps: 100 } },
+      { id: "cap-loss-100", name: "Cap my loss at $100", description: "Close every position on the account, reduce-only, once their unrealized loss together reaches $100.", kind: "drawdown_guard", scope: "account", params: { max_loss_usdc: 100.0 } },
+    ]],
+    ["POST", /^\/api\/alerts$/, (_, b) => {
+      if (!/^https:\/\/[^/]+\.[^/]+/.test(b.webhook_url || "")) throw new Error("webhook_url must be an https URL");
+      const r = { trader: b.trader ?? null, session: b.session ?? null, webhook_url: b.webhook_url, telegram_chat_id: null, webhook: { delivered: 0, failed: 0, dropped: 0, last: null }, telegram: { delivered: 0, failed: 0, dropped: 0, last: null } };
+      alertRegs.set(topicKey(b), r);
+      return { ...structuredClone(r), token: "mocktoken" };
+    }],
+    ["GET", /^\/api\/alerts$/, (_, __, q) => structuredClone(alertRegs.get(topicKey(Object.fromEntries(q))) ?? null)],
+    ["DELETE", /^\/api\/alerts$/, (_, __, q) => ({ removed: alertRegs.delete(topicKey(Object.fromEntries(q))) })],
+    ["POST", /^\/api\/alerts\/test$/, (_, b) => {
+      const a = alert("test", b, "Test alert", "Alerts reach you. Order alerts will look like this one.");
+      const r = alertRegs.get(topicKey(b));
+      return { alert: a, webhook: r ? r.webhook.last : null, telegram: null };
     }],
     ["GET", /^\/api\/orders/, (_, __, q) => [...orders.values()].filter((o) => !q.get("trader") || o.view.trader === q.get("trader")).map(orderView)],
     ["DELETE", /^\/api\/orders\/([^/]+)$/, ([id]) => {
@@ -102,6 +142,7 @@ export function createMock() {
       const sid = `demo-${++seq}`;
       routes.find((r) => r[0] === "POST" && String(r[1]).includes("orders"))[2]([], { trader: t.trader, symbol: "SOL", kind: "trailing", params: { trail_bps: 80 } });
       routes.find((r) => r[0] === "POST" && String(r[1]).includes("orders"))[2]([], { trader: t.trader, symbol: "SOL", kind: "cross", params: { ref_symbol: "BTC", direction: "below", level: round(marks.BTC * 0.995), action: { close_pct: 50 } } });
+      setTimeout(() => emit({ type: "step", order_id: sid, kind: "demo", step: "source", slot, detail: "mock: tape replayed as invented marks" }), 600);
       return { session_id: sid, trader: t.trader };
     }],
     ["GET", /^\/api\/fees$/, (_, __, q) => {
@@ -148,6 +189,17 @@ export function createMock() {
         if (hit) fire(o, pos, m, `${o.view.params.ref_symbol} ${r.toFixed(2)} went ${o.view.params.direction} ${o.view.params.level}`);
       } else if (o.view.kind === "time_exit") {
         if (now >= o.view.params.at_unix_ms) fire(o, pos, m, "exit time reached");
+      } else if (o.view.kind === "scale_out") {
+        o.hit ||= new Set();
+        for (const l of o.view.params.levels) {
+          if (o.hit.has(l.price) || !(long ? m >= l.price : m <= l.price)) continue;
+          o.hit.add(l.price);
+          const lots = Math.floor((pos.base_lots * l.pct) / 100), quote = lots * (pos.size / pos.base_lots) * m, pfee = quote * 0.0004;
+          fees += (quote - pfee) * 0.0005; fills += 1;
+          emit({ type: "step", order_id: o.view.order_id, kind: "scale_out", step: "level", slot, detail: `mark ${m.toFixed(2)} reached ${l.price}: close ${l.pct}%` });
+          emit({ type: "sim", order_id: o.view.order_id, ok: true, units: 61200, error: null, fill: { lots, avg_price: m, quote_usdc: quote, phoenix_fee_usdc: pfee, builder_fee_usdc: (quote - pfee) * 0.0005 }, stop_after: null });
+        }
+        if (o.hit.size === o.view.params.levels.length) { o.view.state = "done"; o.view.detail = "every level fired"; emit({ type: "order", order: orderView(o) }); }
       } else if (o.view.kind === "drawdown_guard") {
         if ((pos.unrealized_pnl_usdc ?? 0) <= -o.view.params.max_loss_usdc) fire(o, pos, m, `loss ${(-pos.unrealized_pnl_usdc).toFixed(2)} USDC reached the limit`);
       }
@@ -163,7 +215,7 @@ export function createMock() {
     o.view.state = "fired"; o.view.detail = why;
     emit({ type: "step", order_id: o.view.order_id, kind: o.view.kind, step: "fired", slot, detail: why });
     emit({ type: "sim", order_id: o.view.order_id, ok: true, units: 88120, error: null, fill: { lots, avg_price: m, quote_usdc: quote, phoenix_fee_usdc: pfee, builder_fee_usdc: bfee }, stop_after: null });
-    o.view.state = "done"; o.view.detail = `${why}; closed ${pct}% in simulation`;
+    o.view.state = "done"; o.view.detail = `${why}; closed ${pct}%`;
     emit({ type: "order", order: orderView(o) });
   }
   setInterval(step, 500);
@@ -177,6 +229,12 @@ export function createMock() {
         if (hit) return fn(hit.slice(1).map(decodeURIComponent), body, new URLSearchParams(qs || ""));
       }
       throw new Error(`mock: no route for ${method} ${p}`);
+    },
+    alertStream() {
+      const src = { readyState: 1, onmessage: null, close() { alertListeners.delete(l); src.readyState = 2; } };
+      const l = (a) => src.onmessage && src.onmessage({ data: JSON.stringify(a) });
+      alertListeners.add(l);
+      return src;
     },
     stream() {
       const src = { readyState: 1, onmessage: null, onopen: null, onerror: null, close() { listeners.delete(l); src.readyState = 2; } };

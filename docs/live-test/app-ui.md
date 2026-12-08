@@ -1,0 +1,44 @@
+# app-ui (Ratchet app): how to test it live
+
+Open http://127.0.0.1:8400/. For invented data without the server: `python3 -m http.server 8411 --bind 127.0.0.1 -d crates/pao/web`, then http://127.0.0.1:8411/?mock=1 (a dashed "Mock data" chip shows in the header).
+
+## Look
+- Near-black page, hairline borders, white primary buttons. One quiet "Simulation" chip next to the wordmark (hover: nothing is sent unless you sign in your wallet); no other shadow-mode or "simulated" labels anywhere. Wordmark "Ratchet, Smart orders for Phoenix"; the tab title is "Ratchet: smart orders for Phoenix"; the tab icon is a green staircase.
+- Green only for protected or positive (stop staircase, armed orders, delegated, gains, passed checks); red only for loss or failure (negative PnL, failed checks and simulations, errors).
+- Phone width: chart, ticket and orders come first; tables scroll sideways.
+
+## Start screen
+- "Replay the recorded tape" card. While the server lists `demo_engine` as a stub it says the replay streams marks only.
+- "Watch a public trader" lists sample traders; Watch opens one. Placeholder rows carry a "placeholder" chip.
+- Paste `abc` and press Open: "That isn't a Solana address". (failure)
+- `/?api=https://example.com`: the footer says the `?api` was ignored. (failure)
+
+## Trader view
+- Chart: mark line, our stop as a green staircase, native stops dashed grey (or named below the chart when far away).
+- Positions: "no mark" where Phoenix has no mark; native stops named stop loss, take profit, trigger below or trigger above.
+- Ticket: switch between the kinds; the preview sentence quotes the live mark. Trail 0 or 6000: "Trail must be 1 to 5,000 bps". (failure) Arm: the order shows `armed`; Cancel turns it `cancelled`.
+- Transactions: a failed simulation shows its whole error, wrapped. (failure)
+- Builder fees: "What would a close pay?" 10000 USDC of SOL shows Phoenix's fee and the builder's 5 bps of the rest; without the fees route it says "the server returned no estimate". (failure)
+
+## Replay
+- "Play the replay": marks stream for SOL and BTC. Once the runtime drives it, an "About this replay" box says how the tape was rebased onto today's marks.
+
+## Wallet
+- With a Solana wallet unlocked, "Connect wallet" appears top right (with the wallet's icon, never its name); your traders list (takes a few seconds on public RPC).
+- On a trader you own: "Delegate the app key" shows the Review: instructions, server checks, the page's own decode of the bytes, lamports out, simulation. Sign shows only if every check passes. If any fails: "Signing is not offered". (failure)
+
+## Presets, breakeven and auto-protect
+- Ticket: a "Presets" row from `/api/templates` (Protect my gains, Weekend mode, Breakeven after +2%, Trailing stop 1%, Cap my loss at $100). Each fills the kind and values; hover shows the description.
+- Auto-protect hides the Position field (it covers the account); the sentence names the markets held now and says positions opened later are covered. "Cover: held now" limits it to those markets.
+- Breakeven: the sentence quotes entry and the trigger price, and says so if the mark is already past it. Trigger 0: "The trigger must be over 0 and under 100%". (failure)
+
+## Alerts
+- Trader view, "Alerts" panel: "Notify me in this browser" asks for permission; "Send a test alert" then shows a system notification "Test alert".
+- Arm a trailing stop and cancel it: two notifications, "SOL trailing stop armed" and "SOL trailing stop cancelled".
+- Webhook: paste a https://webhook.site URL and Save: "0 delivered, 0 failed, 0 dropped". "Send a test alert": toast "Test alert delivered to the webhook: HTTP 200", webhook.site gets the JSON, the count goes to 1. Remove clears it.
+- Failure: Save `http://example.com/x`: "webhook_url must be https, not http". Block notifications for the site in the browser: the panel says they're blocked.
+
+## Scale out
+- Ticket "Scale out": up to four levels of price and %. The sentence lists them in the order they'd fill, says each becomes a native take-profit leg with a reduce-only close for what the keeper leaves, and names any level the mark has already passed.
+- Failures: no level filled, two levels at one price, or more than 100% in total each show their own message and disable Arm; anything the server still refuses shows its text.
+

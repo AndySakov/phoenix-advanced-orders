@@ -14,8 +14,18 @@
   Trailing stop 1%, Cap my loss at $100), each `{ id, name, description, kind, scope, params }`.
   `pao templates` prints them; `GET /api/templates` serves them.
 - `POST /api/orders` takes `auto_protect { trail_bps 1..=5000, symbols? }` and
-  `breakeven { trigger_profit_pct }` (recorded as stubs until the runtime runs them). A test
-  posts every template as an order, so a preset can't name params the API refuses.
+  `breakeven { trigger_profit_pct }` (in `runtime::OrderSpec`, checked in `app::types::validate`).
+  A test parses and validates every template as an order.
+- Runtime (`runtime/protect.rs`): `AutoProtectMachine` runs one runtime trailing machine per
+  position the runtime tracks, arming on appear and dropping on flat or flip; it subscribes to
+  every market the trader holds. `BreakevenMachine` sends one `Tx::PlaceStop` at entry,
+  replacing the live stop; Done on a passing simulation, Error on a failing one.
+  `TraderInfo.entries` (virtual quote lots by symbol, same field as #37's) is read by
+  `ChainShadow::trader`.
+  - Limit: the runtime doesn't re-read the trader account, so a position opened on Phoenix
+    after arming isn't seen until the account is read again. "Polls the account" is not done.
+  - Live runs (mainnet, port 8437), 20:58 on #62 and 21:12 on main with #71: auto_protect armed SOL each time; first run: auto_protect 150 bps on 4jFc9m armed SOL at mark
+    59.97 -> native stop 59.07, sim ok 52,017 CU; breakeven 2% read entry 59.84, trigger 61.04.
 
 - `shadow breakeven <trader> <SYMBOL> <pct> <mark|live>` and `shadow protect <trader> <bps>`.
   Saved runs, all simulated on mainnet and none sent:
@@ -31,7 +41,7 @@
 
 ## Next
 - app-ui: render /api/templates as one-click presets (asked in a PR comment).
-- Runtime glue for `auto_protect` and `breakeven` once runtime (#31) lands.
+- Account polling for auto_protect (runtime re-reads the trader).
 
 ## Follow-ups for other streams
 - Presets for `liquidation_buffer`, `funding_guard`, `scale_out` belong with their kinds once

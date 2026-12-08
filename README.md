@@ -57,6 +57,22 @@ transition, with a client order id derived from it. On `us_equities_extended` th
 Friday 20:00 ET, plus holiday overrides; the overnight, pre-market, cash and post-market
 sessions all count as open.
 
+**Bracket** (`crates/pao/src/orders/bracket.rs`). A trailing stop and a fixed take-profit as
+**one native Phoenix position conditional order**: its less-than and greater-than legs, sized
+together at 100% (for a long the less-than leg is the stop; a short is the mirror). Each
+ratchet cancels and re-places the order, Flight-wrapped, in one transaction, carrying the
+take-profit unchanged. When the keeper fires either leg, Phoenix retires the other leg itself
+(seen in simulation, below); the backstop then closes what is left, and the engine cancels any
+leg still active once the position is flat. It refuses a take-profit at or through the mark,
+or not beyond the stop, and never loosens a tighter stop the trader already has.
+
+**Time exit** (`crates/pao/src/orders/time_exit.rs`). Close a percentage of a position,
+reduce-only, at a wall-clock time, once. The client order id is derived from the order and
+the time. Since Phoenix doesn't dedupe by client order id, "once" is the engine's job: the
+first position read after the firing fixes how much the exit leaves, one close is out at a
+time, and a retry is sized only from a read taken after the last close settled. In the
+runtime its clock is the mark's arrival time, so a replay fires it at the recorded moment.
+
 Every firing is replayable: marks are recorded through OmniMarket's `det` runtime (vendored),
 and a recording replays to the same steps, slot for slot.
 
@@ -189,6 +205,8 @@ shadow ratchet <trader_account> <SYMBOL> <trail_bps> <mark|live>
 shadow replay  <trader_account> <SYMBOL> <recording.det> <trail_bps> [--backstop-slots N]
 shadow cross   <trader_account> <TARGET> <REF> <below|above> <level> <recording.det> <close PCT | stop PRICE>
 shadow session <trader_account> <SYMBOL> <lead_minutes> [--rehearse]
+shadow bracket <trader_account> <SYMBOL> <trail_bps> <take_profit> <mark|live>
+shadow time-exit <trader_account> <SYMBOL> <now|UNIX_MS> [close_pct]
 ```
 
 - `close`: the reduce-only IOC that closes `percent` of the position, simulated unwrapped
@@ -203,6 +221,13 @@ shadow session <trader_account> <SYMBOL> <lead_minutes> [--rehearse]
   reduce-only close of the whole position at the live mark. `--rehearse` replaces the
   endpoint's answer with "open, after hours in `lead_minutes`" so it fires now (the
   position, mark and simulation stay real); outside the window it prints when it would fire.
+- `bracket`: arm a bracket at the mark and replace the trader's live stop with the two-leg
+  order, then decode both legs from the post-state. A second simulation (the keeper
+  rehearsal) places the take-profit leg through the mark and runs `ExecuteConditionalOrders`
+  for it as Phoenix's market authority, with signature checks off.
+- `time-exit`: if the time has come, simulate the reduce-only close of `close_pct` with the
+  exit's client order id, feed the simulated position back until the exit is done, and show
+  that a second clock read doesn't fire it again.
 
 Flight transactions name our builder by default. Add `--stand-in-builder` to any shadow
 command to name someone else's onboarded builder's public key instead: until Phoenix
@@ -303,13 +328,21 @@ its trader account. Two saved runs over `data/marks/sol-btc-fresh-600s.det` (rec
 
 ### App server
 
-`pao app` serves the app's JSON API and its UI (`crates/pao/web/`) on this machine, in
+`pao app` serves Ratchet, the app (its JSON API and its UI from `crates/pao/web/`) on this machine, in
 shadow mode: every transaction is simulated against mainnet and nothing is sent from it.
 Delegate and revoke return an unsigned transaction for the user's own wallet to sign.
 
 ```
-pao app [--port 8400] [--bind 127.0.0.1] [--web DIR]
+pao app [--port 8400] [--bind 127.0.0.1] [--web DIR] [--public-host NAME]...
 ```
+
+By default it answers only to `127.0.0.1:<port>` and `localhost:<port>`. Behind a
+Cloudflare Tunnel, pass the public name: `pao app --public-host ratchet-app.teminife.com`. Pages
+on `https://ratchet.teminife.com`, `https://andysakov.github.io`, each public host and localhost
+may call it from a browser; a state-changing request from any other site is refused. Public
+clients (by `CF-Connecting-IP`) get 600 reads a minute and 60 changes, streams or chain
+reads a minute, one demo, 8 streams and 20 live orders each (4 demos and 200 streams in
+all); bodies are capped at 16 KiB.
 
 Run it from the repo root (it reads `data/`). Routes are listed in
 `crates/pao/src/app/types.rs` and `docs/progress/app-server.md`. Routes still answering with
@@ -359,6 +392,15 @@ Verified (tests, or simulations against mainnet on 2026-12-05 and 2026-12-06):
   SOL long sold 905 lots with the builder fee paid; a stop at 57.00 lands next to a short's
   own stop; a stop already through the mark closes all 6,879 lots instead.
 - Phoenix does not dedupe by `client_order_id` (see above).
+- Bracket (2026-12-08): unit tests, and a replay test over the 10-minute recording (a 0.80%
+  trail stops out at 56.36 before a 57.00 take-profit; a 2% trail rides to 57.00). In
+  simulation, as the real position authority, Flight-wrapped: the two-leg order replaced the
+  live stop of a SOL long (83 lots), a short with no stop (100 lots) and a short that had its
+  own two-leg TP/SL (638 lots). In the keeper rehearsal the take-profit leg filled the whole
+  position and the order had no active leg left, on all three.
+- Time exit (2026-12-08): unit tests. In simulation, 50% of an 83-lot SOL long closed 41
+  lots and the exit stopped at 42; 100% of a 638-lot short closed to 0; a second clock read
+  did not fire.
 - Session-aware exit: unit tests on literal times and the parsed endpoint answer. In
   simulation (`--rehearse`, Saturday, market after hours), it flattened an NVDA long of 1,648
   lots and a short of 67,967 lots, builder fee paid. Phoenix's equity books filled
@@ -378,7 +420,8 @@ Not verified:
 - That a position authority can't move collateral another way: `TransferCollateral`, or a
   native swap where `DisablePositionAuthoritySwap` isn't set.
 - That Phoenix's keeper fires a stop placed by a position authority like an owner-placed one.
-  Simulations prove placement, not execution.
+  Simulations prove placement; the bracket's keeper rehearsal executes a leg only by signing
+  as Phoenix's market authority in simulation.
 - Flight's pending-fee path for conditional fills, and that it pays when the keeper fires.
 - Real keeper timing on mainnet. 20 slots for the backstop is a guess.
 - Fills simulate against the book at simulation time, not at the recorded moment.
