@@ -577,7 +577,8 @@ function ticket(V, { onArmed, isReplay }) {
   const wrap = h("form.ticket", { novalidate: true });
   if (!t) { wrap.append(h("p.muted", "Waiting for the trader account...")); return wrap; }
   const positions = t.positions;
-  const kinds = Object.keys(KIND_LABEL);
+  // The server learns breakeven and auto_protect in the same change that serves /api/templates.
+  const kinds = Object.keys(KIND_LABEL).filter((k) => !["breakeven", "auto_protect"].includes(k) || V.templates?.length || V.kind === k);
   const pos = () => positions.find((p) => p.symbol === V.ticketSymbol) || positions[0];
   if (!V.ticketSymbol || !positions.some((p) => p.symbol === V.ticketSymbol)) V.ticketSymbol = positions[0]?.symbol;
   const mark = (s) => V.marks[s] ?? positions.find((p) => p.symbol === s)?.mark;
