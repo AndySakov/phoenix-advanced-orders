@@ -524,6 +524,130 @@ async fn mainnet_demo_simulates_against_the_live_account() {
     }
 }
 
+/// A SOL short of 482 on the demo tape (SOL 61.87 down to 61.69) with a two-level ladder:
+/// half at 61.80, a quarter at 61.72. Each level fires once and closes its chunk of the 482.
+#[tokio::test]
+async fn a_scale_out_ladder_takes_each_level_once_on_the_demo_tape() {
+    let mut fake = Fake::new(true);
+    fake.info.positions.insert("SOL".into(), -482);
+    let (tx, mut rx) = broadcast::channel(1 << 16);
+    let shadow = Rc::new(fake);
+    let mut world = World::new(
+        shadow.clone(),
+        metadata(),
+        Publisher {
+            tx,
+            session: Some("demo-1".into()),
+            views: None,
+        },
+        "o",
+    );
+    let order: NewOrder = serde_json::from_str(&format!(
+        r#"{{"trader":"{DEMO_TRADER}","symbol":"SOL","kind":"scale_out","params":{{"levels":[{{"price":61.72,"pct":25}},{{"price":61.80,"pct":50}}]}}}}"#
+    ))
+    .unwrap();
+    world.add(order, 0).await.unwrap();
+    for (arrived, tick) in tape() {
+        world.on_tick(&tick, arrived).await;
+    }
+    let mut events = Vec::new();
+    while let Ok(p) = rx.try_recv() {
+        events.push(p);
+    }
+    let lines: Vec<String> = render(&events)
+        .into_iter()
+        .map(|l| match l.split_once(" · client order id") {
+            Some((head, _)) => head.to_string(),
+            None => l,
+        })
+        .collect();
+    for l in &lines {
+        println!("{l}");
+    }
+    let closes: Vec<u64> = shadow
+        .sims
+        .borrow()
+        .iter()
+        .map(|t| match t {
+            Tx::Close {
+                base_lots, side, ..
+            } => {
+                assert_eq!(*side, PositionSide::Short);
+                *base_lots
+            }
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(closes, [241, 120]);
+    assert_eq!(
+        lines.first().unwrap(),
+        "o1 order Armed: take profit on the SOL short of 482 lots: 241 lots at 61.8, 120 lots at 61.72"
+    );
+    assert_eq!(
+        lines.last().unwrap(),
+        "o1 order Done: done: every level taken; 121 SOL lots left"
+    );
+    assert_eq!(lines.iter().filter(|l| l.contains("step fired")).count(), 2);
+}
+
+#[tokio::test]
+async fn a_scale_out_over_a_hundred_percent_is_refused_at_arming() {
+    let (tx, _rx) = broadcast::channel(16);
+    let mut world = World::new(
+        Rc::new(Fake::new(true)),
+        metadata(),
+        Publisher {
+            tx,
+            session: None,
+            views: None,
+        },
+        "o",
+    );
+    let order: NewOrder = serde_json::from_str(&format!(
+        r#"{{"trader":"{DEMO_TRADER}","symbol":"SOL","kind":"scale_out","params":{{"levels":[{{"price":62.0,"pct":60}},{{"price":63.0,"pct":50}}]}}}}"#
+    ))
+    .unwrap();
+    assert_eq!(
+        world.add(order, 0).await.unwrap_err(),
+        "scale-out refused: OverHundred"
+    );
+}
+
+#[tokio::test]
+async fn a_demo_stops_the_backstop_after_three_closes_that_leave_the_position_open() {
+    let (events, sims) = run_world(Fake::new(false), Some(world::DEMO_BACKSTOP_TRIES)).await;
+    // The ratchet, three cross closes, three backstop closes.
+    assert_eq!(sims.len(), 7);
+    let lines = render(&events);
+    assert_eq!(
+        lines.last().unwrap(),
+        "o1 order Error: the backstop closed 3 times and the position is still 482 lots: this demo stops retrying here (a live order keeps retrying every 20 slots)"
+    );
+}
+
+#[test]
+fn rebasing_moves_the_recorded_marks_onto_todays_prices() {
+    let today = BTreeMap::from([("SOL".to_string(), 59.02), ("BTC".to_string(), 46_382.0)]);
+    let (rebased, factors) = world::rebase(&tape(), &today, metadata());
+    assert_eq!(factors.keys().collect::<Vec<_>>(), ["BTC", "SOL"]);
+    let sol: Vec<f64> = rebased
+        .iter()
+        .filter(|(_, t)| t.symbol == "SOL")
+        .map(|(_, t)| t.mark_price)
+        .collect();
+    assert_eq!(sol[0], 59.02);
+    // The recorded low, 61.69: 61.69 * 59.02 / 61.87 = 58.848..., the nearest tick 58.85.
+    assert_eq!(sol.iter().copied().fold(f64::MAX, f64::min), 58.85);
+    assert_eq!(rebased.len(), tape().len());
+    assert_eq!(
+        world::source_note(&tape(), &factors, metadata()),
+        "replaying the marks recorded on 2026-12-06 (data/marks/sol-btc-fresh-600s.det), each market's moves rebased onto its mark now: BTC 46179 → 46382 (×1.0044), SOL 61.87 → 59.02 (×0.9539). Simulations run against today's accounts and book. Shadow mode: nothing is sent"
+    );
+    let (same, none) = world::rebase(&tape(), &BTreeMap::new(), metadata());
+    assert!(none.is_empty());
+    assert_eq!(same, tape());
+}
+
 /// The demo trader's 482-lot SOL long with an entry of 62.00 (virtual quote lots
 /// -482 * 6,200 ticks * 100), and a guard at 1 USDC: it trips at the first SOL mark at or
 /// under 61.79. The tape goes from above that straight to 61.78 at slot 478301813, where
@@ -652,39 +776,4 @@ async fn mainnet_guard_trips_and_closes_a_real_position() {
             break;
         }
     }
-}
-
-#[tokio::test]
-async fn a_demo_stops_the_backstop_after_three_closes_that_leave_the_position_open() {
-    let (events, sims) = run_world(Fake::new(false), Some(world::DEMO_BACKSTOP_TRIES)).await;
-    // The ratchet, three cross closes, three backstop closes.
-    assert_eq!(sims.len(), 7);
-    let lines = render(&events);
-    assert_eq!(
-        lines.last().unwrap(),
-        "o1 order Error: the backstop closed 3 times and the position is still 482 lots: this demo stops retrying here (a live order keeps retrying every 20 slots)"
-    );
-}
-
-#[test]
-fn rebasing_moves_the_recorded_marks_onto_todays_prices() {
-    let today = BTreeMap::from([("SOL".to_string(), 59.02), ("BTC".to_string(), 46_382.0)]);
-    let (rebased, factors) = world::rebase(&tape(), &today, metadata());
-    assert_eq!(factors.keys().collect::<Vec<_>>(), ["BTC", "SOL"]);
-    let sol: Vec<f64> = rebased
-        .iter()
-        .filter(|(_, t)| t.symbol == "SOL")
-        .map(|(_, t)| t.mark_price)
-        .collect();
-    assert_eq!(sol[0], 59.02);
-    // The recorded low, 61.69: 61.69 * 59.02 / 61.87 = 58.848..., the nearest tick 58.85.
-    assert_eq!(sol.iter().copied().fold(f64::MAX, f64::min), 58.85);
-    assert_eq!(rebased.len(), tape().len());
-    assert_eq!(
-        world::source_note(&tape(), &factors, metadata()),
-        "replaying the marks recorded on 2026-12-06 (data/marks/sol-btc-fresh-600s.det), each market's moves rebased onto its mark now: BTC 46179 → 46382 (×1.0044), SOL 61.87 → 59.02 (×0.9539). Simulations run against today's accounts and book. Shadow mode: nothing is sent"
-    );
-    let (same, none) = world::rebase(&tape(), &BTreeMap::new(), metadata());
-    assert!(none.is_empty());
-    assert_eq!(same, tape());
 }
