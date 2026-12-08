@@ -18,7 +18,7 @@ Static UI in `crates/pao/web/` (index.html, app.css, app.js, api.js, wallet.js, 
 - Stub data from the server (`stub: true`, `health.stubs`) is labeled "placeholder" in the UI.
 
 ## Open
-- Where app.ratchet.teminife.com gets its API: same origin if `pao app` is hosted there, else `?api=http://127.0.0.1:8400` to a local server (allowed). The server's CORS must then allow that origin.
+- The public app is https://ratchet-app.teminife.com, a tunnel to `pao app`, so the page and API share an origin. `?api=` stays for pointing a page at a local server.
 
 ## Status (21:30 EAT)
 - Merged: #28 (the app), #39, #41, #44, #53 (near-black palette, Inter Tight, Inter, JetBrains Mono), #59 (one "Simulation" chip replaces every shadow-mode callout), #65 (Alerts panel: browser notifications, webhook with the #63 token), #74 (scale-out ticket), #75 ("Connect wallet", no wallet brand names), #70 (presets from `/api/templates`, breakeven and auto-protect, shown once the server serves presets; descriptor "Smart orders for Phoenix").
