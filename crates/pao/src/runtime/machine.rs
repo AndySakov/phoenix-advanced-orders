@@ -181,6 +181,9 @@ pub(crate) fn build(
                 ),
             }))
         }
+        OrderSpec::ScaleOut { levels } => {
+            super::scale_out::build(levels, symbol, market.asset_id, lots, order_id)
+        }
         OrderSpec::Bracket { .. }
         | OrderSpec::TimeExit { .. }
         | OrderSpec::DrawdownGuard { .. } => {

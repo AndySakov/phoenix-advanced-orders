@@ -510,3 +510,92 @@ async fn mainnet_demo_simulates_against_the_live_account() {
         }
     }
 }
+
+/// A SOL short of 482 on the demo tape (SOL 61.87 down to 61.69) with a two-level ladder:
+/// half at 61.80, a quarter at 61.72. Each level fires once and closes its chunk of the 482.
+#[tokio::test]
+async fn a_scale_out_ladder_takes_each_level_once_on_the_demo_tape() {
+    let mut fake = Fake::new(true);
+    fake.info.positions.insert("SOL".into(), -482);
+    let (tx, mut rx) = broadcast::channel(1 << 16);
+    let shadow = Rc::new(fake);
+    let mut world = World::new(
+        shadow.clone(),
+        metadata(),
+        Publisher {
+            tx,
+            session: Some("demo-1".into()),
+            views: None,
+        },
+        "o",
+    );
+    let order: NewOrder = serde_json::from_str(&format!(
+        r#"{{"trader":"{DEMO_TRADER}","symbol":"SOL","kind":"scale_out","params":{{"levels":[{{"price":61.72,"pct":25}},{{"price":61.80,"pct":50}}]}}}}"#
+    ))
+    .unwrap();
+    world.add(order, 0).await.unwrap();
+    for (arrived, tick) in tape() {
+        world.on_tick(&tick, arrived).await;
+    }
+    let mut events = Vec::new();
+    while let Ok(p) = rx.try_recv() {
+        events.push(p);
+    }
+    let lines: Vec<String> = render(&events)
+        .into_iter()
+        .map(|l| match l.split_once(" · client order id") {
+            Some((head, _)) => head.to_string(),
+            None => l,
+        })
+        .collect();
+    for l in &lines {
+        println!("{l}");
+    }
+    let closes: Vec<u64> = shadow
+        .sims
+        .borrow()
+        .iter()
+        .map(|t| match t {
+            Tx::Close {
+                base_lots, side, ..
+            } => {
+                assert_eq!(*side, PositionSide::Short);
+                *base_lots
+            }
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(closes, [241, 120]);
+    assert_eq!(
+        lines.first().unwrap(),
+        "o1 order Armed: take profit on the SOL short of 482 lots: 241 lots at 61.8, 120 lots at 61.72"
+    );
+    assert_eq!(
+        lines.last().unwrap(),
+        "o1 order Done: done: every level taken; 121 SOL lots left"
+    );
+    assert_eq!(lines.iter().filter(|l| l.contains("step fired")).count(), 2);
+}
+
+#[tokio::test]
+async fn a_scale_out_over_a_hundred_percent_is_refused_at_arming() {
+    let (tx, _rx) = broadcast::channel(16);
+    let mut world = World::new(
+        Rc::new(Fake::new(true)),
+        metadata(),
+        Publisher {
+            tx,
+            session: None,
+            views: None,
+        },
+        "o",
+    );
+    let order: NewOrder = serde_json::from_str(&format!(
+        r#"{{"trader":"{DEMO_TRADER}","symbol":"SOL","kind":"scale_out","params":{{"levels":[{{"price":62.0,"pct":60}},{{"price":63.0,"pct":50}}]}}}}"#
+    ))
+    .unwrap();
+    assert_eq!(
+        world.add(order, 0).await.unwrap_err(),
+        "scale-out refused: OverHundred"
+    );
+}
