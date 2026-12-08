@@ -1,0 +1,590 @@
+//! A Phoenix trader account as the app shows it: positions with size, mark, entry and
+//! unrealized PnL, the native conditional stops on them, who may trade it, and collateral.
+//! Read-only: every value comes from account data or Phoenix's public mark endpoint.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as B64;
+use phoenix_rise::accounts::conditional_orders::ConditionalOrders;
+use phoenix_rise::accounts::trader::{Trader, TraderHeader};
+use phoenix_rise::api::{PhoenixHttpClient, PhoenixMetadata};
+use phoenix_rise::ix::prelude::{get_conditional_orders_address, get_trader_address};
+use phoenix_rise::math::quantities::{BaseLots, QuoteLots, SignedQuoteLots, Ticks};
+use serde::Serialize;
+use serde_json::json;
+use solana_pubkey::Pubkey;
+
+use crate::rpc::SolanaRpc;
+
+pub const PHOENIX_API: &str = "https://perp-api.phoenix.trade";
+const PHOENIX: &str = "EtrnLzgbS7nMMy5fbD42kXiUzGg8XQzJ972Xtk1cjWih";
+const TRADER_DISCRIMINANT: [u8; 8] = [0x29, 0x61, 0x49, 0x69, 0x6e, 0xd6, 0x70, 0x09];
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct TraderView {
+    #[serde(serialize_with = "base58")]
+    pub trader: Pubkey,
+    #[serde(serialize_with = "base58")]
+    pub owner: Pubkey,
+    pub pda_index: u8,
+    pub subaccount: u8,
+    #[serde(serialize_with = "base58")]
+    pub position_authority: Pubkey,
+    /// The position authority is the app's key. `false` when no app key was given.
+    pub delegated_to_app: bool,
+    /// `DisablePositionAuthoritySwap`: the position authority can't swap the collateral.
+    pub swap_disabled: bool,
+    /// The account's quote collateral (USDC), before unrealized PnL.
+    pub collateral_usdc: f64,
+    pub positions: Vec<PositionView>,
+    pub stops: Vec<StopView>,
+    /// Asset ids with a position on markets this build doesn't know (no symbol or lot size).
+    pub unknown_assets: Vec<u64>,
+    pub slot: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct PositionView {
+    pub symbol: String,
+    pub side: Side,
+    pub base_lots: i64,
+    /// Base units, unsigned.
+    pub size: f64,
+    /// Phoenix's mark price; `None` when the mark endpoint didn't answer.
+    pub mark: Option<f64>,
+    /// Phoenix's effective entry price: the virtual quote position over the base position.
+    pub entry_price: Option<f64>,
+    /// `base * mark + virtual quote`, Phoenix's own formula, in USDC. Unsettled funding is
+    /// not included.
+    pub unrealized_pnl_usdc: Option<f64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Side {
+    Long,
+    Short,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct StopView {
+    pub symbol: String,
+    /// The order's index in the trader's conditional-orders account.
+    pub conditional_id: u8,
+    pub trigger_price: f64,
+    pub kind: StopKind,
+}
+
+/// A leg that closes at a worse price than the mark is a stop loss, a better one a take
+/// profit. With no position on the market, only the direction is known.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopKind {
+    StopLoss,
+    TakeProfit,
+    TriggerBelow,
+    TriggerAbove,
+}
+
+fn base58<S: serde::Serializer>(key: &Pubkey, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_str(&key.to_string())
+}
+
+/// Decodes a trader account (and its conditional-orders account, if it has one) into a
+/// [`TraderView`]. `marks` are prices by symbol; a missing mark leaves mark and PnL `None`.
+pub fn trader_view(
+    trader: Pubkey,
+    trader_data: &[u8],
+    conditional_orders_data: Option<&[u8]>,
+    metadata: &PhoenixMetadata,
+    marks: &BTreeMap<String, f64>,
+    app_key: Option<Pubkey>,
+    slot: u64,
+) -> anyhow::Result<TraderView> {
+    let t = Trader::try_from_account_bytes(trader_data)?;
+    let h = t.header();
+    let symbols: BTreeMap<u64, &str> = metadata
+        .exchange()
+        .markets
+        .values()
+        .map(|m| (u64::from(m.asset_id), m.symbol.as_str()))
+        .collect();
+    let mut positions = Vec::new();
+    let mut unknown_assets = Vec::new();
+    let mut sides = BTreeMap::new();
+    for (asset_id, p) in t.positions() {
+        let p = p.to_position();
+        let base = p.base_lot_position.as_inner();
+        if base == 0 {
+            continue;
+        }
+        let Some((symbol, calc)) = symbols
+            .get(&asset_id)
+            .and_then(|s| Some((*s, metadata.get_market_calculator(s)?)))
+        else {
+            unknown_assets.push(asset_id);
+            continue;
+        };
+        let side = if base > 0 { Side::Long } else { Side::Short };
+        sides.insert(asset_id, side);
+        let lots = BaseLots::new(base.unsigned_abs());
+        let vq = p.virtual_quote_lot_position.as_inner();
+        let size = calc.base_lots_to_units(lots);
+        let mark = marks.get(symbol).copied();
+        positions.push(PositionView {
+            symbol: symbol.to_string(),
+            side,
+            base_lots: base,
+            size,
+            mark,
+            entry_price: (vq != 0)
+                .then(|| calc.price_from_lots(lots, QuoteLots::new(vq.unsigned_abs()))),
+            unrealized_pnl_usdc: mark.map(|m| {
+                let signed_size = if base > 0 { size } else { -size };
+                signed_size * m + calc.signed_quote_lots_to_usd(SignedQuoteLots::new(vq))
+            }),
+        });
+    }
+    let mut stops = Vec::new();
+    if let Some(data) = conditional_orders_data {
+        let orders = ConditionalOrders::try_from_account_bytes(data)?;
+        for (i, o) in orders.iter().enumerate() {
+            let Ok(o) = o else { continue };
+            let asset_id = u64::from(o.asset_id());
+            let (Some(symbol), Ok(conditional_id)) = (symbols.get(&asset_id), u8::try_from(i))
+            else {
+                continue;
+            };
+            let Some(calc) = metadata.get_market_calculator(symbol) else {
+                continue;
+            };
+            for (leg, below) in [
+                (o.less_trigger_order(), true),
+                (o.greater_trigger_order(), false),
+            ] {
+                if !leg.is_active() {
+                    continue;
+                }
+                let kind = match (sides.get(&asset_id), below) {
+                    (Some(Side::Long), true) | (Some(Side::Short), false) => StopKind::StopLoss,
+                    (Some(_), _) => StopKind::TakeProfit,
+                    (None, true) => StopKind::TriggerBelow,
+                    (None, false) => StopKind::TriggerAbove,
+                };
+                stops.push(StopView {
+                    symbol: symbol.to_string(),
+                    conditional_id,
+                    trigger_price: calc.ticks_to_price(Ticks::new(leg.trigger_price().as_inner())),
+                    kind,
+                });
+            }
+        }
+    }
+    let position_authority = Pubkey::new_from_array(*h.position_authority());
+    Ok(TraderView {
+        trader,
+        owner: Pubkey::new_from_array(*h.authority()),
+        pda_index: h.trader_pda_index,
+        subaccount: h.trader_subaccount_index,
+        position_authority,
+        delegated_to_app: app_key == Some(position_authority),
+        swap_disabled: h
+            .trader_preference_flags()
+            .disable_position_authority_swap(),
+        collateral_usdc: h.trader_state.quote_lot_collateral.as_inner() as f64 / 1e6,
+        positions,
+        stops,
+        unknown_assets,
+        slot,
+    })
+}
+
+/// Phoenix's current mark for each symbol; symbols whose mark couldn't be read are left out.
+pub async fn marks(symbols: &BTreeSet<String>) -> BTreeMap<String, f64> {
+    let Ok(http) = PhoenixHttpClient::new_public(PHOENIX_API) else {
+        return BTreeMap::new();
+    };
+    let mut out = BTreeMap::new();
+    for s in symbols {
+        if let Ok(Some(p)) = http.markets().get_mark_price(s).await.map(|r| r.mark_price) {
+            out.insert(s.clone(), p.price);
+        }
+    }
+    out
+}
+
+/// Reads one trader account, its conditional orders and the marks of its markets.
+pub async fn read_trader(
+    rpc: &SolanaRpc,
+    metadata: &PhoenixMetadata,
+    trader: Pubkey,
+    app_key: Option<Pubkey>,
+) -> anyhow::Result<TraderView> {
+    let mut views = read_traders(rpc, metadata, &[trader], app_key).await?;
+    views
+        .pop()
+        .ok_or_else(|| anyhow::anyhow!("no Phoenix trader account at {trader}"))
+}
+
+/// Every trader account `owner` holds, in (pda_index, subaccount) order.
+pub async fn read_wallet(
+    rpc: &SolanaRpc,
+    metadata: &PhoenixMetadata,
+    owner: Pubkey,
+    app_key: Option<Pubkey>,
+) -> anyhow::Result<Vec<TraderView>> {
+    let traders = wallet_traders(rpc, owner).await?;
+    let mut views = read_traders(rpc, metadata, &traders, app_key).await?;
+    views.sort_by_key(|v| (v.pda_index, v.subaccount));
+    Ok(views)
+}
+
+/// The trader accounts whose authority is `owner`, each checked to be the PDA Phoenix derives
+/// from (owner, pda_index, subaccount).
+async fn wallet_traders(rpc: &SolanaRpc, owner: Pubkey) -> anyhow::Result<Vec<Pubkey>> {
+    let header_len = std::mem::size_of::<TraderHeader>();
+    let found = rpc
+        .call(
+            "getProgramAccounts",
+            json!([PHOENIX, {
+                "encoding": "base64",
+                "dataSlice": {"offset": 0, "length": header_len},
+                "filters": [
+                    {"memcmp": {"offset": 0, "bytes": bs58::encode(TRADER_DISCRIMINANT).into_string()}},
+                    {"memcmp": {"offset": std::mem::offset_of!(TraderHeader, authority), "bytes": owner.to_string()}},
+                ],
+            }]),
+        )
+        .await?;
+    let mut traders = Vec::new();
+    for a in found.as_array().into_iter().flatten() {
+        let key: Pubkey = a["pubkey"].as_str().unwrap_or_default().parse()?;
+        let data = B64.decode(a["account"]["data"][0].as_str().unwrap_or_default())?;
+        let Ok(h) = TraderHeader::try_read_from_account_bytes(&data) else {
+            continue;
+        };
+        if get_trader_address(&owner, h.trader_pda_index, h.trader_subaccount_index) == key {
+            traders.push(key);
+        }
+    }
+    Ok(traders)
+}
+
+/// Reads trader accounts and their conditional-orders accounts in one `getMultipleAccounts`
+/// per 50 traders. Accounts that don't exist or aren't Phoenix's are left out.
+async fn read_traders(
+    rpc: &SolanaRpc,
+    metadata: &PhoenixMetadata,
+    traders: &[Pubkey],
+    app_key: Option<Pubkey>,
+) -> anyhow::Result<Vec<TraderView>> {
+    let mut raw = Vec::new();
+    for chunk in traders.chunks(50) {
+        let mut keys = Vec::new();
+        for t in chunk {
+            keys.push(t.to_string());
+            keys.push(get_conditional_orders_address(t)?.to_string());
+        }
+        let r = rpc
+            .call(
+                "getMultipleAccounts",
+                json!([keys, {"encoding": "base64", "commitment": "confirmed"}]),
+            )
+            .await?;
+        let slot = r["context"]["slot"].as_u64().unwrap_or(0);
+        let values = r["value"].as_array().cloned().unwrap_or_default();
+        for (t, pair) in chunk.iter().zip(values.chunks(2)) {
+            let data = |v: &serde_json::Value| -> anyhow::Result<Option<Vec<u8>>> {
+                if v["owner"] != PHOENIX {
+                    return Ok(None);
+                }
+                v["data"][0]
+                    .as_str()
+                    .map(|d| B64.decode(d).map_err(Into::into))
+                    .transpose()
+            };
+            let Some(trader_data) = data(&pair[0])? else {
+                continue;
+            };
+            let co = pair.get(1).map(data).transpose()?.flatten();
+            raw.push((*t, trader_data, co, slot));
+        }
+    }
+    let mut symbols = BTreeSet::new();
+    for (t, data, co, slot) in &raw {
+        let view = trader_view(
+            *t,
+            data,
+            co.as_deref(),
+            metadata,
+            &BTreeMap::new(),
+            None,
+            *slot,
+        )?;
+        symbols.extend(view.positions.into_iter().map(|p| p.symbol));
+    }
+    let marks = marks(&symbols).await;
+    raw.iter()
+        .map(|(t, data, co, slot)| {
+            trader_view(*t, data, co.as_deref(), metadata, &marks, app_key, *slot)
+        })
+        .collect()
+}
+
+/// Saves a trader account and its conditional-orders account as base64 fixtures under `dir`,
+/// named `trader-<first 6>.b64` and `co-<first 6>.b64`.
+pub async fn save_fixture(rpc: &SolanaRpc, trader: Pubkey, dir: &str) -> anyhow::Result<()> {
+    let short: String = trader.to_string().chars().take(6).collect();
+    for (name, key) in [
+        ("trader", trader),
+        ("co", get_conditional_orders_address(&trader)?),
+    ] {
+        match crate::chain::account_data(rpc, key).await? {
+            Some(d) => {
+                let path = format!("{dir}/{name}-{short}.b64");
+                std::fs::write(&path, B64.encode(d))?;
+                eprintln!("saved {path}");
+            }
+            None => eprintln!("no {name} account at {key}"),
+        }
+    }
+    Ok(())
+}
+
+/// `pao account trader <TRADER>` | `pao account wallet <OWNER>` | `pao account save <TRADER> [dir]`:
+/// print the view as JSON, or save fixtures.
+pub async fn cli(args: &[String]) -> anyhow::Result<()> {
+    let rpc = SolanaRpc::from_env();
+    let metadata =
+        crate::executor::metadata_from_json(&std::fs::read("data/exchange/exchange.json")?)?;
+    let app_key = crate::delegate::delegate_pubkey(std::path::Path::new("keys")).ok();
+    let key = |i: usize| -> anyhow::Result<Pubkey> {
+        Ok(args
+            .get(i)
+            .ok_or_else(|| anyhow::anyhow!("missing address"))?
+            .parse()?)
+    };
+    match args.first().map(String::as_str) {
+        Some("trader") => {
+            let v = read_trader(&rpc, &metadata, key(1)?, app_key).await?;
+            println!("{}", serde_json::to_string_pretty(&v)?);
+        }
+        Some("wallet") => {
+            let v = read_wallet(&rpc, &metadata, key(1)?, app_key).await?;
+            println!("{}", serde_json::to_string_pretty(&v)?);
+        }
+        Some("save") => {
+            let dir = args.get(2).map(String::as_str).unwrap_or("data/accounts");
+            save_fixture(&rpc, key(1)?, dir).await?;
+        }
+        _ => anyhow::bail!(
+            "usage: pao account trader <TRADER> | pao account wallet <OWNER> | \
+             pao account save <TRADER> [dir]"
+        ),
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ROOT: &str = env!("CARGO_MANIFEST_DIR");
+
+    fn fixture(name: &str) -> Vec<u8> {
+        let text = std::fs::read_to_string(format!("{ROOT}/../../data/accounts/{name}.b64"))
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        B64.decode(text.trim()).unwrap()
+    }
+
+    fn metadata() -> PhoenixMetadata {
+        crate::executor::metadata_from_json(
+            &std::fs::read(format!("{ROOT}/../../data/exchange/exchange.json")).unwrap(),
+        )
+        .unwrap()
+    }
+
+    fn key(s: &str) -> Pubkey {
+        s.parse().unwrap()
+    }
+
+    const BUILDER_TRADER: &str = "27M9AcPRL32UngegXPuCDvW72m3dx43xRK42X4S9BpUh";
+    const TEMI: &str = "FcweyJuwZBfkPfvvwu7gGi2LzvebgJZKvCAKnDEWaUA8";
+    const PHOENIX_APP_KEY: &str = "2sXoHiAbH3NSw19YcF2U8tsSPayRMgSTqH4LGXK2qx4v";
+
+    fn builder(name: &str, app_key: Option<Pubkey>) -> TraderView {
+        trader_view(
+            key(BUILDER_TRADER),
+            &fixture(name),
+            None,
+            &metadata(),
+            &BTreeMap::new(),
+            app_key,
+            7,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn an_owner_held_account_is_not_delegated_and_has_swaps_disabled() {
+        let v = builder("builder-trader-27M9Ac-ours", Some(key(PHOENIX_APP_KEY)));
+        assert_eq!(v.owner, key(TEMI));
+        assert_eq!(v.position_authority, key(TEMI));
+        assert_eq!((v.pda_index, v.subaccount), (0, 0));
+        assert!(!v.delegated_to_app);
+        assert!(v.swap_disabled);
+        assert_eq!(v.collateral_usdc, 0.0);
+        assert!(v.positions.is_empty() && v.stops.is_empty());
+    }
+
+    #[test]
+    fn delegated_to_app_compares_the_position_authority_with_the_app_key() {
+        let name = "builder-trader-27M9Ac-ours-after-app-signin";
+        let v = builder(name, Some(key(PHOENIX_APP_KEY)));
+        assert_eq!(v.position_authority, key(PHOENIX_APP_KEY));
+        assert!(v.delegated_to_app);
+        assert!(!v.swap_disabled);
+        assert!(!builder(name, Some(key(TEMI))).delegated_to_app);
+        assert!(!builder(name, None).delegated_to_app);
+    }
+
+    #[test]
+    fn serializes_to_the_contracts_field_names() {
+        let v = builder("builder-trader-27M9Ac-ours", None);
+        let j = serde_json::to_value(&v).unwrap();
+        assert_eq!(
+            j,
+            json!({
+                "trader": BUILDER_TRADER,
+                "owner": TEMI,
+                "pda_index": 0,
+                "subaccount": 0,
+                "position_authority": TEMI,
+                "delegated_to_app": false,
+                "swap_disabled": true,
+                "collateral_usdc": 0.0,
+                "positions": [],
+                "stops": [],
+                "unknown_assets": [],
+                "slot": 7,
+            })
+        );
+    }
+
+    fn scouted(short: &str, full: &str, marks: &[(&str, f64)]) -> TraderView {
+        let marks = marks.iter().map(|(s, m)| (s.to_string(), *m)).collect();
+        trader_view(
+            key(full),
+            &fixture(&format!("trader-{short}")),
+            Some(&fixture(&format!("co-{short}"))),
+            &metadata(),
+            &marks,
+            None,
+            0,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_long_with_a_stop_loss() {
+        let v = scouted(
+            "4jFc9m",
+            "4jFc9mvciEyVPYmtRMkvt9x935i7K75uj55GwngHvMAF",
+            &[("SOL", 60.0)],
+        );
+        assert_eq!(v.owner, key("96GLv8FHdDH1UbkkqBwwqMi3j5duydiRZLr9WkmTPDEZ"));
+        assert_eq!(
+            v.position_authority,
+            key("GQXd1bi9cQzBogjPxXGfc1PMWEDfEBmhwRCoTSDHeW1d")
+        );
+        assert!(v.swap_disabled);
+        assert_eq!(v.collateral_usdc, 25.793414);
+        let [p] = v.positions.as_slice() else {
+            panic!("{:?}", v.positions)
+        };
+        assert_eq!(
+            (p.symbol.as_str(), p.side, p.base_lots),
+            ("SOL", Side::Long, 83)
+        );
+        assert_eq!(p.size, 0.83);
+        assert_eq!(p.mark, Some(60.0));
+        assert_eq!(p.entry_price.map(|e| (e * 100.0).round()), Some(5984.0));
+        // 0.83 * (60.00 - 59.84)
+        assert_eq!(
+            p.unrealized_pnl_usdc.map(|u| (u * 1e4).round()),
+            Some(1328.0)
+        );
+        assert_eq!(
+            v.stops,
+            [StopView {
+                symbol: "SOL".into(),
+                conditional_id: 1,
+                trigger_price: 35.44,
+                kind: StopKind::StopLoss,
+            }]
+        );
+    }
+
+    #[test]
+    fn a_short_with_both_legs_and_a_market_without_a_mark() {
+        let v = scouted(
+            "aABWRc",
+            "aABWRcogguMZm6HQWbhstYDbTehVj3iWtf58M9W2zrB",
+            &[("SOL", 58.0)],
+        );
+        let sol = &v.positions[0];
+        assert_eq!(
+            (sol.symbol.as_str(), sol.side, sol.base_lots),
+            ("SOL", Side::Short, -638)
+        );
+        // 6.38 * (59.14 - 58.00)
+        assert_eq!(
+            sol.unrealized_pnl_usdc.map(|u| (u * 1e4).round()),
+            Some(72732.0)
+        );
+        let btc = v.positions.iter().find(|p| p.symbol == "BTC").unwrap();
+        assert_eq!(
+            (btc.side, btc.base_lots, btc.mark),
+            (Side::Short, -68, None)
+        );
+        assert_eq!(btc.unrealized_pnl_usdc, None);
+        assert!(btc.entry_price.is_some());
+        let sol_stops: Vec<_> = v
+            .stops
+            .iter()
+            .filter(|s| s.symbol == "SOL")
+            .map(|s| (s.conditional_id, s.trigger_price, s.kind))
+            .collect();
+        assert_eq!(
+            sol_stops,
+            [
+                (1, 53.0, StopKind::TakeProfit),
+                (1, 63.0, StopKind::StopLoss)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_leg_on_a_flat_market_only_says_its_direction() {
+        // A flat account paired with the long's conditional orders.
+        let v = trader_view(
+            key("4jFc9mvciEyVPYmtRMkvt9x935i7K75uj55GwngHvMAF"),
+            &fixture("builder-trader-27M9Ac-ours"),
+            Some(&fixture("co-4jFc9m")),
+            &metadata(),
+            &BTreeMap::new(),
+            None,
+            0,
+        )
+        .unwrap();
+        assert!(v.positions.is_empty());
+        assert_eq!(
+            v.stops
+                .iter()
+                .map(|s| (s.conditional_id, s.kind))
+                .collect::<Vec<_>>(),
+            [(1, StopKind::TriggerBelow)]
+        );
+    }
+}
