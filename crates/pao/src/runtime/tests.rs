@@ -131,10 +131,10 @@ async fn the_demo_tape_runs_the_trail_the_cross_and_the_backstop_in_order() {
     );
 }
 
-/// With our builder, whose trader account Phoenix hasn't onboarded, every close fails
-/// (`TraderCapabilityDenied`). The saved run over the same tape
-/// (`data/shadow/demo-replay-4jFc9m-ours.txt`) simulated 78 transactions: the ratchet, three
-/// cross closes and 74 backstop retries, one every 20 slots to the end of the tape.
+/// When every close fails. The saved run over the same tape
+/// (`data/shadow/demo-replay-4jFc9m-ours.txt`, from before Phoenix onboarded our builder, when
+/// closes failed `TraderCapabilityDenied`) simulated 78 transactions: the ratchet, three cross
+/// closes and 74 backstop retries, one every 20 slots to the end of the tape.
 #[tokio::test]
 async fn when_closes_fail_the_cross_gives_up_after_three_and_the_backstop_keeps_retrying() {
     let (events, sims) = run_demo_world(Fake::new(false)).await;
@@ -951,6 +951,55 @@ async fn a_time_exit_closes_its_share_once_at_its_time() {
             client_order_id: 0x3a2f_e802_871c_e3c1_0ed8_0266_1bd7_da44,
         }]
     );
+}
+
+/// A time exit closing half of `fake`'s 482-lot SOL long; the position the runtime holds after.
+async fn position_after_a_half_close(fake: Fake) -> Option<i64> {
+    let (tx, _rx) = broadcast::channel(1 << 16);
+    let mut world = World::new(
+        Rc::new(fake),
+        metadata(),
+        Publisher {
+            tx,
+            session: Some("demo-1".into()),
+            views: None,
+        },
+        "o",
+    );
+    let exit = OrderSpec::TimeExit {
+        at_unix_ms: TAPE_START_MS + 60_000,
+        close_pct: 50.0,
+    };
+    world
+        .add(
+            NewOrder {
+                trader: DEMO_TRADER.into(),
+                symbol: "SOL".into(),
+                spec: exit,
+            },
+            0,
+        )
+        .await
+        .unwrap();
+    for (arrived, tick) in tape() {
+        world.on_tick(&tick, arrived).await;
+    }
+    world.position(&DEMO_TRADER.parse().unwrap(), "SOL")
+}
+
+#[tokio::test]
+async fn a_live_close_that_lands_takes_the_position_from_chain_not_the_simulated_fill() {
+    // Shadow: the simulated fill of 241 moves the tracked position.
+    assert_eq!(
+        position_after_a_half_close(Fake::new(true)).await,
+        Some(241)
+    );
+    // Live: the simulation said 241 would fill; the chain shows 200 left after the send.
+    let live = Fake {
+        chain_after: Some(200),
+        ..Fake::new(true)
+    };
+    assert_eq!(position_after_a_half_close(live).await, Some(200));
 }
 
 #[tokio::test]

@@ -38,6 +38,8 @@ pub(crate) struct Fake {
     /// The most lots one close fills, when it fills; `None` fills the whole close.
     pub max_fill: Option<u64>,
     pub sims: RefCell<Vec<Tx>>,
+    /// Closes are live and land, leaving this many lots on chain.
+    pub chain_after: Option<i64>,
 }
 
 impl Fake {
@@ -55,6 +57,7 @@ impl Fake {
             fills,
             max_fill: None,
             sims: RefCell::default(),
+            chain_after: None,
         }
     }
 }
@@ -68,6 +71,35 @@ impl Shadow for Fake {
 
     async fn simulate(&self, _: &TraderInfo, tx: &Tx) -> SimResult {
         self.sims.borrow_mut().push(tx.clone());
+        if let (
+            Tx::Close {
+                base_lots, mark, ..
+            },
+            Some(after),
+        ) = (tx, self.chain_after)
+        {
+            self.info
+                .borrow_mut()
+                .positions
+                .insert(tx.symbol().into(), after);
+            return SimResult {
+                ok: true,
+                units: Some(60_000),
+                fill: Some(FillLots {
+                    base_lots: *base_lots,
+                    quote_lots: base_lots * mark * 100,
+                    phoenix_fee: 0,
+                    builder_fee: 0,
+                }),
+                live: Some(crate::live::Outcome {
+                    signature: Some("5ig".into()),
+                    status: Some("confirmed".into()),
+                    refused: None,
+                    error: None,
+                }),
+                ..SimResult::default()
+            };
+        }
         match tx {
             Tx::PlaceBracket { stop, .. } => SimResult {
                 ok: true,

@@ -2,6 +2,7 @@ use std::cell::RefCell;
 
 use super::*;
 use crate::executor::{Delegation, Executor, ReduceOnlyIoc};
+use crate::landing::{LandError, Status, wire};
 use crate::runtime::testing::{ROOT, metadata};
 
 const TEMI: &str = "27M9AcPRL32UngegXPuCDvW72m3dx43xRK42X4S9BpUh";
@@ -250,8 +251,10 @@ fn the_notional_cap_refuses_past_15_usdc_bound_or_filled() {
 /// A fake chain and signer: simulations as given, and every land call counted.
 struct FakeWire {
     sim: LiveSim,
-    land: Result<Landed, String>,
+    land: Result<Landed, LandError>,
     landed: RefCell<Vec<Vec<u8>>>,
+    /// What the chain shows for any signature.
+    final_status: RefCell<Option<String>>,
 }
 
 impl FakeWire {
@@ -266,9 +269,10 @@ impl FakeWire {
             land: Ok(Landed {
                 signature: "5ig".into(),
                 slot: 1,
-                status: "confirmed".into(),
+                status: Status::Confirmed,
             }),
             landed: RefCell::default(),
+            final_status: RefCell::default(),
         }
     }
 }
@@ -285,8 +289,12 @@ impl Wire for FakeWire {
     async fn land(&self, _: Ticket, _: Pubkey, build: Build<'_>) -> anyhow::Result<Landed> {
         self.landed
             .borrow_mut()
-            .push(build(Hash::new_from_array([4; 32])));
-        self.land.clone().map_err(|e| anyhow::anyhow!(e))
+            .push(wire(&build(Hash::new_from_array([4; 32]))));
+        self.land.clone().map_err(Into::into)
+    }
+
+    async fn final_status(&self, _: &str) -> anyhow::Result<Option<String>> {
+        Ok(self.final_status.borrow().clone())
     }
 }
 
@@ -294,7 +302,7 @@ impl Wire for FakeWire {
 async fn the_rate_limit_allows_30_sends_an_hour_per_trader() {
     let wire = FakeWire::ok(382);
     let mut gate = Gate::new(config());
-    let build = |_: Hash| vec![1];
+    let build = |h: Hash| live_transaction(&[], wallet(), h);
     let t0 = 1_000_000;
     for i in 0..30 {
         let r = gate.send(&wire, &close_check(), &build, t0 + i).await;
@@ -321,7 +329,7 @@ async fn the_rate_limit_allows_30_sends_an_hour_per_trader() {
 async fn the_gate_never_lands_what_a_limit_refuses() {
     let wire = FakeWire::ok(382);
     let mut gate = Gate::new(config());
-    let build = |_: Hash| vec![1];
+    let build = |h: Hash| live_transaction(&[], wallet(), h);
     for c in [
         Check {
             trader: Pubkey::new_from_array([1; 32]),
@@ -373,11 +381,11 @@ async fn close_attempt_ixs(base_lots: u64) -> Vec<Instruction> {
 
 #[tokio::test]
 async fn the_executors_close_decodes_as_a_reduce_only_ioc_and_a_cleared_flag_is_refused() {
-    let tx = live_transaction(
+    let tx = wire(&live_transaction(
         &close_attempt_ixs(100).await,
         wallet(),
         Hash::new_from_array([3; 32]),
-    );
+    ));
     assert_eq!(
         market_orders(&tx),
         Ok(vec![MarketOrder {
@@ -416,7 +424,11 @@ fn a_transaction_with_a_second_signer_is_refused() {
         )],
         data: vec![],
     }];
-    let tx = live_transaction(&ixs, wallet(), Hash::new_from_array([3; 32]));
+    let tx = wire(&live_transaction(
+        &ixs,
+        wallet(),
+        Hash::new_from_array([3; 32]),
+    ));
     assert_eq!(
         market_orders(&tx),
         Err("a live transaction has exactly one signer".into())
@@ -514,7 +526,9 @@ async fn execute_sends_nothing_when_the_simulation_fails_or_a_limit_refuses() {
 #[tokio::test]
 async fn a_landing_failure_is_reported_failed_not_landed() {
     let wire = FakeWire {
-        land: Err("blockhash expired twice".into()),
+        land: Err(LandError::Expired {
+            signatures: vec!["a".into(), "b".into()],
+        }),
         ..FakeWire::ok(382)
     };
     let mut gate = Gate::new(config());
@@ -534,8 +548,51 @@ async fn a_landing_failure_is_reported_failed_not_landed() {
     .await;
     assert!(!out.landed());
     assert_eq!(out.status.as_deref(), Some("failed"));
-    assert_eq!(out.error.as_deref(), Some("blockhash expired twice"));
+    assert_eq!(
+        out.error.as_deref(),
+        Some("blockhash expired twice without landing: a, b")
+    );
     // The trader isn't left in flight: the next send goes through.
-    let build = |_: Hash| vec![1];
+    let build = |h: Hash| live_transaction(&[], wallet(), h);
     assert!(gate.send(&wire, &close_check(), &build, 0).await.is_ok());
+}
+
+#[tokio::test]
+async fn a_send_that_may_still_land_blocks_the_trader_until_the_chain_settles_it() {
+    let wire = FakeWire {
+        land: Err(LandError::Unknown {
+            signature: "maybe".into(),
+        }),
+        ..FakeWire::ok(382)
+    };
+    let mut gate = Gate::new(config());
+    let tx = close_tx();
+    let out = execute(
+        &mut gate,
+        &wire,
+        Attempt {
+            trader: temi(),
+            signer: wallet(),
+            tx: &tx,
+            ixs: close_attempt_ixs(100).await,
+            before: 482,
+            notional_bound_usdc: 10.0,
+        },
+    )
+    .await;
+    assert_eq!(out.signature.as_deref(), Some("maybe"));
+    assert_eq!(out.status.as_deref(), Some("sent"));
+    assert!(!out.landed());
+    let build = |h: Hash| live_transaction(&[], wallet(), h);
+    let e = gate
+        .send(&wire, &close_check(), &build, 0)
+        .await
+        .err()
+        .unwrap();
+    assert!(e.contains("maybe may still land"), "{e}");
+    assert_eq!(wire.landed.borrow().len(), 1);
+    // Once the chain shows it, the trader is free again.
+    *wire.final_status.borrow_mut() = Some("confirmed".into());
+    assert!(gate.send(&wire, &close_check(), &build, 0).await.is_ok());
+    assert_eq!(wire.landed.borrow().len(), 2);
 }

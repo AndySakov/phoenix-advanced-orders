@@ -14,6 +14,11 @@ use solana_instruction::Instruction;
 use solana_message::{Hash, Message};
 use solana_pubkey::Pubkey;
 
+use solana_transaction::Signature;
+use solana_transaction::VersionedMessage;
+use solana_transaction::versioned::VersionedTransaction;
+
+use crate::landing::{LandError, Landed, LiveSigner};
 use crate::privy::{Privy, Signed};
 use crate::runtime::Tx;
 use crate::trailing::PositionSide;
@@ -219,20 +224,11 @@ pub struct LiveSim {
     pub fill_usdc: f64,
 }
 
-/// A landed transaction, as `landing::land` reports it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Landed {
-    pub signature: String,
-    pub slot: u64,
-    /// `confirmed`, `finalized` or `failed`.
-    pub status: String,
-}
-
 /// Proof that [`Gate::send`] cleared a transaction. Only this module can make one.
 pub struct Ticket(());
 
 /// Builds the unsigned transaction for a blockhash.
-pub type Build<'a> = &'a dyn Fn(Hash) -> Vec<u8>;
+pub type Build<'a> = &'a dyn Fn(Hash) -> VersionedTransaction;
 
 /// The chain and the signer, as live mode uses them. `ChainWire` in the runtime is the real
 /// one; tests use a fake.
@@ -241,14 +237,17 @@ pub trait Wire {
     async fn latest_blockhash(&self) -> anyhow::Result<Hash>;
     /// Simulates `tx` exactly as it will be signed, but for the blockhash.
     async fn simulate(&self, tx: &[u8], trader: Pubkey, symbol: &str) -> anyhow::Result<LiveSim>;
-    /// Has the trader's Privy wallet sign what `build` makes, sends it and confirms it
-    /// (`landing::land`). Takes a [`Ticket`], so only [`Gate::send`] can call it.
+    /// [`crate::landing::land`] with the trader's [`PrivySigner`]: priority fee, sign, send,
+    /// confirm. Takes a [`Ticket`], so only [`Gate::send`] can call it.
     async fn land(
         &self,
         ticket: Ticket,
         trader: Pubkey,
         build: Build<'_>,
     ) -> anyhow::Result<Landed>;
+    /// `signature`'s final status (`confirmed`, `finalized` or `failed`), `None` if the chain
+    /// doesn't show one yet.
+    async fn final_status(&self, signature: &str) -> anyhow::Result<Option<String>>;
 }
 
 /// The allowlist, the limits, the rate window and the sends in flight.
@@ -256,6 +255,9 @@ pub struct Gate {
     config: LiveConfig,
     sent: BTreeMap<Pubkey, VecDeque<u64>>,
     in_flight: BTreeSet<Pubkey>,
+    /// Sends landing couldn't settle: they may still land, so the trader gets nothing else
+    /// until the chain shows a final status (or the server restarts).
+    unresolved: BTreeMap<Pubkey, String>,
 }
 
 impl Gate {
@@ -264,6 +266,7 @@ impl Gate {
             config,
             sent: BTreeMap::new(),
             in_flight: BTreeSet::new(),
+            unresolved: BTreeMap::new(),
         }
     }
 
@@ -286,6 +289,19 @@ impl Gate {
         if self.in_flight.contains(&trader) {
             return Err("a send is already in flight for this trader".into());
         }
+        if let Some(sig) = self.unresolved.get(&trader) {
+            match wire.final_status(sig).await {
+                Ok(Some(_)) => {
+                    self.unresolved.remove(&trader);
+                }
+                _ => {
+                    return Err(format!(
+                        "an earlier send {sig} may still land; nothing else is sent for this \
+                         trader until it shows on chain"
+                    ));
+                }
+            }
+        }
         let window = self.sent.entry(trader).or_default();
         while window
             .front()
@@ -301,6 +317,11 @@ impl Gate {
         window.push_back(now_ms);
         self.in_flight.insert(trader);
         let landed = wire.land(Ticket(()), trader, build).await;
+        if let Err(e) = &landed
+            && let Some(LandError::Unknown { signature }) = e.downcast_ref::<LandError>()
+        {
+            self.unresolved.insert(trader, signature.clone());
+        }
         self.in_flight.remove(&trader);
         Ok(landed)
     }
@@ -311,19 +332,22 @@ fn warn(msg: &str) {
 }
 
 /// A legacy transaction with `fee_payer` (the only signer) paying, a compute limit first, and
-/// an empty signature slot.
-pub fn live_transaction(ixs: &[Instruction], fee_payer: Pubkey, blockhash: Hash) -> Vec<u8> {
+/// an empty signature slot. `landing::land` adds the priority fee.
+pub fn live_transaction(
+    ixs: &[Instruction],
+    fee_payer: Pubkey,
+    blockhash: Hash,
+) -> VersionedTransaction {
     use solana_compute_budget_interface::ComputeBudgetInstruction;
     let mut all = vec![ComputeBudgetInstruction::set_compute_unit_limit(
         crate::executor::COMPUTE_UNIT_LIMIT,
     )];
     all.extend_from_slice(ixs);
     let message = Message::new_with_blockhash(&all, Some(&fee_payer), &blockhash);
-    let n = message.header.num_required_signatures;
-    let mut tx = vec![n];
-    tx.extend(std::iter::repeat_n(0u8, 64 * usize::from(n)));
-    tx.extend(message.serialize());
-    tx
+    VersionedTransaction {
+        signatures: vec![Signature::default(); usize::from(message.header.num_required_signatures)],
+        message: VersionedMessage::Legacy(message),
+    }
 }
 
 /// Every Phoenix market order in `tx`, wrapped in Flight's `proxy_instruction`, decoded.
@@ -418,6 +442,26 @@ pub struct PrivySigner<'a> {
     pub trader: Pubkey,
 }
 
+impl LiveSigner for PrivySigner<'_> {
+    fn sign(
+        &self,
+        mut tx: VersionedTransaction,
+    ) -> futures::future::BoxFuture<'_, anyhow::Result<VersionedTransaction>> {
+        Box::pin(async move {
+            let unsigned = crate::landing::wire(&tx);
+            let signed = self.sign_bytes(&unsigned).await?;
+            // One signer: the signature, then the message, which must be unchanged.
+            anyhow::ensure!(
+                signed.len() == unsigned.len() && signed[65..] == unsigned[65..],
+                "Privy changed the transaction"
+            );
+            let sig: [u8; 64] = signed[1..65].try_into().expect("64 bytes");
+            tx.signatures = vec![Signature::from(sig)];
+            Ok(tx)
+        })
+    }
+}
+
 impl PrivySigner<'_> {
     /// `tx` signed, legacy wire format in and out.
     pub async fn sign_bytes(&self, tx: &[u8]) -> anyhow::Result<Vec<u8>> {
@@ -448,7 +492,8 @@ pub struct Attempt<'a> {
 pub struct Outcome {
     /// `None`: nothing was sent, or what was sent isn't known.
     pub signature: Option<String>,
-    /// `confirmed`, `finalized` or `failed`; `None` if nothing was sent.
+    /// `sent` (may still land), `confirmed`, `finalized` or `failed`; `None` if nothing was
+    /// sent.
     pub status: Option<String>,
     /// Why a guard refused to send.
     pub refused: Option<String>,
@@ -495,7 +540,7 @@ pub async fn execute<W: Wire>(gate: &mut Gate, wire: &W, a: Attempt<'_>) -> Outc
         Ok(b) => b,
         Err(e) => return Outcome::refused(format!("couldn't read a blockhash: {e:#}")),
     };
-    let unsigned = build(blockhash);
+    let unsigned = crate::landing::wire(&build(blockhash));
     let market_orders = match market_orders(&unsigned) {
         Ok(m) => m,
         Err(e) => return Outcome::refused(e),
@@ -520,17 +565,29 @@ pub async fn execute<W: Wire>(gate: &mut Gate, wire: &W, a: Attempt<'_>) -> Outc
     };
     match gate.send(wire, &check, &build, now_ms()).await {
         Err(e) => Outcome::refused(e),
-        Ok(Ok(l)) => Outcome {
-            error: (l.status == "failed").then(|| format!("{} landed and failed", l.signature)),
-            signature: Some(l.signature),
-            status: Some(l.status),
-            refused: None,
-        },
+        Ok(Ok(l)) => {
+            let status = match l.status {
+                crate::landing::Status::Confirmed => "confirmed",
+                crate::landing::Status::Finalized => "finalized",
+                crate::landing::Status::Failed => "failed",
+            };
+            Outcome {
+                error: (status == "failed").then(|| format!("{} landed and failed", l.signature)),
+                signature: Some(l.signature),
+                status: Some(status.into()),
+                refused: None,
+            }
+        }
         Ok(Err(e)) => {
             warn(&format!("landing failed: {e:#}"));
+            // `Unknown`: sent, and it may still land. Anything else landed nothing.
+            let (signature, status) = match e.downcast_ref::<LandError>() {
+                Some(LandError::Unknown { signature }) => (Some(signature.clone()), "sent"),
+                _ => (None, "failed"),
+            };
             Outcome {
-                signature: None,
-                status: Some("failed".into()),
+                signature,
+                status: Some(status.into()),
                 refused: None,
                 error: Some(format!("{e:#}")),
             }
