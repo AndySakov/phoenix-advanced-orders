@@ -1306,3 +1306,69 @@ async fn a_guard_armed_after_a_partial_close_prices_the_rest_at_its_entry() {
     );
     assert_eq!(shadow.sims.borrow().len(), 1);
 }
+
+/// A guard armed after SOL has a mark, at 0.50 USDC on the demo trader's 482-lot SOL long
+/// (entry 62.00). The world's SOL mark is already 61.87, a loss of 0.63, so the guard trips on
+/// the next tick of any market (here BTC) instead of waiting for SOL to tick again.
+#[tokio::test]
+async fn a_guard_armed_mid_stream_measures_from_the_marks_the_runtime_already_has() {
+    let mut fake = Fake::new(true);
+    fake.info.get_mut().entries = BTreeMap::from([("SOL".to_string(), (482, -298_840_000))]);
+    let (tx, mut rx) = broadcast::channel(1 << 16);
+    let shadow = Rc::new(fake);
+    let mut world = World::new(
+        shadow.clone(),
+        metadata(),
+        Publisher {
+            tx,
+            session: None,
+            views: None,
+        },
+        "g",
+    );
+    let ticks = tape();
+    let (arrived, sol) = ticks.iter().find(|(_, t)| t.symbol == "SOL").unwrap();
+    assert_eq!(sol.mark_price, 61.87);
+    world.on_tick(sol, *arrived).await;
+    world
+        .add(
+            NewOrder {
+                trader: DEMO_TRADER.into(),
+                symbol: "SOL".into(),
+                spec: OrderSpec::DrawdownGuard { max_loss_usdc: 0.5 },
+            },
+            0,
+        )
+        .await
+        .unwrap();
+    let (arrived, btc) = ticks
+        .iter()
+        .find(|(_, t)| t.symbol == "BTC" && (t.slot, t.slot_index) > (sol.slot, sol.slot_index))
+        .unwrap();
+    world.on_tick(btc, *arrived).await;
+    let mut out = Vec::new();
+    while let Ok(p) = rx.try_recv() {
+        out.push(p);
+    }
+    let steps: Vec<String> = render(&out)
+        .into_iter()
+        .filter(|l| l.starts_with("g1 step"))
+        .collect();
+    assert_eq!(
+        steps,
+        [
+            format!(
+                "g1 step tripped @{0}: tripped at slot {0}: unrealized PnL -0.63 USDC reached -0.50; closing 1 position(s) reduce-only",
+                btc.slot
+            ),
+            format!(
+                "g1 step close @{}: 482 SOL lots (Long) reduce-only at mark 61.87",
+                btc.slot
+            ),
+            format!(
+                "g1 step done @{0}: done: every position on the trader is closed",
+                btc.slot
+            ),
+        ]
+    );
+}
