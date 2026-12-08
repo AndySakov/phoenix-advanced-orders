@@ -1,4 +1,5 @@
-//! `pao app`: the HTTP API and static UI for the user half of PAO, in shadow mode.
+//! `pao app`: the HTTP API and static UI of Ratchet (advanced orders for Phoenix), the user
+//! half of PAO, in shadow mode.
 //!
 //! JSON over HTTP (contract in `types.rs`), server-sent events on `/api/stream`, and the UI
 //! from `crates/pao/web/` at `/`. Nothing here signs or sends: delegate and revoke return an
@@ -36,7 +37,7 @@ use types::*;
 
 pub const DEFAULT_PORT: u16 = 8400;
 pub const GH_PAGES_ORIGIN: &str = "https://andysakov.github.io";
-pub const LANDING_ORIGIN: &str = "https://pao.teminife.com";
+pub const LANDING_ORIGIN: &str = "https://ratchet.teminife.com";
 const MAX_BODY: usize = 16 * 1024;
 const MAX_DEMOS: usize = 4;
 const MAX_STREAMS: usize = 200;
@@ -130,7 +131,7 @@ pub fn public_host(s: &str) -> anyhow::Result<String> {
             && h.split('.').count() >= 2
             && h.split('.')
                 .all(|l| !l.is_empty() && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')),
-        "--public-host takes a bare name like app.pao.teminife.com, got {s:?}"
+        "--public-host takes a bare name like app.ratchet.teminife.com, got {s:?}"
     );
     Ok(h)
 }
@@ -312,7 +313,7 @@ pub async fn serve(config: Config) -> anyhow::Result<()> {
     let app = router(state, &config.web_dir);
     let addr = SocketAddr::new(config.bind, config.port);
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    println!("PAO app (shadow mode): http://{addr}");
+    println!("Ratchet, advanced orders for Phoenix (shadow mode): http://{addr}");
     for h in &config.public_hosts {
         println!("  also answering as https://{h}");
     }
@@ -346,7 +347,8 @@ fn now_ms() -> u64 {
 
 async fn no_ui() -> Html<&'static str> {
     Html(
-        "<!doctype html><title>PAO</title><p>PAO app server, shadow mode. The UI isn't built \
+        "<!doctype html><title>Ratchet</title><p>Ratchet, advanced orders for Phoenix. Shadow \
+         mode: every transaction is simulated against mainnet; nothing is sent. The UI isn't built \
          yet (crates/pao/web/index.html). The API is at <a href=/api/health>/api/health</a>.",
     )
 }
