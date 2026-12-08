@@ -51,3 +51,8 @@ repo root (read-only, public RPC):
 
 Positions held when these were written (8 Dec 2026, about 20:00 EAT) can change; the
 fixtures in `data/accounts/trader-*.b64` keep that snapshot for the tests.
+
+## [ladder] scale-out
+Library only so far, nothing in the app yet. From `~/Code/rust/pao-live`:
+- `cargo test -p pao --lib orders::scale_out` -> 16 passed.
+- Failure case: `bad_ladders_are_refused` covers levels over 100%, a zero or negative price, and duplicate levels.
