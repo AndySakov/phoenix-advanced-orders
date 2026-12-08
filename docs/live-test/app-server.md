@@ -21,3 +21,8 @@ once `live.sh` starts it with `--public-host ratchet-app.teminife.com`.
 - Cancel ownership: arm an order in the UI, then
   `curl -i -XDELETE -H 'CF-Connecting-IP: 198.51.100.66' http://127.0.0.1:8400/api/orders/<id>`
   is 403 `order … was placed by someone else`; Cancel in the UI still works.
+- Fees: http://127.0.0.1:8400/api/fees counts every filled simulation since the server
+  started (`fills`, `simulated_builder_fees_usdc`; the demo's share in `demo_fills`,
+  `demo_builder_fees_usdc`). While Phoenix hasn't onboarded our builder, every close fails
+  with `TraderCapabilityDenied`, so after "Play the replay" it stays at 0 fills: the true
+  result, not a stub. `/api/health` lists `stubs: []`.

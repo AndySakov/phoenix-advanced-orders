@@ -1,4 +1,4 @@
-//! `pao app`: the HTTP API and static UI of Ratchet (advanced orders for Phoenix), the user
+//! `pao app`: the HTTP API and static UI of Ratchet (smart orders for Phoenix), the user
 //! half of PAO, in shadow mode.
 //!
 //! JSON over HTTP (contract in `types.rs`), server-sent events on `/api/stream`, and the UI
@@ -7,7 +7,6 @@
 
 pub mod alerts;
 mod limit;
-mod stub;
 pub mod types;
 
 use std::collections::BTreeMap;
@@ -70,6 +69,50 @@ pub struct AppState {
     limiter: Arc<limit::Limiter>,
     demos: Arc<limit::Slots>,
     streams: Arc<limit::Slots>,
+    fees: Arc<Mutex<FeeTally>>,
+}
+
+/// Every filled simulation the runtime has reported since the server started.
+#[derive(Default)]
+struct FeeTally {
+    fills: u64,
+    builder_fees_usdc: f64,
+    /// Of those, the ones from demo replays (the recorded tape against today's book).
+    demo_fills: u64,
+    demo_builder_fees_usdc: f64,
+}
+
+/// Adds each filled simulation's builder fee to `fees`.
+async fn tally(
+    mut rx: tokio::sync::broadcast::Receiver<crate::runtime::Published>,
+    fees: Arc<Mutex<FeeTally>>,
+) {
+    use tokio::sync::broadcast::error::RecvError;
+    loop {
+        let p = match rx.recv().await {
+            Ok(p) => p,
+            Err(RecvError::Lagged(_)) => continue,
+            Err(RecvError::Closed) => return,
+        };
+        let Event::Sim {
+            ok: true,
+            fill: Some(f),
+            ..
+        } = p.event
+        else {
+            continue;
+        };
+        if f.lots == 0 {
+            continue;
+        }
+        let mut t = fees.lock().expect("unpoisoned");
+        t.fills += 1;
+        t.builder_fees_usdc += f.builder_fee_usdc;
+        if p.session.is_some() {
+            t.demo_fills += 1;
+            t.demo_builder_fees_usdc += f.builder_fee_usdc;
+        }
+    }
 }
 
 /// Who may call: the `Host` values this server answers to (anything else is DNS
@@ -132,7 +175,10 @@ struct Inner {
 
 impl AppState {
     /// `runtime` holds and runs the orders and demos.
+    /// Starts the fee tally on the current tokio runtime.
     pub fn new(app_key: Pubkey, access: Access, runtime: crate::runtime::Runtime) -> Self {
+        let fees = Arc::<Mutex<FeeTally>>::default();
+        tokio::spawn(tally(runtime.published(), fees.clone()));
         Self {
             inner: Arc::default(),
             runtime,
@@ -141,6 +187,7 @@ impl AppState {
             limiter: Arc::default(),
             demos: limit::Slots::new(MAX_DEMOS_PER_CLIENT, MAX_DEMOS),
             streams: limit::Slots::new(MAX_STREAMS_PER_CLIENT, MAX_STREAMS),
+            fees,
         }
     }
 }
@@ -296,7 +343,7 @@ pub async fn serve(config: Config) -> anyhow::Result<()> {
     let app = router(state, &config.web_dir);
     let addr = SocketAddr::new(config.bind, config.port);
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    println!("Ratchet, advanced orders for Phoenix (shadow mode): http://{addr}");
+    println!("Ratchet, smart orders for Phoenix (shadow mode): http://{addr}");
     for h in &config.public_hosts {
         println!("  also answering as https://{h}");
     }
@@ -328,7 +375,7 @@ fn pubkey(s: &str, what: &str) -> Result<Pubkey, ApiError> {
 
 async fn no_ui() -> Html<&'static str> {
     Html(
-        "<!doctype html><title>Ratchet</title><p>Ratchet, advanced orders for Phoenix. Shadow \
+        "<!doctype html><title>Ratchet</title><p>Ratchet, smart orders for Phoenix. Shadow \
          mode: every transaction is simulated against mainnet; nothing is sent. The UI isn't built \
          yet (crates/pao/web/index.html). The API is at <a href=/api/health>/api/health</a>.",
     )
@@ -341,7 +388,7 @@ async fn health(State(state): State<AppState>) -> Json<Health> {
         app_key: state.app_key.clone(),
         builder: crate::executor::our_builder().to_string(),
         builder_onboarded: false,
-        stubs: stub::ROUTES.to_vec(),
+        stubs: Vec::new(),
     })
 }
 
@@ -644,12 +691,15 @@ async fn stream(
     Ok(Sse::new(s).keep_alive(KeepAlive::default()))
 }
 
-async fn fees() -> Json<Fees> {
+async fn fees(State(state): State<AppState>) -> Json<Fees> {
+    let t = state.fees.lock().expect("unpoisoned");
     Json(Fees {
         builder: crate::executor::our_builder().to_string(),
         onboarded: false,
-        simulated_builder_fees_usdc: 0.0,
-        fills: 0,
+        simulated_builder_fees_usdc: t.builder_fees_usdc,
+        fills: t.fills,
+        demo_fills: t.demo_fills,
+        demo_builder_fees_usdc: t.demo_builder_fees_usdc,
     })
 }
 
