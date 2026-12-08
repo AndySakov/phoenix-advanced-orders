@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Phoenix Advanced Orders</title>
+<meta name="description" content="Trailing stops and cross-market orders for Phoenix perps, in shadow mode.">
+<link rel="preload" href="fonts/archivo-latin.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="app.css">
+<script type="module" src="app.js"></script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<div class="banner" role="note">
+  <strong>Shadow mode.</strong> Every transaction is simulated against mainnet and nothing is sent,
+  except a transaction you approve and sign in your own wallet.
+  <span id="mockflag" class="mockflag" hidden>Mock API: all data on this page is invented.</span>
+</div>
+<header class="frame">
+  <a class="mark" href="#/" aria-label="Phoenix Advanced Orders, home">
+    <svg viewBox="0 0 28 28" aria-hidden="true"><rect width="28" height="28" rx="5"/><path d="M6 19 L12 12 L16 16 L22 8"/></svg>
+    <span>Advanced Orders</span>
+  </a>
+  <nav id="crumbs" class="crumbs" aria-label="Where you are"></nav>
+  <div id="walletbox" class="walletbox"></div>
+</header>
+<main id="main" tabindex="-1"></main>
+<footer class="foot">
+  <span id="health" class="muted">Checking the server...</span>
+</footer>
+</body>
+</html>
