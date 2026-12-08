@@ -546,7 +546,7 @@ async fn a_scale_out_ladder_takes_each_level_once_on_the_demo_tape() {
         .collect();
     // Phoenix's keeper isn't simulated, so each backstop closes the whole chunk.
     assert_eq!(closes, [241, 120]);
-    assert!(lines.contains(&"o1 step crossed @478301632: Phoenix's keeper fills the native leg for level 1 (not simulated); backstop due at slot 478301652".to_string()));
+    assert!(lines.contains(&"o1 step crossed @478301632: live, Phoenix's keeper would fill the native leg for level 1 (not simulated); backstop due at slot 478301652".to_string()));
     assert_eq!(
         lines.first().unwrap(),
         "o1 order Armed: take profit on the SOL short of 482 lots: 241 lots at 61.8, 120 lots at 61.72"
@@ -1238,6 +1238,43 @@ async fn lots_closed_in_simulation_stay_closed_after_a_re_read() {
     assert_eq!(
         world.add(trailing("SOL"), 0).await.unwrap_err(),
         format!("{DEMO_TRADER} has no SOL position")
+    );
+}
+
+/// Shadow mode never claims a leg is on chain: the order and its steps say it was simulated.
+#[tokio::test]
+async fn a_scale_out_says_its_legs_were_only_simulated() {
+    let mut fake = Fake::new(true);
+    fake.info.get_mut().positions.insert("SOL".into(), -482);
+    let (tx, mut rx) = broadcast::channel(1 << 16);
+    let mut world = World::new(
+        Rc::new(fake),
+        metadata(),
+        Publisher {
+            tx,
+            session: Some("demo-1".into()),
+            views: None,
+        },
+        "o",
+    );
+    let order: NewOrder = serde_json::from_str(&format!(
+        r#"{{"trader":"{DEMO_TRADER}","symbol":"SOL","kind":"scale_out","params":{{"levels":[{{"price":61.0,"pct":50}}]}}}}"#
+    ))
+    .unwrap();
+    world.add(order, 0).await.unwrap();
+    for (arrived, tick) in tape().into_iter().take(5) {
+        world.on_tick(&tick, arrived).await;
+    }
+    let mut events = Vec::new();
+    while let Ok(p) = rx.try_recv() {
+        events.push(p);
+    }
+    let lines = render(&events);
+    assert!(lines.iter().all(|l| !l.contains("on chain")), "{lines:#?}");
+    assert!(lines.contains(&"o1 step placed @478300601: 1 native take-profit leg(s) placed in simulation; nothing sent".to_string()), "{lines:#?}");
+    assert_eq!(
+        lines.last().unwrap(),
+        "o1 order Armed: 1 native take-profit leg(s) placed in simulation (shadow mode: nothing sent); live, Phoenix's keeper would fill each at its level"
     );
 }
 
