@@ -143,6 +143,11 @@ impl<S: Shadow> World<S> {
         );
     }
 
+    #[cfg(test)]
+    pub(crate) fn position(&self, trader: &Pubkey, symbol: &str) -> Option<i64> {
+        self.traders.get(trader)?.positions.get(symbol).copied()
+    }
+
     /// Reads `trader` again; returns the markets it has positions in.
     pub async fn trader_symbols(&mut self, trader: Pubkey) -> Result<Vec<String>, String> {
         self.refresh(trader).await?;
@@ -400,7 +405,15 @@ impl<S: Shadow> World<S> {
                     if sim.fill.is_some_and(|f| f.base_lots > 0) && self.needs_health(&trader) {
                         self.margin_after_fill(&info, &tx).await;
                     }
-                    self.apply_fill(&trader, &tx, &sim);
+                    if sim.live.as_ref().is_some_and(|l| l.status.is_some()) {
+                        // Sent for real: the chain has the position, whatever the
+                        // simulation filled.
+                        if let Err(e) = self.refresh(trader).await {
+                            eprintln!("after a live send: {e}");
+                        }
+                    } else {
+                        self.apply_fill(&trader, &tx, &sim);
+                    }
                     let event = self.sim_event(order_id, &tx, &sim);
                     self.out.send(Some(&trader), event);
                     let more = {
@@ -562,8 +575,8 @@ impl<S: Shadow> World<S> {
 pub(crate) const DEMO_BACKSTOP_TRIES: u32 = 3;
 
 /// Backstop closes a live order makes before it stops retrying: about 80 s of closes 20 slots
-/// apart. Past that the close keeps failing for a reason retrying won't fix (an unonboarded
-/// builder, no liquidity inside the limit), and each try is another mainnet simulation.
+/// apart. Past that the close keeps failing for a reason retrying won't fix (no liquidity
+/// inside the limit), and each try is another mainnet simulation.
 pub(crate) const LIVE_BACKSTOP_TRIES: u32 = 10;
 
 /// The tape with each market's marks scaled so its first mark is that market's mark now

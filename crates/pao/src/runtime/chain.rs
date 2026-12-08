@@ -20,7 +20,8 @@ use crate::executor::{
     Delegation, Executor, NativeStop, ReduceOnlyIoc, simulate_exact, simulate_reading,
     unsigned_transaction,
 };
-use crate::live::{Attempt, Build, Gate, Landed, LiveConfig, LiveSim, Outcome, Ticket, Wire};
+use crate::landing::Landed;
+use crate::live::{Attempt, Build, Gate, LiveConfig, LiveSim, Outcome, Ticket, Wire};
 use crate::mark::MarkTick;
 use crate::privy::Privy;
 use crate::rpc::SolanaRpc;
@@ -416,9 +417,7 @@ impl ChainShadow {
             return Ok(SimResult {
                 ok: false,
                 units: sim.units_consumed,
-                error: Some(explain(crate::report::fill_report(
-                    &sim, who.trader, asset_id,
-                )?)),
+                error: Some(crate::report::fill_report(&sim, who.trader, asset_id)?),
                 fill: None,
                 stop_after: None,
                 live: None,
@@ -459,17 +458,6 @@ fn fill_from_events(events: &[MarketEvent], trader: Pubkey, builder_account: Pub
         }
     }
     fill
-}
-
-/// Adds what a known failure means.
-fn explain(error: String) -> String {
-    if error.contains("CapabilityDenied") {
-        format!(
-            "{error}: Phoenix hasn't onboarded our Flight builder's trader account, so it can't take the builder fee a fill pays it, and Phoenix refuses the fill"
-        )
-    } else {
-        error
-    }
 }
 
 fn delegation(who: &TraderInfo) -> Delegation {
@@ -651,14 +639,13 @@ impl Wire for ChainWire<'_> {
         &self,
         _ticket: Ticket,
         trader: Pubkey,
-        _build: Build<'_>,
+        build: Build<'_>,
     ) -> anyhow::Result<Landed> {
-        let _signer = crate::live::PrivySigner {
+        let signer = crate::live::PrivySigner {
             privy: self.privy,
             trader,
         };
-        // Stub until [live-landing]'s `landing::land` merges: fail closed, send nothing.
-        anyhow::bail!("live sending isn't wired yet (landing::land not merged); nothing was sent")
+        crate::landing::land(&crate::landing::Rpc::new(self.rpc.url()), &signer, build).await
     }
 }
 
@@ -723,6 +710,61 @@ mod tests {
             dst_trader_prev_sequence_number_slot: 0,
             dst_trader_new_collateral_balance: SignedQuoteLots::new(0),
         })
+    }
+
+    /// Our builder is onboarded, and a reduce-only close through it fills in simulation.
+    /// Simulation only: no live config, so nothing can be sent.
+    #[tokio::test]
+    #[ignore = "network: reads and simulates against mainnet"]
+    async fn mainnet_a_close_through_our_builder_fills() {
+        crate::init_tls();
+        std::env::set_current_dir(crate::runtime::testing::ROOT).unwrap();
+        let builder = crate::executor::our_builder();
+        let rpc = SolanaRpc::from_env();
+        assert_eq!(
+            crate::chain::builder_can_receive_fees(&rpc, builder)
+                .await
+                .unwrap(),
+            Some(true),
+            "our builder can receive fees (onboarded)"
+        );
+        let metadata = crate::runtime::testing::metadata();
+        let store = crate::executor::store_from_json(
+            &std::fs::read("data/exchange/snapshot.json").unwrap(),
+        )
+        .unwrap();
+        let shadow = ChainShadow::new(metadata, store, builder);
+        let trader: Pubkey = std::env::var("PAO_SAMPLE_TRADER")
+            .unwrap_or_else(|_| crate::runtime::DEMO_TRADER.into())
+            .parse()
+            .unwrap();
+        let who = shadow.trader(trader).await.unwrap();
+        let (symbol, lots) = who
+            .positions
+            .iter()
+            .next()
+            .map(|(s, l)| (s.clone(), *l))
+            .expect("the sample trader has a position");
+        let mark = LiveMarks::default()
+            .latest(std::slice::from_ref(&symbol))
+            .await[&symbol];
+        let calc = metadata.get_market_calculator(&symbol).unwrap();
+        let close = Tx::Close {
+            symbol: symbol.clone(),
+            side: if lots > 0 {
+                PositionSide::Long
+            } else {
+                PositionSide::Short
+            },
+            base_lots: 1,
+            mark: calc.price_to_ticks(mark).unwrap().as_inner(),
+            client_order_id: 1,
+        };
+        let sim = shadow.simulate(&who, &close).await;
+        println!("{trader} {symbol} {lots} lots, mark {mark}: {sim:?}");
+        assert!(sim.ok, "{sim:?}");
+        assert_eq!(sim.fill.map(|f| f.base_lots), Some(1), "{sim:?}");
+        assert!(sim.live.is_none());
     }
 
     #[test]
