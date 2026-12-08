@@ -1,0 +1,33 @@
+builder: ours FcweyJuwZBfkPfvvwu7gGi2LzvebgJZKvCAKnDEWaUA8 (registered, 5 bps)
+  its trader account isn't onboarded (no CAN_DEPOSIT): Flight-wrapped fills that pay the builder fail with Trader(CapabilityDenied)
+trader PFaQCgKcY7Zq46Svam4GPveopudgUUD8cTvTXjjpibG at slot 479072335: SOL Long 302 base lots
+  position authority 9MY9U5Vmoqo2Reb2PPBsAp1LP8piQURiS6K25ys4SthQ (signs; simulated, never sent)
+  level 56.5 30%: 90 lots of the 302 at arming
+  level 56.75 30%: 91 lots of the 302 at arming
+  level 57 40%: 121 lots of the 302 at arming
+live mark 59.22 at slot 479072347
+recording data/marks/sol-btc-600s.det: marks are the recording's; IOC limits are from today's mark 59.22, simulations run against the account and book as they are now
+
+slot 477548697  fired: SOL 56.53 reached 56.5; 90 lots owed; client order id 0x136865df0b4999202683e97b59464f61
+slot 477548698  close 90 of 302 lots reduce-only, limit 58.6278
+    sim at slot 479072350: FAILED at instruction 1 TraderCapabilityDenied
+slot 477548699  close 90 of 302 lots reduce-only, limit 58.6278
+    sim at slot 479072351: FAILED at instruction 1 TraderCapabilityDenied
+slot 477548700  close 90 of 302 lots reduce-only, limit 58.6278
+    sim at slot 479072353: FAILED at instruction 1 TraderCapabilityDenied
+slot 477549475  fired: SOL 56.78 reached 56.75; 91 lots owed; client order id 0x18dcbd4f5b684f35660a0f4f342fbc8e
+slot 477549476  close 181 of 302 lots reduce-only, limit 58.6278
+    sim at slot 479072354: FAILED at instruction 1 TraderCapabilityDenied
+slot 477549477  close 181 of 302 lots reduce-only, limit 58.6278
+    sim at slot 479072356: FAILED at instruction 1 TraderCapabilityDenied
+slot 477549478  close 181 of 302 lots reduce-only, limit 58.6278
+    sim at slot 479072359: FAILED at instruction 1 TraderCapabilityDenied
+slot 477550792  fired: SOL 57 reached 57; 121 lots owed; client order id 0xa585ec1e5ad8a9fcb70559e29a91a725
+slot 477550793  close 302 of 302 lots reduce-only, limit 58.6278
+    sim at slot 479072361: FAILED at instruction 1 TraderCapabilityDenied
+slot 477550794  close 302 of 302 lots reduce-only, limit 58.6278
+    sim at slot 479072363: FAILED at instruction 1 TraderCapabilityDenied
+slot 477550795  close 302 of 302 lots reduce-only, limit 58.6278
+    sim at slot 479072365: FAILED at instruction 1 TraderCapabilityDenied
+
+9 simulated transaction(s) for 3 level(s); position at the end 302 lots (started 302); nothing sent

@@ -2,3 +2,4 @@
 
 pub mod auto_protect;
 pub mod breakeven;
+pub mod scale_out;
