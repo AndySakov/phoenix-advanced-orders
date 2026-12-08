@@ -53,8 +53,9 @@ a fresh read.
   given every market's latest mark the runtime holds, so one armed mid-stream measures from
   its first tick of any market (`a_guard_armed_mid_stream_*`). The entry price is kept across simulated
   partial fills. The order's `detail` is refreshed each whole percent of the limit used (the
-  runtime publishes an order event on every detail change). After 3 failed closes of one
-  market it ends in `error`. Tests over the demo tape: `runtime::tests::the_guard_*` and
+  runtime publishes an order event on every detail change). After 3 closes of one market
+  in a row that don't reduce it, it ends in `error`; a partial fill resets the count
+  (`partial_closes_that_make_progress_*`). Tests over the demo tape: `runtime::tests::the_guard_*` and
   `when_its_closes_fail_the_guard_*`.
 
 - Runtime against mainnet (`runtime::tests::mainnet_guard_*`, ignored, needs network): live
@@ -66,4 +67,5 @@ a fresh read.
 - Done by #79: the runtime re-reads the trader whenever an order is added, so a guard
   sees markets opened since the trader's first order. Markets opened after the guard is
   armed still aren't watched.
-- The 3-close cap also counts partial fills that made progress.
+- Marks never go stale (watchdog, #84). The guard measures from every market's latest mark,
+  so a dead feed for one market keeps its last price. Ignore marks older than N slots.

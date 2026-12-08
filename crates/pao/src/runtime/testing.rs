@@ -35,6 +35,8 @@ pub(crate) fn trader() -> Pubkey {
 pub(crate) struct Fake {
     pub info: RefCell<TraderInfo>,
     pub fills: bool,
+    /// The most lots one close fills, when it fills; `None` fills the whole close.
+    pub max_fill: Option<u64>,
     pub sims: RefCell<Vec<Tx>>,
 }
 
@@ -51,6 +53,7 @@ impl Fake {
                 entries: BTreeMap::new(),
             }),
             fills,
+            max_fill: None,
             sims: RefCell::default(),
         }
     }
@@ -84,9 +87,11 @@ impl Shadow for Fake {
                 ok: true,
                 units: Some(60_000),
                 fill: Some(FillLots {
-                    base_lots: *base_lots,
+                    base_lots: self.max_fill.map_or(*base_lots, |m| m.min(*base_lots)),
                     // SOL: a base lot is 0.01 SOL, a tick 0.01 USDC, a quote lot 1e-6 USDC.
-                    quote_lots: base_lots * mark * 100,
+                    quote_lots: self.max_fill.map_or(*base_lots, |m| m.min(*base_lots))
+                        * mark
+                        * 100,
                     phoenix_fee: 0,
                     builder_fee: 0,
                 }),
