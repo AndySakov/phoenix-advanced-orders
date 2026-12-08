@@ -1,0 +1,190 @@
+// A stand-in for `pao app` that follows the API contract, for UI work with `?mock=1`.
+// Every number it produces is invented; the UI labels mock mode on every screen.
+const TICK = 0.01;
+const BUILDER = "FcweyJuwZBfkPfvvwu7gGi2LzvebgJZKvCAKnDEWaUA8";
+const APP_KEY = "MockAppKey1111111111111111111111111111111111";
+
+function fakeAddress(seed) {
+  const a = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+  let x = 0;
+  for (const c of seed) x = (x * 31 + c.charCodeAt(0)) >>> 0;
+  let out = "Mock";
+  for (let i = 0; i < 40; i++) { x = (x * 1103515245 + 12345) >>> 0; out += a[x % 58]; }
+  return out;
+}
+
+export function createMock() {
+  const params = new URLSearchParams(location.search);
+  const empty = params.get("empty") === "1";
+  const marks = { SOL: 131.42, BTC: 91250.5, ETH: 3120.1 };
+  let slot = 380_000_000;
+  const traders = new Map();
+  const orders = new Map();
+  const listeners = new Set();
+  let seq = 0;
+  let fees = 0, fills = 0;
+
+  function makeTrader(addr, owner, symbol = "SOL", side = "long", delegated = true) {
+    const t = {
+      trader: addr, owner, pda_index: 0, subaccount: 0,
+      position_authority: delegated ? APP_KEY : owner,
+      delegated_to_app: delegated, swap_disabled: false, collateral_usdc: 2412.37,
+      positions: [{ symbol, side, base_lots: 1811, size: 18.11, mark: marks[symbol], entry_price: marks[symbol] * (side === "long" ? 0.97 : 1.03), unrealized_pnl_usdc: null }],
+      stops: [{ symbol, conditional_id: 7, trigger_price: round(marks[symbol] * (side === "long" ? 0.9 : 1.1)), kind: side === "long" ? "stop_loss" : "stop_loss" }],
+    };
+    traders.set(addr, t);
+    return t;
+  }
+  const samples = ["SOL", "SOL", "BTC", "SOL", "ETH", "SOL"].map((s, i) =>
+    makeTrader(fakeAddress(`sample${i}`), fakeAddress(`owner${i}`), s, i % 3 === 1 ? "short" : "long"));
+
+  function round(p) { return Math.round(p / TICK) * TICK; }
+  function refresh(t) {
+    for (const p of t.positions) {
+      p.mark = marks[p.symbol];
+      if (p.entry_price != null) p.unrealized_pnl_usdc = (p.side === "long" ? 1 : -1) * (p.mark - p.entry_price) * p.size;
+    }
+    return structuredClone(t);
+  }
+  function emit(e) { for (const l of listeners) l(e); }
+  function orderView(o) { return structuredClone(o.view); }
+
+  function review(owner, trader, name) {
+    return {
+      tx_base64: "",
+      instructions: [{ program: "ComputeBudget", name: "SetComputeUnitLimit" }, { program: "Phoenix", name }],
+      checks: [
+        { name: "owner signs", ok: true, detail: `${owner} is the trader's owner` },
+        { name: "only the reviewed instructions", ok: true, detail: `ComputeBudget + Phoenix ${name}` },
+        { name: "real transaction", ok: false, detail: "mock mode: there is no transaction to sign" },
+      ],
+      simulation: { ok: true, error: null, units: 14210, logs: ["Program log: mock simulation, nothing ran"] },
+      lamports_out: 5000,
+      signable: false,
+    };
+  }
+
+  const routes = [
+    ["GET", /^\/api\/health$/, () => ({ ok: true, mode: "shadow", app_key: APP_KEY, builder: BUILDER, builder_onboarded: false })],
+    ["GET", /^\/api\/wallet\/([^/]+)\/traders$/, ([owner]) => {
+      if (empty) return [];
+      const addr = fakeAddress(`mine${owner}`);
+      return [refresh(traders.get(addr) || makeTrader(addr, owner, "SOL", "long", false))];
+    }],
+    ["GET", /^\/api\/trader\/([^/]+)$/, ([addr]) => {
+      const t = traders.get(addr) || makeTrader(addr, fakeAddress(`o${addr}`));
+      return refresh(t);
+    }],
+    ["GET", /^\/api\/sample-traders/, () => samples.map((t) => ({ trader: t.trader, symbol: t.positions[0].symbol, side: t.positions[0].side, size: t.positions[0].size, has_stop: t.stops.length > 0 }))],
+    ["POST", /^\/api\/delegate$/, (_, b) => review(b.owner, b.trader, "DelegateTrader")],
+    ["POST", /^\/api\/revoke$/, (_, b) => review(b.owner, b.trader, "DelegateTrader (back to owner)")],
+    ["POST", /^\/api\/orders$/, (_, b) => {
+      const t = traders.get(b.trader);
+      if (!t) throw new Error("unknown trader");
+      if (b.kind !== "drawdown_guard" && !t.positions.some((p) => p.symbol === b.symbol)) throw new Error(`no ${b.symbol} position on this trader`);
+      if ((b.kind === "trailing" || b.kind === "bracket") && !(b.params.trail_bps >= 1 && b.params.trail_bps <= 5000)) throw new Error("trail_bps must be between 1 and 5000");
+      const id = `ord-${++seq}`;
+      const o = { view: { order_id: id, trader: b.trader, symbol: b.symbol, kind: b.kind, params: b.params, state: "armed", detail: "armed in shadow mode", created_ms: Date.now() }, high: null, stop: null, last: 0 };
+      orders.set(id, o);
+      emit({ type: "order", order: orderView(o) });
+      return { order_id: id };
+    }],
+    ["GET", /^\/api\/orders/, (_, __, q) => [...orders.values()].filter((o) => !q.get("trader") || o.view.trader === q.get("trader")).map(orderView)],
+    ["DELETE", /^\/api\/orders\/([^/]+)$/, ([id]) => {
+      const o = orders.get(id);
+      if (!o) throw new Error("no such order");
+      o.view.state = "cancelled"; o.view.detail = "cancelled by you";
+      emit({ type: "order", order: orderView(o) });
+      return {};
+    }],
+    ["POST", /^\/api\/demo$/, () => {
+      const t = samples[0];
+      const sid = `demo-${++seq}`;
+      routes.find((r) => r[0] === "POST" && String(r[1]).includes("orders"))[2]([], { trader: t.trader, symbol: "SOL", kind: "trailing", params: { trail_bps: 80 } });
+      routes.find((r) => r[0] === "POST" && String(r[1]).includes("orders"))[2]([], { trader: t.trader, symbol: "SOL", kind: "cross", params: { ref_symbol: "BTC", direction: "below", level: round(marks.BTC * 0.995), action: { close_pct: 50 } } });
+      setTimeout(() => emit({ type: "step", order_id: sid, kind: "demo", step: "source", slot, detail: "mock: tape replayed as invented marks" }), 600);
+      return { session_id: sid, trader: t.trader };
+    }],
+    ["GET", /^\/api\/fees$/, (_, __, q) => {
+      const out = { builder: BUILDER, onboarded: false, status: { registered: true, fee_bps: 5, can_deposit: false }, simulated_builder_fees_usdc: fees, fills };
+      const v = Number(q.get("volume"));
+      if (v > 0) { const pf = v * 0.0004; out.estimate = { volume_usdc: v, phoenix_taker_fee_bps: 4, phoenix_fee_usdc: pf, builder_fee_bps: 5, builder_fee_usdc: (v - pf) * 0.0005 }; }
+      return out;
+    }],
+  ];
+
+  function step() {
+    slot += 3;
+    const now = Date.now();
+    for (const s of Object.keys(marks)) {
+      const drift = s === "SOL" ? 0.0006 : 0.0004;
+      marks[s] = round(marks[s] * (1 + (Math.random() - 0.48) * drift * 2));
+      emit({ type: "mark", symbol: s, price: marks[s], slot, ts: now });
+    }
+    for (const o of orders.values()) {
+      if (o.view.state !== "armed") continue;
+      const t = traders.get(o.view.trader);
+      const pos = t && t.positions.find((p) => p.symbol === o.view.symbol);
+      if (!pos) continue;
+      const m = marks[o.view.symbol];
+      const long = pos.side === "long";
+      if (o.view.kind === "trailing" || o.view.kind === "bracket") {
+        const bps = o.view.params.trail_bps;
+        o.high = o.high == null ? m : long ? Math.max(o.high, m) : Math.min(o.high, m);
+        const want = long ? Math.floor((o.high * (10000 - bps)) / 10000 / TICK) * TICK : Math.ceil((o.high * (10000 + bps)) / 10000 / TICK) * TICK;
+        const crossed = o.stop != null && (long ? m <= o.stop : m >= o.stop);
+        if (crossed) { fire(o, pos, m, `mark ${m.toFixed(2)} crossed the stop ${o.stop.toFixed(2)}`); continue; }
+        const minStep = (o.view.params.min_step_ticks ?? 5) * TICK;
+        const better = o.stop == null || (long ? want - o.stop >= minStep - 1e-9 : o.stop - want >= minStep - 1e-9);
+        if (better && slot - o.last >= (o.view.params.min_interval_slots ?? 25)) {
+          const first = o.stop == null;
+          o.stop = round(want); o.last = slot;
+          emit({ type: "step", order_id: o.view.order_id, kind: o.view.kind, step: first ? "armed" : "ratchet", slot, detail: `stop ${first ? "placed" : "moved"} to ${o.stop.toFixed(2)}, ${(bps / 100).toFixed(2)}% behind the best mark ${o.high.toFixed(2)}` });
+          emit({ type: "sim", order_id: o.view.order_id, ok: true, units: 41230 + Math.floor(Math.random() * 900), error: null, fill: null, stop_after: o.stop });
+        }
+        if (o.view.kind === "bracket" && (long ? m >= o.view.params.take_profit_price : m <= o.view.params.take_profit_price)) fire(o, pos, m, `mark reached the take-profit ${o.view.params.take_profit_price}`);
+      } else if (o.view.kind === "cross") {
+        const r = marks[o.view.params.ref_symbol];
+        const hit = o.view.params.direction === "below" ? r <= o.view.params.level : r >= o.view.params.level;
+        if (hit) fire(o, pos, m, `${o.view.params.ref_symbol} ${r.toFixed(2)} went ${o.view.params.direction} ${o.view.params.level}`);
+      } else if (o.view.kind === "time_exit") {
+        if (now >= o.view.params.at_unix_ms) fire(o, pos, m, "exit time reached");
+      } else if (o.view.kind === "drawdown_guard") {
+        if ((pos.unrealized_pnl_usdc ?? 0) <= -o.view.params.max_loss_usdc) fire(o, pos, m, `loss ${(-pos.unrealized_pnl_usdc).toFixed(2)} USDC reached the limit`);
+      }
+    }
+  }
+  function fire(o, pos, m, why) {
+    const pct = o.view.params.close_pct ?? o.view.params.action?.close_pct ?? 100;
+    const lots = Math.floor((pos.base_lots * pct) / 100);
+    const quote = lots * (pos.size / pos.base_lots) * m;
+    const pfee = quote * 0.0004;
+    const bfee = Math.floor((quote - pfee) * 0.0005 * 1e6) / 1e6;
+    fees += bfee; fills += 1;
+    o.view.state = "fired"; o.view.detail = why;
+    emit({ type: "step", order_id: o.view.order_id, kind: o.view.kind, step: "fired", slot, detail: why });
+    emit({ type: "sim", order_id: o.view.order_id, ok: true, units: 88120, error: null, fill: { lots, avg_price: m, quote_usdc: quote, phoenix_fee_usdc: pfee, builder_fee_usdc: bfee }, stop_after: null });
+    o.view.state = "done"; o.view.detail = `${why}; closed ${pct}% in simulation`;
+    emit({ type: "order", order: orderView(o) });
+  }
+  setInterval(step, 500);
+
+  return {
+    async handle(method, path, body) {
+      await new Promise((r) => setTimeout(r, 120));
+      const [p, qs] = path.split("?");
+      for (const [m, re, fn] of routes) {
+        const hit = m === method && p.match(re);
+        if (hit) return fn(hit.slice(1).map(decodeURIComponent), body, new URLSearchParams(qs || ""));
+      }
+      throw new Error(`mock: no route for ${method} ${p}`);
+    },
+    stream() {
+      const src = { readyState: 1, onmessage: null, onopen: null, onerror: null, close() { listeners.delete(l); src.readyState = 2; } };
+      const l = (e) => src.onmessage && src.onmessage({ data: JSON.stringify(e) });
+      listeners.add(l);
+      setTimeout(() => src.onopen && src.onopen(), 0);
+      return src;
+    },
+  };
+}

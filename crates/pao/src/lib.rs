@@ -1,10 +1,13 @@
 //! Phoenix advanced orders: trailing stops and cross-market conditionals for Phoenix perps,
 //! placed through Flight. Shadow mode only: transactions are built and simulated, never sent.
 
+pub mod account;
+pub mod app;
 pub mod chain;
 pub mod core;
 pub mod cross;
 pub mod delegate;
+pub mod delegation;
 pub mod events;
 pub mod executor;
 pub mod feed;
