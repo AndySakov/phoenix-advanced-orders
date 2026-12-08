@@ -22,6 +22,12 @@
 //! target's mark is already through it). The simulated post-state is fed back as the next
 //! position read, which shows the order finishing without a second transaction.
 //!
+//! `shadow bracket <trader_account> <SYMBOL> <trail_bps> <take_profit> <mark|live>`: arm a
+//! bracket at the mark (a trailing stop leg and a take-profit leg in one native position
+//! conditional order), replace the trader's live stop with it in one transaction (cancel +
+//! Flight-wrapped place), then decode both legs from the conditional-orders account as the
+//! simulation left it.
+//!
 //! Flight transactions name our registered builder (`our_builder`, 5 bps). With
 //! `--stand-in-builder` they name someone else's registered builder instead, by public key
 //! only.
@@ -119,6 +125,18 @@ async fn main() -> anyhow::Result<()> {
             )
             .await
         }
+        (Some("bracket"), 6) => {
+            let mark = mark(&args[2], &args[5]).await?;
+            bracket(
+                args[1].parse()?,
+                args[2].clone(),
+                args[3].parse()?,
+                args[4].parse()?,
+                mark,
+                builder,
+            )
+            .await
+        }
         (Some("cross"), 9) => {
             cross(
                 args[1].parse()?,
@@ -135,6 +153,7 @@ async fn main() -> anyhow::Result<()> {
         _ => anyhow::bail!(
             "usage: shadow close <trader> <SYMBOL> <mark|live> [percent] | \
              shadow ratchet <trader> <SYMBOL> <trail_bps> <mark|live> | \
+             shadow bracket <trader> <SYMBOL> <trail_bps> <take_profit> <mark|live> | \
              shadow replay <trader> <SYMBOL> <recording.det> <trail_bps> | \
              shadow cross <trader> <TARGET> <REF> <below|above> <level> <recording.det> <close PCT|stop PRICE> | \
              shadow session <trader> <SYMBOL> <lead_minutes> [--rehearse]; \
@@ -1129,5 +1148,271 @@ async fn session(
         sim.slot,
         report::fill_report(&sim, trader_account, asset_id)?
     );
+    Ok(())
+}
+
+async fn bracket(
+    trader_account: Pubkey,
+    symbol: String,
+    trail_bps: u32,
+    take_profit: f64,
+    mark: f64,
+    builder: Pubkey,
+) -> anyhow::Result<()> {
+    use pao::executor::{NativeStop, simulate_reading};
+    use pao::orders::bracket::{Bracket, BracketConfig, Step};
+    use pao::trailing::{PositionSide, Trail, TrailConfig};
+    use phoenix_rise::accounts::conditional_orders::ConditionalOrders;
+    use phoenix_rise::ix::prelude::get_conditional_orders_address;
+    use phoenix_rise::math::quantities::Ticks;
+
+    let metadata = metadata_from_json(&std::fs::read("data/exchange/exchange.json")?)?;
+    let store = store_from_json(&std::fs::read("data/exchange/snapshot.json")?)?;
+    let asset_id = metadata
+        .get_market(&symbol)
+        .ok_or_else(|| anyhow::anyhow!("unknown {symbol}"))?
+        .asset_id;
+    let calc = metadata
+        .get_market_calculator(&symbol)
+        .expect("known market");
+    let price = |t: u64| calc.ticks_to_price(Ticks::new(t));
+    let executor = Executor::new(&metadata, store, builder);
+    let rpc = SolanaRpc::from_env();
+
+    let t = chain::trader(&rpc, trader_account).await?;
+    let base = t
+        .positions
+        .iter()
+        .find(|(id, _)| *id == u64::from(asset_id))
+        .map(|(_, b)| *b)
+        .filter(|b| *b != 0)
+        .ok_or_else(|| anyhow::anyhow!("{trader_account} has no {symbol} position"))?;
+    let side = if base > 0 {
+        PositionSide::Long
+    } else {
+        PositionSide::Short
+    };
+    let co_address = get_conditional_orders_address(&trader_account)?;
+    let co = chain::account_data(&rpc, co_address)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("{trader_account} has no conditional-orders account"))?;
+    let before = ConditionalOrders::try_from_account_bytes(&co)?;
+    let live = report::live_stops(&before, asset_id, side);
+    println!(
+        "trader {trader_account} at slot {}: {symbol} {side:?} {base} base lots",
+        t.slot
+    );
+    println!("  position authority {}", t.position_authority);
+    println!(
+        "  live orders on {symbol} (index, less-than, greater-than): {:?}",
+        report::live_legs(&before, asset_id)
+    );
+
+    let mark_ticks = calc.price_to_ticks(mark)?.as_inner();
+    let tp_ticks = calc.price_to_ticks(take_profit)?.as_inner();
+    let config = BracketConfig {
+        trail: TrailConfig {
+            side,
+            trail: Trail::Bps(trail_bps),
+            min_step: 1,
+            min_interval_slots: 0,
+        },
+        take_profit: tp_ticks,
+    };
+    let (_, armed) = Bracket::arm(
+        config,
+        t.slot,
+        mark_ticks,
+        live.first().map(|(_, p)| *p),
+        pao::trailing::DEFAULT_BACKSTOP_SLOTS,
+    )
+    .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let Step::Armed {
+        stop: stop_ticks,
+        take_profit: tp_ticks,
+        ..
+    } = armed
+    else {
+        unreachable!()
+    };
+    let stop = NativeStop::with_slippage(side, stop_ticks, 200);
+    let tp = NativeStop::with_slippage(side, tp_ticks, 200);
+    println!(
+        "bracket at mark {}: stop leg {} (IOC at {}), take-profit leg {} (IOC at {})",
+        price(mark_ticks),
+        price(stop_ticks),
+        price(stop.execution_ticks),
+        price(tp_ticks),
+        price(tp.execution_ticks),
+    );
+
+    let pa_lamports = chain::lamports(&rpc, t.position_authority).await?;
+    let fee_payer = if pa_lamports > 0 {
+        t.position_authority
+    } else {
+        t.authority
+    };
+    let who = Delegation {
+        trader_account,
+        signer: t.position_authority,
+        subaccount_index: t.subaccount_index,
+    };
+    let ixs = match live.first() {
+        Some((index, _)) => {
+            println!("replacing the trader's stop #{index} (cancel + place, one transaction)");
+            executor.ratchet_bracket(who, &metadata, &symbol, *index, stop, tp)?
+        }
+        None => vec![executor.wrap(
+            executor.place_bracket(who, &metadata, &symbol, stop, tp)?,
+            who,
+        )?],
+    };
+    let tx = unsigned_transaction(&ixs, fee_payer);
+    let sim = simulate_reading(&rpc, &tx, &[co_address]).await?;
+    println!(
+        "\n== real position authority, flight: {} bytes, slot {}, units {:?}, err {} (simulated, never sent)",
+        tx.len(),
+        sim.slot,
+        sim.units_consumed,
+        sim.err.as_ref().map_or("none".into(), |e| e.to_string())
+    );
+    for l in sim
+        .logs
+        .iter()
+        .filter(|l| l.contains("failed") || l.contains("Error"))
+    {
+        println!("  {l}");
+    }
+    if sim.err.is_none()
+        && let Some(Some(after)) = sim.accounts.first()
+    {
+        let after = ConditionalOrders::try_from_account_bytes(after)?;
+        let legs = report::live_legs(&after, asset_id);
+        println!("  live orders on {symbol} after (index, less-than, greater-than): {legs:?}");
+        for (i, less, greater) in &legs {
+            println!(
+                "    #{i}: less-than {}, greater-than {}",
+                less.map_or("-".into(), |p| price(p).to_string()),
+                greater.map_or("-".into(), |p| price(p).to_string()),
+            );
+        }
+        if let Some((index, _, _)) = legs.first() {
+            keeper_rehearsal(
+                &executor, &metadata, &rpc, who, fee_payer, &symbol, &ixs, *index, side, mark_ticks,
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+/// Does Phoenix retire the other leg when one fires? Re-runs the bracket placement with the
+/// take-profit leg moved just through the mark, then Phoenix's `ExecuteConditionalOrders` for
+/// that leg, "signed" by Phoenix's market authority with signature checks off, in one
+/// simulated transaction. Then decodes what is left of the order and the position.
+#[allow(clippy::too_many_arguments)]
+async fn keeper_rehearsal(
+    executor: &Executor<'_>,
+    metadata: &phoenix_rise::api::PhoenixMetadata,
+    rpc: &SolanaRpc,
+    who: Delegation,
+    fee_payer: Pubkey,
+    symbol: &str,
+    placed: &[solana_instruction::Instruction],
+    index: u8,
+    side: pao::trailing::PositionSide,
+    mark_ticks: u64,
+) -> anyhow::Result<()> {
+    use pao::executor::{NativeStop, simulate_reading};
+    use pao::trailing::PositionSide;
+    use phoenix_rise::accounts::conditional_orders::ConditionalOrders;
+    use phoenix_rise::ix::conditional_order::{
+        ConditionalOrderKeeperAccounts, create_execute_conditional_orders_ix,
+    };
+    use phoenix_rise::ix::prelude::{Direction, get_conditional_orders_address};
+
+    let market = metadata
+        .get_market(symbol)
+        .ok_or_else(|| anyhow::anyhow!("unknown {symbol}"))?;
+    let keys = metadata.keys();
+    let authority: Pubkey = keys.current_authorities.market_authority.parse()?;
+    // 0.5% through the mark, so the leg's trigger is met.
+    let (tp_trigger, direction) = match side {
+        PositionSide::Long => (mark_ticks * 995 / 1000, Direction::GreaterThan),
+        PositionSide::Short => (mark_ticks * 1005 / 1000, Direction::LessThan),
+    };
+    let stop_trigger = match side {
+        PositionSide::Long => tp_trigger * 98 / 100,
+        PositionSide::Short => tp_trigger * 102 / 100,
+    };
+    let stop = NativeStop::with_slippage(side, stop_trigger, 200);
+    let tp = NativeStop::with_slippage(side, tp_trigger, 200);
+    let mut ixs: Vec<_> = placed[..placed.len() - 1].to_vec();
+    ixs.push(executor.wrap(
+        executor.place_bracket(who, metadata, symbol, stop, tp)?,
+        who,
+    )?);
+    let parse = |s: &String| -> anyhow::Result<Pubkey> { Ok(s.parse()?) };
+    let accounts = ConditionalOrderKeeperAccounts::builder()
+        .signer(authority)
+        .market_authority(authority)
+        .trader_account(who.trader_account)
+        .perp_asset_map(parse(&keys.perp_asset_map)?)
+        .orderbook(parse(&market.market_pubkey)?)
+        .global_trader_index(
+            keys.global_trader_index
+                .iter()
+                .map(parse)
+                .collect::<anyhow::Result<_>>()?,
+        )
+        .active_trader_buffer(
+            keys.active_trader_buffer
+                .iter()
+                .map(parse)
+                .collect::<anyhow::Result<_>>()?,
+        )
+        .build()?;
+    ixs.push(create_execute_conditional_orders_ix(accounts, index, direction)?.into());
+    let co_address = get_conditional_orders_address(&who.trader_account)?;
+    let tx = unsigned_transaction(&ixs, fee_payer);
+    let sim = simulate_reading(rpc, &tx, &[co_address, who.trader_account]).await?;
+    println!(
+        "\n== keeper rehearsal: take-profit leg placed through the mark, then ExecuteConditionalOrders #{index} {direction:?} as Phoenix's market authority {authority} (signature checks off, simulated, never sent): {} bytes, units {:?}, err {}",
+        tx.len(),
+        sim.units_consumed,
+        sim.err.as_ref().map_or("none".into(), |e| e.to_string())
+    );
+    for l in sim
+        .logs
+        .iter()
+        .filter(|l| l.contains("failed") || l.contains("Error"))
+    {
+        println!("  {l}");
+    }
+    if sim.err.is_none() {
+        let asset_id = market.asset_id;
+        if let Some(Some(after)) = sim.accounts.first() {
+            let after = ConditionalOrders::try_from_account_bytes(after)?;
+            println!(
+                "  live orders on {symbol} after the firing (index, less-than, greater-than): {:?}",
+                report::live_legs(&after, asset_id)
+            );
+        }
+        if let Some(Some(trader)) = sim.accounts.get(1) {
+            println!(
+                "  position after the firing: {} base lots",
+                chain::base_lots(trader, u64::from(asset_id))?
+            );
+        }
+        let fills = sim
+            .events
+            .iter()
+            .filter(|e| {
+                matches!(e, phoenix_rise::events::MarketEvent::TradeSummary(t)
+                    if t.trader == who.trader_account.to_bytes())
+            })
+            .count();
+        println!("  keeper fill events for the trader: {fills}");
+    }
     Ok(())
 }

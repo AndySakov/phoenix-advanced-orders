@@ -12,7 +12,23 @@
   `CancelLegs` so the other leg can't fire on a later position.
 - The stop never reaches the take-profit: it trails the high-water mark, and a mark at or past
   the take-profit ends the bracket. Arming refuses a take-profit at or through the mark.
-- Not verified yet: whether Phoenix deactivates the other leg itself when one fires.
+- Verified in simulation (`shadow bracket`, 2026-12-08, saved in `data/shadow/bracket-*.txt`):
+  - placing the two-leg order as the real position authority, Flight-wrapped, replacing the
+    trader's live stop in the same transaction: a SOL long (4jFc9m, 83 lots), a short with no
+    stop (nf6FHe, 100 lots) and a short that had its own two-leg TP/SL (aABWRc, 638 lots). The
+    post-state holds one order with both legs at the engine's prices.
+  - **Phoenix retires the other leg itself.** Keeper rehearsal: the same transaction with the
+    take-profit leg placed 0.5% through the mark, then `ExecuteConditionalOrders` for that leg
+    "signed" by Phoenix's market authority (signature checks off). The position goes to 0, one
+    fill, and the order has no active leg left, on all three traders. The engine's
+    `CancelLegs` stays as a guard for a partial fill.
+  - Replacing a trader's own two-leg TP/SL cancels their take-profit too; the bracket's
+    take-profit replaces it.
+- Observation, not a claim: in the keeper rehearsal the conditional fill succeeded with our
+  not-yet-onboarded builder, unlike a Flight-wrapped market close. Not checked whether any
+  builder fee was recorded.
+- Not verified: the real keeper firing on mainnet (rehearsal signs as Phoenix's market
+  authority in simulation).
 
 ## Time exit (`pao::orders::time_exit`)
 - Fires on the first clock read at or after `at_unix_ms`, once. Client order id is
@@ -23,3 +39,4 @@
 ## Log
 - 2026-12-08 19:40 EAT: state machines, unit tests, `Executor::place_bracket` and
   `ratchet_bracket`.
+- 19:55 EAT: `shadow bracket` with a keeper rehearsal; three saved runs.
