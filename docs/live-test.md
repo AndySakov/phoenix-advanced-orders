@@ -16,3 +16,8 @@ Until `pao app` serves the UI: `python3 -m http.server 8411 --bind 127.0.0.1 -d 
 - Wallet: with Phantom or Solflare unlocked, Connect appears top right. In mock mode, opening your own trader and pressing "Delegate the app key" shows the Review with a failing "real transaction" check and no Sign button (the refusal path).
 - Wordmark top left reads "Ratchet, Advanced orders for Phoenix"; the tab has a red staircase favicon.
 - Open `/?mock=1&api=https://example.com`: the footer says the `?api` was ignored. (failure case)
+
+## [ladder] scale-out
+Library only so far, nothing in the app yet. From `~/Code/rust/pao-live`:
+- `cargo test -p pao --lib orders::scale_out` -> 16 passed.
+- Failure case: `bad_ladders_are_refused` covers levels over 100%, a zero or negative price, and duplicate levels.

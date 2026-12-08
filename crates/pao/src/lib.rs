@@ -10,6 +10,7 @@ pub mod events;
 pub mod executor;
 pub mod feed;
 pub mod mark;
+pub mod orders;
 pub mod recording;
 pub mod register;
 pub mod report;
