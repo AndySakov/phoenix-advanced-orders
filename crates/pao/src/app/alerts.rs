@@ -22,7 +22,31 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, mpsc};
 
 use super::types::{Event, OrderState, OrderView};
-use super::{ApiError, Topic, bad, now_ms, pubkey};
+use super::{ApiError, bad, pubkey};
+use crate::runtime::Published;
+
+/// Whom an alert is about: a live trader, or a demo session.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Topic {
+    Trader(String),
+    Session(String),
+}
+
+impl Topic {
+    fn of(p: &Published) -> Option<Self> {
+        match (&p.session, &p.trader) {
+            (Some(s), _) => Some(Self::Session(s.clone())),
+            (None, Some(t)) => Some(Self::Trader(t.clone())),
+            (None, None) => None,
+        }
+    }
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
 
 const MAX_REGISTRATIONS: usize = 200;
 const MAX_URL: usize = 512;
@@ -267,7 +291,7 @@ impl Policy {
 
 /// The alert routes, and a task deriving alerts from `events`. Call inside a tokio runtime.
 pub fn router<S: Clone + Send + Sync + 'static>(
-    events: &broadcast::Sender<(Topic, Event)>,
+    events: broadcast::Receiver<Published>,
     policy: Policy,
 ) -> Router<S> {
     let alerts = Alerts {
@@ -275,7 +299,7 @@ pub fn router<S: Clone + Send + Sync + 'static>(
         out: broadcast::channel(256).0,
         policy,
     };
-    tokio::spawn(dispatch(alerts.clone(), events.subscribe()));
+    tokio::spawn(dispatch(alerts.clone(), events));
     Router::new()
         .route("/api/alerts", post(register).get(list).delete(unregister))
         .route("/api/alerts/test", post(test_alert))
@@ -283,11 +307,14 @@ pub fn router<S: Clone + Send + Sync + 'static>(
         .with_state(alerts)
 }
 
-async fn dispatch(alerts: Alerts, mut rx: broadcast::Receiver<(Topic, Event)>) {
+async fn dispatch(alerts: Alerts, mut rx: broadcast::Receiver<Published>) {
     let mut deriver = Deriver::default();
     loop {
         let (topic, event) = match rx.recv().await {
-            Ok(x) => x,
+            Ok(p) => match Topic::of(&p) {
+                Some(t) => (t, p.event),
+                None => continue,
+            },
             Err(broadcast::error::RecvError::Lagged(_)) => continue,
             Err(broadcast::error::RecvError::Closed) => return,
         };

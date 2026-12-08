@@ -9,3 +9,17 @@ Until the runtime is wired into `pao app` (PR #46), from a checkout:
 3. Failure case: the cross order's closes fail `TraderCapabilityDenied` with the plain-language
    reason (our builder isn't onboarded); the cross ends `"state":"error"` after 3 tries, and
    the trailing order's backstop stops after 3 closes with `"state":"error"`.
+
+## Wired into the app (PR #46)
+1. Demo: `curl -s -XPOST -H 'content-type: application/json' -d '{"speed":32}' http://127.0.0.1:8400/api/demo`,
+   then open `http://127.0.0.1:8400/api/stream?session=demo-N` within 1.5 s: the `source` step,
+   two `order` events, `armed at mark 59.xx → native stop …`, a `sim` with `"ok":true`, marks.
+   It ends with a `step` "replay finished: …" and the stream closes.
+2. Live order: open `http://127.0.0.1:8400/api/stream?trader=4jFc9mvciEyVPYmtRMkvt9x935i7K75uj55GwngHvMAF`
+   (live SOL marks every ~200 ms), then POST
+   `{"trader":"4jFc9mvciEyVPYmtRMkvt9x935i7K75uj55GwngHvMAF","symbol":"SOL","kind":"trailing","params":{"trail_bps":30}}`
+   to `/api/orders`: the stream shows `armed` and `sim ok` with `stop_after`;
+   `GET /api/orders?trader=4jFc9m…` lists it.
+3. Failure cases: `"symbol":"BTC"` gives 422 "…has no BTC position"; `"kind":"bracket"` gives 422
+   "bracket orders aren't in the runtime yet" (until [orders] #38); `DELETE /api/orders/ord-1`
+   twice returns it `cancelled` both times.
