@@ -849,11 +849,11 @@ function ticket(V, { onArmed, isReplay }) {
       }
       case "scale_out": {
         const b = build();
-        if (b.error) return `Close the ${side} in pieces as the mark reaches each level, each once, with reduce-only market orders. ${now}.`;
+        if (b.error) return `Close the ${side} in pieces as the mark reaches each level, each level once. ${now}.`;
         const lv = [...b.params.levels].sort((a, c) => (long ? a.price - c.price : c.price - a.price));
         const total = lv.reduce((a, l) => a + l.pct, 0);
         const already = m != null ? lv.filter((l) => (long ? m >= l.price : m <= l.price)) : [];
-        return `Close ${lv.map((l) => `${l.pct}% at ${fmt.price(l.price)}`).join(", ")} of the ${side}, each level once, with reduce-only market orders sized from the position now${total < 100 ? `; ${100 - total}% stays open` : ""}. ${now}.${already.length ? ` ${already.length === 1 ? "One level is" : `${already.length} levels are`} already reached and would fire at once.` : ""}`;
+        return `Close ${lv.map((l) => `${l.pct}% at ${fmt.price(l.price)}`).join(", ")} of the ${side}, each level once${total < 100 ? `; ${100 - total}% stays open` : ""}. Each level becomes a native take-profit leg on Phoenix, and if the keeper leaves part of a level, a reduce-only close takes the rest 20 slots later. ${now}.${already.length ? ` ${already.length === 1 ? "One level is" : `${already.length} levels are`} already reached and would close at once.` : ""}`;
       }
       case "drawdown_guard": {
         const pnl = (V.trader?.positions || []).reduce((a, x) => a + (x.unrealized_pnl_usdc ?? 0), 0);
