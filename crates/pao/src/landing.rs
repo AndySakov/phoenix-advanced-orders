@@ -51,7 +51,11 @@ pub struct Landed {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LandError {
     /// No status by the deadline and no proof of expiry: it may still land. Not resent.
-    Unknown { signature: String },
+    /// [`settle`] says later whether it landed or can no longer land.
+    Unknown {
+        signature: String,
+        last_valid_block_height: u64,
+    },
     /// The RPC refused the transaction, so it was not forwarded. Not retried.
     Rejected { signature: String, message: String },
     /// Both attempts expired without landing.
@@ -61,7 +65,7 @@ pub enum LandError {
 impl fmt::Display for LandError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Unknown { signature } => write!(
+            Self::Unknown { signature, .. } => write!(
                 f,
                 "{signature} has no status yet and may still land; not resending"
             ),
@@ -206,23 +210,57 @@ async fn confirm(
         if let Ok(height) = rpc.block_height().await
             && height > last_valid
         {
-            match rpc.signature_status(signature, true).await {
-                Ok(None) => return Ok(None),
-                Ok(Some(s)) => {
-                    if let Some(landed) = landed(signature, &s) {
-                        return Ok(Some(landed));
-                    }
-                }
-                Err(_) => {}
+            match settle_signature(rpc, signature, last_valid).await {
+                Ok(Settled::Landed(landed)) => return Ok(Some(landed)),
+                Ok(Settled::Expired) => return Ok(None),
+                Ok(Settled::Pending) | Err(_) => {}
             }
         }
         if tokio::time::Instant::now() >= deadline {
             return Err(LandError::Unknown {
                 signature: signature.to_string(),
+                last_valid_block_height: last_valid,
             });
         }
         tokio::time::sleep(timing.poll).await;
     }
+}
+
+/// Where a send stands that [`land`] left as [`LandError::Unknown`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Settled {
+    Landed(Landed),
+    /// The finalized block height is past its blockhash's last valid height and the ledger has
+    /// no status for it: it can never land.
+    Expired,
+    /// Not landed, or only processed, and still able to land: ask again later.
+    Pending,
+}
+
+/// Whether `signature` (from [`LandError::Unknown`], with its `last_valid_block_height` as
+/// `last_valid`) landed, can no
+/// longer land, or is still pending. Read-only.
+pub async fn settle(
+    rpc: &impl LandingRpc,
+    signature: &str,
+    last_valid: u64,
+) -> anyhow::Result<Settled> {
+    settle_signature(rpc, &signature.parse()?, last_valid).await
+}
+
+async fn settle_signature(
+    rpc: &impl LandingRpc,
+    signature: &Signature,
+    last_valid: u64,
+) -> anyhow::Result<Settled> {
+    // Height before status: once the finalized height is past `last_valid`, a status that is
+    // missing after it can never appear.
+    let height = rpc.block_height().await?;
+    Ok(match rpc.signature_status(signature, true).await? {
+        Some(s) => landed(signature, &s).map_or(Settled::Pending, Settled::Landed),
+        None if height > last_valid => Settled::Expired,
+        None => Settled::Pending,
+    })
 }
 
 fn landed(signature: &Signature, s: &SigStatus) -> Option<Landed> {
@@ -337,6 +375,11 @@ fn check_signed(
         "the signer left a signature missing"
     );
     Ok(signed.signatures[0])
+}
+
+/// Reads wire bytes (legacy or v0, signed or with zeroed slots) back into a transaction.
+pub fn from_wire(bytes: &[u8]) -> anyhow::Result<VersionedTransaction> {
+    wincode::deserialize_exact(bytes).map_err(|e| anyhow::anyhow!("not a transaction: {e}"))
 }
 
 /// The transaction's wire bytes.
