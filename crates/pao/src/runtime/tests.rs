@@ -1458,7 +1458,6 @@ async fn auto_protect_picks_up_a_position_opened_after_arming_when_polled() {
     );
 }
 
-
 /// Closes that each fill only 100 of the 482 lots still make progress, so the guard keeps
 /// closing (482, 382, 282, 182, 82) until the position is flat. Only closes that leave the
 /// position where it was count toward the 3-try cap.
