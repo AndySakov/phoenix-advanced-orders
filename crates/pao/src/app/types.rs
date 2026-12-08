@@ -142,8 +142,13 @@ pub fn validate(spec: &OrderSpec) -> Result<(), String> {
 pub struct Fees {
     pub builder: String,
     pub onboarded: bool,
+    /// Builder fees in every filled simulation since the server started, live orders and demo
+    /// replays. Simulated: nothing was sent.
     pub simulated_builder_fees_usdc: f64,
     pub fills: u64,
+    /// The part of the above from demo replays.
+    pub demo_fills: u64,
+    pub demo_builder_fees_usdc: f64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]

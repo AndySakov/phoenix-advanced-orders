@@ -58,7 +58,7 @@ async fn call_with(
 }
 
 #[tokio::test]
-async fn health_says_shadow_mode_and_lists_stubs() {
+async fn health_says_shadow_mode_and_nothing_is_stubbed() {
     let (status, body) = call(&app(), "GET", "/api/health", None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["ok"], true);
@@ -69,7 +69,7 @@ async fn health_says_shadow_mode_and_lists_stubs() {
         "FcweyJuwZBfkPfvvwu7gGi2LzvebgJZKvCAKnDEWaUA8"
     );
     assert_eq!(body["builder_onboarded"], false);
-    assert!(body["stubs"].as_array().unwrap().contains(&json!("fees")));
+    assert_eq!(body["stubs"], json!([]));
 }
 
 #[tokio::test]
@@ -588,4 +588,72 @@ async fn a_scale_out_with_impossible_levels_is_refused() {
         assert_eq!(status, StatusCode::BAD_REQUEST, "{levels}");
         assert_eq!(body["error"], error);
     }
+}
+
+fn filled(order_id: &str, lots: u64, builder_fee_usdc: f64) -> Event {
+    Event::Sim {
+        order_id: order_id.into(),
+        ok: true,
+        units: Some(60_000),
+        error: None,
+        fill: Some(Fill {
+            lots,
+            avg_price: 61.8,
+            quote_usdc: lots as f64 * 0.618,
+            phoenix_fee_usdc: 0.01,
+            builder_fee_usdc,
+        }),
+        stop_after: None,
+    }
+}
+
+#[tokio::test]
+async fn fees_add_up_every_filled_simulation_and_say_which_were_demos() {
+    let (tx, rx) = broadcast::channel(16);
+    let fees = Arc::<Mutex<FeeTally>>::default();
+    let task = tokio::spawn(tally(rx, fees.clone()));
+    let live = || Topic::Trader(TRADER.into());
+    tx.send((live(), filled("ord-1", 482, 0.1487))).unwrap();
+    tx.send((
+        Topic::Session("demo-1".into()),
+        filled("demo-trail", 100, 0.05),
+    ))
+    .unwrap();
+    // A failed simulation and an IOC that filled nothing pay no fee.
+    tx.send((
+        live(),
+        Event::Sim {
+            order_id: "ord-2".into(),
+            ok: false,
+            units: Some(40_000),
+            error: Some("TraderCapabilityDenied".into()),
+            fill: None,
+            stop_after: None,
+        },
+    ))
+    .unwrap();
+    tx.send((live(), filled("ord-3", 0, 0.0))).unwrap();
+    drop(tx);
+    task.await.unwrap();
+    let t = fees.lock().unwrap();
+    assert_eq!((t.fills, t.demo_fills), (2, 1));
+    assert!((t.builder_fees_usdc - 0.1987).abs() < 1e-9);
+    assert!((t.demo_builder_fees_usdc - 0.05).abs() < 1e-9);
+}
+
+#[tokio::test]
+async fn the_fees_route_starts_at_zero_for_our_builder() {
+    let (status, body) = call(&app(), "GET", "/api/fees", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body,
+        json!({
+            "builder": "FcweyJuwZBfkPfvvwu7gGi2LzvebgJZKvCAKnDEWaUA8",
+            "onboarded": false,
+            "simulated_builder_fees_usdc": 0.0,
+            "fills": 0,
+            "demo_fills": 0,
+            "demo_builder_fees_usdc": 0.0
+        })
+    );
 }
