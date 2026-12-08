@@ -390,7 +390,8 @@ caption { text-align: left; font-weight: 700; padding-bottom: 12px; font-size: 1
 .copy { position: absolute; top: 8px; right: 8px; font: 600 0.78rem var(--sans); background: var(--board); color: var(--ink); border: 0; border-radius: 4px; padding: 6px 10px; cursor: pointer; min-height: 32px; }
 .copy:hover { background: #fff; }
 .run .note { font-size: 0.85rem; }
-.run .plate-line { color: var(--on-black); border-color: var(--on-black); justify-self: start; margin-top: 8px; }
+.run-links { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 8px; }
+.run .plate-line { color: var(--on-black); border-color: var(--on-black); white-space: normal; }
 .run .plate-line:hover { background: #26302c; }
 
 .foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 16px 32px; padding: 32px var(--pad); border-top: 2px solid var(--ink); background: var(--wall); }
