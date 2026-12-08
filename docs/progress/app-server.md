@@ -38,5 +38,5 @@ flag the server answers only to 127.0.0.1 / localhost.
 ## Next
 1. Replace stubs as account / delegation / runtime / fees merge.
 2. `/api/demo` running the engine (trailing + cross) with sim events.
-3. Follow-up: anyone can cancel any order by id (no ownership: shadow mode, but griefable
-   in public). Bind cancel to the wallet once wallet auth exists.
+3. Cancel is bound to the client that placed the order (403 otherwise). Follow-up: bind
+   orders to a wallet signature once wallet sign-in exists; order ids are sequential.
