@@ -86,3 +86,9 @@ At https://ratchet-app.teminife.com, Watch trader PFaQCgKcY7Zq46Svam4GPveopudgUU
 3. The chart has no slot range under it.
 4. Owner wallet, Enable trading: the Review says what it does in three plain lines, "All N checks passed…", and what leaves your wallet in SOL. Program and instruction names, the per-check list and logs sit under "Technical details". After signing: "Sent by your wallet. View on Solscan".
 5. Failure case: if a check fails, the Checks row names it in red and Sign is not offered.
+
+## Markets other than SOL
+1. Start page, Watch a public trader: chips SOL (pressed), BTC, ETH, SUI, BNB, ZEC, LINK, plus any market your own accounts hold. Click BTC: "Looking for traders with an open BTC position. This can take a minute." then a list of BTC traders. A second click on a market you already loaded is instant.
+2. A market with no traders reads "No traders with an open LINK position right now…". A failed scan shows Retry for that market only.
+3. Watch a BTC trader (e.g. 134fCUtQ6MTvFYgnXwWoGS4zBBrzc44Sa7my2yzw7yuQ): summary strip filled, positions row in BTC, chart titled for BTC, ticket previews quote the BTC mark, Alerts → New alert offers BTC with the BTC mark prefilled.
+4. Back to the start page: the BTC chip is still pressed.

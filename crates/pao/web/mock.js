@@ -106,7 +106,7 @@ export function createMock() {
       const t = traders.get(addr) || makeTrader(addr, fakeAddress(`o${addr}`));
       return refresh(t);
     }],
-    ["GET", /^\/api\/sample-traders/, () => samples.map((t) => ({ trader: t.trader, symbol: t.positions[0].symbol, side: t.positions[0].side, size: t.positions[0].size, has_stop: t.stops.length > 0 }))],
+    ["GET", /^\/api\/sample-traders$/, (_, __, q) => samples.filter((t) => t.positions[0].symbol === (q.get("symbol") || "SOL")).map((t) => ({ trader: t.trader, symbol: t.positions[0].symbol, side: t.positions[0].side, size: t.positions[0].size, has_stop: t.stops.length > 0 }))],
     ["POST", /^\/api\/delegate$/, (_, b) => review(b.owner, b.trader, "DelegateTrader")],
     ["POST", /^\/api\/revoke$/, (_, b) => review(b.owner, b.trader, "DelegateTrader (back to owner)")],
     ["POST", /^\/api\/orders$/, (_, b) => {
