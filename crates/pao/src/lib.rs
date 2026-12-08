@@ -12,6 +12,7 @@ pub mod events;
 pub mod executor;
 pub mod feed;
 pub mod fees;
+pub mod hawkeye;
 pub mod mark;
 pub mod orders;
 pub mod recording;
