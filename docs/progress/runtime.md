@@ -105,3 +105,5 @@ Ping [runtime] in your PR; I'll review or do the wiring if you'd rather.
 ## Re-reading traders (21:20)
 - A trader was read once per world and cached for good: a position opened, flipped or closed on chain after the trader's first order was never seen (watchdog follow-up on #31). Now every `add_order` and every trader stream re-reads the account, then takes off the lots simulated fills have closed (nothing is sent, so the chain never shows them).
 - Still cached between adds: an armed order sees the account as of the last add or stream open, not a flip in between.
+## Streams that fall behind (21:30)
+- A subscriber that lagged the broadcast channel (8192 events) skipped what it missed in silence, so a missed `order` change stayed on screen (watchdog follow-up on #31). A trader stream now gets an `order` event with the current state of each of the trader's orders, then carries on. Demo sessions keep no order views, so they still skip.
