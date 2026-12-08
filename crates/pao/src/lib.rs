@@ -10,11 +10,13 @@ pub mod events;
 pub mod executor;
 pub mod feed;
 pub mod mark;
+pub mod orders;
 pub mod recording;
 pub mod register;
 pub mod report;
 pub mod rpc;
 pub mod session;
+pub mod templates;
 pub mod trailing;
 
 /// Picks rustls' crypto provider. det's archive pulls in aws-lc-rs and Phoenix's HTTP client

@@ -20,3 +20,10 @@ Until `pao app` serves the UI: `python3 -m http.server 8411 --bind 127.0.0.1 -d 
 - Ticket: Trail 6000 is refused ("1 to 5,000 bps", the server's range).
 - Builder fees: "What would a close pay?" with 10000 USDC of SOL shows Phoenix's taker fee and the builder's 5 bps of the rest. Before the fees route lands it says "the server returned no estimate". (failure case)
 - Positions with no Phoenix mark show "no mark", not 0.
+
+## [protect]
+Until `pao app` serves `/api/templates`, from `~/Code/rust/pao-live`:
+- `cargo run -q --bin pao -- templates` -> JSON list of 5 presets: "Protect my gains" (auto_protect,
+  trail_bps 150), "Weekend mode" (auto_protect, 75), "Breakeven after +2%" (breakeven,
+  trigger_profit_pct 2.0), "Trailing stop 1%" (trailing, 100), "Cap my loss at $100" (drawdown_guard, 100).
+- `cargo test -q -p pao --lib -- orders::auto_protect orders::breakeven templates` -> all pass.
