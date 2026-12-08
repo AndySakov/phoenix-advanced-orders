@@ -65,3 +65,13 @@ At https://ratchet-app.teminife.com, Watch trader PFaQCgKcY7Zq46Svam4GPveopudgUU
 2. Hover the "Simulation" chip: "Ratchet follows live prices and shows what it would do. Nothing happens on Phoenix unless you sign it in your own wallet."
 3. Order form, Trailing stop: "A stop on Phoenix follows 0.80% below the highest price and never loosens… If the stop only partly fills, Ratchet closes the rest right after." Advanced shows "Smallest stop move (ticks)", "Wait between moves (blocks)", "Close what's left after (blocks)". Nowhere says keeper, slots, native or app key.
 4. Stream state reads "live", "reconnecting..." or "disconnected".
+
+## Alerts tab and Transactions filters
+At https://ratchet-app.teminife.com, Watch trader PFaQCgKcY7Zq46Svam4GPveopudgUUD8cTvTXjjpibG and open the Alerts tab.
+1. Empty state: "No alerts yet. Get told when a price crosses a level or an order fires." and a "New alert" button.
+2. New alert opens a sentence under the list: When [SOL] mark [crosses above] [current mark] notify [this browser]. Set a price a cent above the mark and Create alert; allow notifications when the browser asks. The row reads "SOL mark crosses above …", This browser, Last fired "never", switch on. The tab label shows "Alerts 1".
+3. When the mark crosses, a system notification "SOL crossed above …" arrives, Last fired shows the time and the switch turns off (one shot).
+4. New alert, When [a Ratchet order] [is armed, fires, fills, closes or fails] notify [this browser]: arm and cancel a trailing stop; a notification arrives for each, and Last fired updates.
+5. New alert, a Ratchet order, notify [a webhook], https://… address: the row shows "Webhook <host>" and "0 sent". Test shows "Test alert delivered: HTTP …"; Delete removes it. From another browser the row reads "A webhook for this trader was set up from another browser…".
+6. Transactions tab: chips All / Fills / Orders / System with counts. System lists "Connected to live prices" (and "Lost live prices, reconnecting" / "Reconnected…" if the server restarts). Fills with none: "No fills yet."
+7. Failure cases: a price of 0 says "Enter a price above zero."; a webhook that isn't https:// says "The webhook must be an https:// address."; with notifications blocked, browser order alerts say so and price alerts show on the page instead.

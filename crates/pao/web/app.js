@@ -234,7 +234,10 @@ function traderView(traderAddr, sessionId) {
     tabs: h("div.tabs", { role: "tablist", "aria-label": "Market" }),
     acctTabs: h("div.acct-tabs", { role: "tablist", "aria-label": "Account" }),
   };
-  const alerts = h("div.alerts-wrap", alertsPanel(sessionId ? { session: sessionId } : { trader: traderAddr }));
+  const alertUi = alertsPanel(sessionId ? { session: sessionId } : { trader: traderAddr }, {
+    symbols: () => symbols(), mark: (s) => V.marks[s], onCount: (n) => { V.alertCount = n; if (els.acctTabs.isConnected) renderAcctTabs(); },
+  });
+  const alerts = h("div.alerts-wrap", alertUi);
   const bodies = { positions: els.positions, orders: els.orders, alerts, tx: els.tx };
   for (const [k, b] of Object.entries(bodies)) { b.id = `acct-${k}`; b.setAttribute("role", "tabpanel"); }
   main.replaceChildren(h("div.trader",
@@ -306,7 +309,7 @@ function traderView(traderAddr, sessionId) {
   }
 
   function renderAcctTabs() {
-    const n = { positions: V.trader?.positions.length, orders: armed().length + orphanStops().length, tx: V.feed.length };
+    const n = { positions: V.trader?.positions.length, orders: armed().length + orphanStops().length, alerts: V.alertCount, tx: V.feed.length };
     const labels = { positions: "Positions", orders: "Open orders", alerts: "Alerts", tx: "Transactions" };
     els.acctTabs.replaceChildren(...Object.keys(labels).map((k) => h("button.acct-tab", {
       type: "button", role: "tab", id: `tab-${k}`, "aria-controls": `acct-${k}`, "aria-selected": String(V.tab === k), tabindex: V.tab === k ? "0" : "-1",
@@ -418,12 +421,19 @@ function traderView(traderAddr, sessionId) {
     const p = V.trader?.positions.find((x) => x.symbol === sym);
     return p && p.base_lots ? `${fmt.num((lots * p.size) / p.base_lots)} ${sym}` : `${fmt.num(lots)} lots`;
   }
+  const TX_FILTERS = [["all", "All"], ["fills", "Fills"], ["orders", "Orders"], ["system", "System"]];
   function renderTx() {
     if (!V.feed.length) { els.tx.replaceChildren(h("p.empty", "No transactions yet.")); renderAcctTabs(); return; }
-    els.tx.replaceChildren(h("div.scroll", h("table.grid.acct-grid",
+    const f = V.txFilter || "all";
+    const rows = f === "all" ? V.feed : V.feed.filter((e) => e.kind === f);
+    const chips = h("div.filters", { role: "group", "aria-label": "Show" }, TX_FILTERS.map(([k, l]) => h("button.fchip", {
+      type: "button", "aria-pressed": String(f === k), onclick: () => { V.txFilter = k; renderTx(); },
+    }, l, h("span.count", String(k === "all" ? V.feed.length : V.feed.filter((e) => e.kind === k).length)))));
+    if (!rows.length) { els.tx.replaceChildren(chips, h("p.empty", `No ${f === "fills" ? "fills" : f === "orders" ? "order activity" : "system events"} yet.`)); renderAcctTabs(); return; }
+    els.tx.replaceChildren(chips, h("div.scroll", h("table.grid.acct-grid",
       h("thead", h("tr", th("Time"), th("What happened"), th("Market"), th("Size", null, ".r"), th("Price", null, ".r"),
         th("Fee", "Phoenix's taker fee, USDC.", ".r"), th("Builder fee", "Ratchet's builder fee, USDC.", ".r"))),
-      h("tbody", V.feed.slice(0, 150).map((e) => h("tr", { class: `k-${e.kind}` },
+      h("tbody", rows.slice(0, 150).map((e) => h("tr", { class: `k-${e.kind}` },
         td("Time", ".mono.muted", fmt.time(e.t)),
         td("What", `.what${e.bad ? ".neg" : ""}`, e.text),
         td("Market", ".sym", e.symbol || h("span.muted", "–")),
@@ -569,6 +579,7 @@ function traderView(traderAddr, sessionId) {
   function onEvent(e) {
     if (e.type === "mark") {
       V.marks[e.symbol] = e.price;
+      alertUi.mark(e.symbol, e.price);
       const arr = (V.series[e.symbol] ||= []);
       arr.push({ slot: e.slot, price: e.price, ts: e.ts });
       if (arr.length > 1500) arr.splice(0, arr.length - 1500);
@@ -610,7 +621,9 @@ function traderView(traderAddr, sessionId) {
   loadTrader(); loadOrders();
   api.templates().then((ts) => { V.templates = Array.isArray(ts) ? ts : []; renderTicket(); }).catch(() => { V.templates = []; });
   let opened = false;
+  let lastState = null;
   stream(sessionId ? { session: sessionId } : { trader: traderAddr }, onEvent, (st) => {
+    if (st !== lastState) { pushFeed({ kind: "system", text: st === "open" ? (lastState ? "Reconnected to live prices" : "Connected to live prices") : st === "retrying" ? "Lost live prices, reconnecting" : "Disconnected" }); lastState = st; }
     // A reconnect usually means the server restarted and forgot its orders: show what it has now.
     if (st === "open") { if (opened) { loadOrders(); if (!sessionId) loadTrader(); } opened = true; }
     els.streamState.textContent = st === "open" ? (sessionId ? "playing" : "live") : st === "retrying" ? "reconnecting..." : "disconnected";
@@ -621,96 +634,190 @@ function traderView(traderAddr, sessionId) {
 // ---------- alerts ----------
 const NOTIFY_KEY = "ratchet.notify";
 const RATCHET_KEY = "ratchet.notify.ratchets";
-function alertsPanel(where) {
-  const tokenKey = `ratchet.alerts.${where.trader ? `t:${where.trader}` : `s:${where.session}`}`;
+function alertsPanel(where, live = {}) {
+  const scope = where.trader ? `t:${where.trader}` : `s:${where.session}`;
+  const tokenKey = `ratchet.alerts.${scope}`;
+  const priceKey = `ratchet.palerts.${scope}`;
+  const lastKey = `ratchet.alerts.last.${scope}`;
   const topic = () => { const token = localStorage.getItem(tokenKey); return token ? { ...where, token } : { ...where }; };
+  const readJSON = (k, d) => { try { return JSON.parse(localStorage.getItem(k)) ?? d; } catch { return d; } };
   const supported = "Notification" in window;
-  let ratchets = localStorage.getItem(RATCHET_KEY) === "1";
-  let notifyOn = supported && Notification.permission === "granted" && localStorage.getItem(NOTIFY_KEY) === "1";
-  const notifyRow = h("div.row");
-  const reg = h("div.stack");
+  // NOTIFY_KEY / RATCHET_KEY: "1" on, "0" created but off, absent not created.
+  const flag = (k) => localStorage.getItem(k);
+  let prices = readJSON(priceKey, []);
+  const last = readJSON(lastKey, {});
+  let hook = null, hookNote = null;
+  const seen = {};
+  const root = h("div.alerts");
+  const list = h("div");
+  const sheet = h("div.sheet", { hidden: true });
   const err = h("p.bad.small", { hidden: true });
-  const fail = (e) => { err.textContent = e.message; err.hidden = false; };
+  const fail = (e) => { err.textContent = e.message || String(e); err.hidden = false; };
+  const savePrices = () => localStorage.setItem(priceKey, JSON.stringify(prices));
+  const fired = (k) => { last[k] = Date.now(); localStorage.setItem(lastKey, JSON.stringify(last)); };
+  const when = (ms) => (ms ? h("span.mono", fmt.time(ms)) : h("span.muted", "never"));
 
-  function renderNotify() {
-    const perm = supported ? Notification.permission : "unsupported";
-    notifyRow.replaceChildren(
-      perm === "unsupported" ? h("span.small.muted", "This browser can't show notifications.")
-        : perm === "denied" ? h("span.small.muted", "Notifications are blocked for this site in the browser's settings.")
-        : notifyOn ? h("div.stack", h("span.row", h("span.small.ok", "Browser notifications on"),
-            h("button.plate.plate-sm.plate-line", { type: "button", onclick: () => { notifyOn = false; localStorage.removeItem(NOTIFY_KEY); renderNotify(); } }, "Turn off")),
-            h("label.row.small", h("input", { type: "checkbox", checked: ratchets, onchange: (ev) => {
-              ratchets = ev.target.checked; if (ratchets) localStorage.setItem(RATCHET_KEY, "1"); else localStorage.removeItem(RATCHET_KEY);
-            } }), "Also when a stop moves"))
-        : h("button.plate.plate-sm", { type: "button", onclick: async () => {
-            if (await Notification.requestPermission() === "granted") { notifyOn = true; localStorage.setItem(NOTIFY_KEY, "1"); }
-            renderNotify();
-          } }, "Notify me in this browser"));
+  async function permit() {
+    if (!supported) return false;
+    if (Notification.permission === "granted") return true;
+    return (await Notification.requestPermission()) === "granted";
+  }
+  function notify(title, body, tag) {
+    if (supported && Notification.permission === "granted") { try { new Notification(title, { body, tag }); return; } catch { /* some browsers only notify from a service worker */ } }
+    toast(body ? `${title}: ${body}` : title);
+  }
+  function toggle(on, label, onclick) {
+    return h("button.switch", { type: "button", role: "switch", "aria-checked": String(on), "aria-label": label, onclick }, h("span"));
+  }
+  const count = () => (flag(NOTIFY_KEY) === "1") + (flag(RATCHET_KEY) === "1") + (hook ? 1 : 0) + prices.filter((p) => p.on).length;
+  const blocked = () => fail(new Error("Notifications are blocked for this site in the browser's settings."));
+
+  function flagRow(key, text, label, lastAt) {
+    return h("tr",
+      h("td.what", { "data-label": "When" }, text),
+      h("td", { "data-label": "Notify" }, "This browser"), h("td", { "data-label": "Last fired" }, when(lastAt)),
+      h("td.r", { "data-label": "" }, toggle(flag(key) === "1", label, async () => {
+        if (flag(key) !== "1" && !(await permit())) return blocked();
+        localStorage.setItem(key, flag(key) === "1" ? "0" : "1"); renderList();
+      })),
+      h("td.r.acts", { "data-label": "" }, h("button.textbtn", { type: "button", onclick: () => { localStorage.removeItem(key); renderList(); } }, "Delete")));
   }
 
-  function outcome(o) {
-    if (!o) return "";
-    return o.ok ? `Last: HTTP ${o.status} after ${o.attempts} attempt${o.attempts === 1 ? "" : "s"}.` : `Last failed after ${o.attempts} attempt${o.attempts === 1 ? "" : "s"}: ${o.error || `HTTP ${o.status}`}.`;
+  function renderList() {
+    const rows = [];
+    if (flag(NOTIFY_KEY) != null) rows.push(flagRow(NOTIFY_KEY, "A Ratchet order is armed, fires, fills, closes, is cancelled or fails", "Order alerts in this browser", last.orders));
+    if (flag(RATCHET_KEY) != null) rows.push(flagRow(RATCHET_KEY, "A Ratchet stop moves", "Stop moves in this browser", last.ratchet));
+    if (hook) {
+      const d = hook.webhook || {};
+      let host = "";
+      try { host = new URL(hook.webhook_url).host; } catch { /* shown in the title */ }
+      rows.push(h("tr",
+        h("td.what", { "data-label": "When" }, "Any Ratchet order changes or its stop moves"),
+        h("td", { "data-label": "Notify" }, h("span", { title: hook.webhook_url }, `Webhook ${host}`)),
+        h("td", { "data-label": "Last fired" }, h("span", { title: d.last ? (d.last.ok ? `HTTP ${d.last.status}` : d.last.error || `HTTP ${d.last.status}`) : "" },
+          `${fmt.num(d.delivered || 0)} sent${d.failed ? `, ${fmt.num(d.failed)} failed` : ""}`)),
+        h("td.r", { "data-label": "" }, ""),
+        h("td.r.acts", { "data-label": "" },
+          h("button.textbtn", { type: "button", onclick: sendTest }, "Test"),
+          h("button.textbtn", { type: "button", onclick: async () => {
+            try { await api.alertRemove(topic()); localStorage.removeItem(tokenKey); hook = null; renderList(); } catch (e) { fail(e); }
+          } }, "Delete"))));
+    } else if (hookNote) rows.push(h("tr", h("td.what.muted", { "data-label": "", colspan: "5" }, hookNote)));
+    for (const p of prices) rows.push(h("tr",
+      h("td.what", { "data-label": "When" }, `${p.symbol} mark crosses ${p.dir} `, h("span.mono", fmt.price(p.level))),
+      h("td", { "data-label": "Notify" }, "This browser"), h("td", { "data-label": "Last fired" }, when(p.fired)),
+      h("td.r", { "data-label": "" }, toggle(p.on, `${p.symbol} crosses ${p.dir} ${p.level}`, () => { p.on = !p.on; savePrices(); renderList(); })),
+      h("td.r.acts", { "data-label": "" }, h("button.textbtn", { type: "button", onclick: () => { prices = prices.filter((x) => x !== p); savePrices(); renderList(); } }, "Delete"))));
+    const add = sheet.hidden ? h("button.plate.plate-sm", { type: "button", onclick: openSheet }, "New alert") : null;
+    list.replaceChildren(rows.length
+      ? h("div.stack", h("div.tablewrap", h("table.grid.acct-grid.alert-grid",
+          h("thead", h("tr", h("th", "When"), h("th", "Notify"), h("th", "Last fired"), h("th.r", "On"), h("th", ""))),
+          h("tbody", rows))), add)
+      : sheet.hidden ? h("div.empty", h("p", "No alerts yet. Get told when a price crosses a level or an order fires."), add) : "");
+    live.onCount?.(count());
   }
-  function renderReg(r) {
+
+  function openSheet() {
     err.hidden = true;
-    if (!r || !r.webhook_url) {
-      const url = h("input", { type: "url", placeholder: "https://your-webhook", autocomplete: "off", spellcheck: "false", "aria-label": "Webhook URL", required: true });
-      const save = h("button.plate", { type: "submit" }, "Save");
-      reg.replaceChildren(h("form.paste", { onsubmit: async (ev) => {
-        ev.preventDefault(); save.disabled = true;
-        try {
-          const r = await api.alertRegister(topic(), url.value.trim());
+    const syms = (live.symbols?.() || []).filter(Boolean);
+    const subject = h("select", { "aria-label": "Alert on" }, syms.map((s) => h("option", { value: s }, s)), h("option", { value: "@order" }, "a Ratchet order"));
+    const cond = h("select", { "aria-label": "Condition" });
+    const level = h("input.lvl", { type: "number", step: "any", min: 0, inputmode: "decimal", "aria-label": "Price" });
+    const channel = h("select", { "aria-label": "Notify by" });
+    const url = h("input.url", { type: "url", placeholder: "https://your-webhook", "aria-label": "Webhook URL", autocomplete: "off", spellcheck: "false" });
+    const word = h("span");
+    const opts = (sel, xs) => sel.replaceChildren(...xs.map(([v, l]) => h("option", { value: v }, l)));
+    function shape() {
+      const isOrder = subject.value === "@order";
+      if (isOrder && cond.options[0]?.value !== "changes") opts(cond, [["changes", "is armed, fires, fills, closes or fails"], ["moves", "moves its stop"]]);
+      if (!isOrder && cond.options[0]?.value !== "above") opts(cond, [["above", "crosses above"], ["below", "crosses below"]]);
+      word.textContent = isOrder ? "" : "mark";
+      word.hidden = isOrder;
+      level.hidden = isOrder;
+      if (!isOrder && !level.value) { const m = live.mark?.(subject.value); if (m != null) level.value = String(Number(m.toPrecision(5))); }
+      const hooks = isOrder && cond.value === "changes" && !hook && !hookNote;
+      const keep = channel.value;
+      opts(channel, hooks ? [["browser", "this browser"], ["webhook", "a webhook"]] : [["browser", "this browser"]]);
+      if ([...channel.options].some((o) => o.value === keep)) channel.value = keep;
+      url.hidden = channel.value !== "webhook";
+    }
+    subject.onchange = () => { level.value = ""; shape(); };
+    cond.onchange = shape; channel.onchange = shape;
+    shape();
+    const create = h("button.plate.plate-sm", { type: "submit" }, "Create alert");
+    sheet.replaceChildren(h("form.sentence", { onsubmit: async (ev) => {
+      ev.preventDefault(); err.hidden = true; create.disabled = true;
+      try {
+        if (subject.value !== "@order") {
+          const lv = Number(level.value);
+          if (!(lv > 0)) throw new Error("Enter a price above zero.");
+          if (!(await permit())) toast("Browser notifications are blocked, so this alert shows on the page instead.");
+          prices.push({ id: Date.now(), symbol: subject.value, dir: cond.value, level: lv, on: true, fired: null, from: live.mark?.(subject.value) ?? null });
+          savePrices();
+        } else if (channel.value === "webhook") {
+          const v = url.value.trim();
+          if (!/^https:\/\//.test(v)) throw new Error("The webhook must be an https:// address.");
+          const r = await api.alertRegister(topic(), v);
           if (r.token) localStorage.setItem(tokenKey, r.token);
-          renderReg(r);
-        } catch (e) { fail(e); } finally { save.disabled = false; }
-      } }, url, save));
-      return;
-    }
-    const d = r.webhook;
-    const remove = h("button.plate.plate-sm.plate-line", { type: "button", onclick: async () => {
-      try { await api.alertRemove(topic()); localStorage.removeItem(tokenKey); renderReg(null); } catch (e) { fail(e); }
-    } }, "Remove");
-    reg.replaceChildren(
-      h("p.small", h("code", r.webhook_url)),
-      h("p.small.muted", `${fmt.num(d.delivered)} delivered, ${fmt.num(d.failed)} failed, ${fmt.num(d.dropped)} dropped. ${outcome(d.last)}`),
-      h("div.row", remove));
-  }
-  async function load() {
-    try { renderReg(await api.alerts(topic())); } catch (e) {
-      reg.replaceChildren(h("p.small.muted", /another browser|token/i.test(e.message) ? "A webhook for this trader was set up from another browser; only that browser can see or change it." : `Alerts aren't available on this server: ${e.message}`));
-    }
+          hook = r;
+        } else {
+          if (!(await permit())) throw new Error("Notifications are blocked for this site in the browser's settings.");
+          localStorage.setItem(cond.value === "moves" ? RATCHET_KEY : NOTIFY_KEY, "1");
+        }
+        sheet.hidden = true; renderList();
+      } catch (e) { fail(e); } finally { create.disabled = false; }
+    } },
+      h("div.sentence-line", h("span", "When"), subject, word, cond, level, h("span", "notify"), channel, url),
+      h("div.row", create, h("button.textbtn.always", { type: "button", onclick: () => { sheet.hidden = true; err.hidden = true; renderList(); } }, "Cancel")),
+      h("p.small.muted", "Price alerts run in this page, so keep it open."),
+    ));
+    sheet.hidden = false; renderList();
+    subject.focus();
   }
 
-  const test = h("button.plate.plate-sm", { type: "button", onclick: async () => {
-    test.disabled = true; err.hidden = true;
+  async function sendTest() {
+    err.hidden = true;
     try {
       const o = (await api.alertTest(topic())).webhook;
-      toast(o ? (o.ok ? `Test alert delivered to the webhook: HTTP ${o.status}.` : `Test alert didn't reach the webhook: ${o.error || `HTTP ${o.status}`}.`) : "Test alert sent.");
-      await load();
-    } catch (e) { fail(e); } finally { test.disabled = false; }
-  } }, "Send a test alert");
+      toast(o ? (o.ok ? `Test alert delivered: HTTP ${o.status}.` : `Test alert didn't arrive: ${o.error || `HTTP ${o.status}`}.`) : "Test alert sent.");
+      await loadHook();
+    } catch (e) { fail(e); }
+  }
+  async function loadHook() {
+    try { const r = await api.alerts(topic()); hook = r && r.webhook_url ? r : null; hookNote = null; } catch (e) {
+      hook = null;
+      hookNote = /another browser|token|403/i.test(e.message) ? "A webhook for this trader was set up from another browser; only that browser can see or change it." : null;
+    }
+    renderList();
+  }
 
-  const root = h("div.stack");
+  root.mark = (sym, price) => {
+    const prev = seen[sym]; seen[sym] = price;
+    let changed = false;
+    for (const p of prices) {
+      if (!p.on || p.symbol !== sym) continue;
+      const from = prev ?? p.from;
+      if (from == null) continue;
+      const crossed = p.dir === "above" ? from < p.level && price >= p.level : from > p.level && price <= p.level;
+      if (!crossed) continue;
+      p.on = false; p.fired = Date.now(); changed = true;
+      notify(`${sym} crossed ${p.dir} ${fmt.price(p.level)}`, `Mark ${fmt.price(price)}`, `price-${p.id}`);
+    }
+    if (changed) { savePrices(); renderList(); }
+  };
+
   let refresh = 0;
   alertStream(where, (a) => {
-    if (notifyOn && Notification.permission === "granted" && (a.event !== "ratcheted" || ratchets)) {
-      try { new Notification(a.title, { body: a.detail, tag: a.order_id || a.event }); } catch { /* some browsers only notify from a service worker */ }
-    }
-    clearTimeout(refresh); refresh = setTimeout(load, 1500);
+    const stop = a.event === "ratcheted";
+    if (a.event !== "test" && flag(stop ? RATCHET_KEY : NOTIFY_KEY) === "1") { notify(a.title, a.detail, a.order_id || a.event); fired(stop ? "ratchet" : "orders"); renderList(); }
+    clearTimeout(refresh); refresh = setTimeout(loadHook, 1500);
   }).then((close) => {
     if (!root.isConnected) return close();
     S.closeAlerts = () => { clearTimeout(refresh); close(); };
   }).catch(() => {});
 
-  renderNotify(); load();
-  root.append(
-    h("p.small.muted", "Order armed, stop moved, fired, filled, closed, cancelled or failed."),
-    notifyRow,
-    h("div.field", h("span", "Webhook (JSON POST per alert)"), reg),
-    h("div.row", test),
-    err,
-    h("p.small.muted", "The server keeps webhooks in memory; a restart forgets them."));
+  renderList(); loadHook();
+  root.append(list, sheet, err);
   return root;
 }
 

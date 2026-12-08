@@ -365,3 +365,25 @@ summary:hover { color: var(--text); }
 .presets { display: grid; gap: 6px; padding-bottom: 12px; border-bottom: 1px solid var(--line); }
 input[type="checkbox"] { width: auto; min-height: 0; accent-color: var(--green); }
 .demo-go { min-height: 40px; padding-inline: 22px; font-size: 0.875rem; }
+
+/* Alerts tab */
+.switch { position: relative; width: 32px; height: 18px; padding: 0; border: 1px solid var(--line-2); border-radius: 999px; background: var(--panel-2); cursor: pointer; vertical-align: middle; transition: background-color 140ms ease-out, border-color 140ms ease-out; }
+.switch > span { position: absolute; top: 2px; left: 2px; width: 12px; height: 12px; border-radius: 50%; background: var(--muted); transition: transform 140ms ease-out, background-color 140ms ease-out; }
+.switch[aria-checked="true"] { background: var(--green-dim); border-color: rgba(61, 220, 132, 0.5); }
+.switch[aria-checked="true"] > span { transform: translateX(14px); background: var(--green); }
+.alert-grid td.what { min-width: 18rem; }
+.alerts .empty { display: grid; gap: 14px; justify-items: center; }
+.sheet { margin-top: 12px; padding: 14px 16px; border: 1px solid var(--line-2); border-radius: var(--r); background: var(--panel-2); }
+.sentence { display: grid; gap: 12px; }
+.sentence-line { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; font-size: 0.875rem; }
+.sentence-line select, .sentence-line input { width: auto; min-height: 32px; padding-block: 5px; }
+.sentence-line .lvl { width: 8rem; }
+.sentence-line .url { width: 16rem; }
+
+/* Transactions filters */
+.filters { display: flex; gap: 6px; flex-wrap: wrap; padding: 10px 0 4px; }
+.fchip { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border: 1px solid var(--line-2); border-radius: 999px; background: none; color: var(--muted); font: 500 0.78rem/1.2 var(--sans); cursor: pointer; }
+.fchip:hover { color: var(--text); border-color: var(--muted); }
+.fchip[aria-pressed="true"] { color: var(--bg); background: var(--text); border-color: var(--text); }
+.fchip[aria-pressed="true"] .count { color: var(--bg); opacity: 0.6; }
+@media (prefers-reduced-motion: reduce) { .switch, .switch > span { transition: none; } }
