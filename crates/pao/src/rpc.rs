@@ -15,9 +15,13 @@ pub struct SolanaRpc {
 
 impl SolanaRpc {
     pub fn from_env() -> Self {
+        Self::new(std::env::var("RPC").unwrap_or_else(|_| PUBLIC_RPC.into()))
+    }
+
+    pub fn new(url: impl Into<String>) -> Self {
         Self {
             http: reqwest::Client::new(),
-            url: std::env::var("RPC").unwrap_or_else(|_| PUBLIC_RPC.into()),
+            url: url.into(),
         }
     }
 

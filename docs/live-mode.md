@@ -92,8 +92,8 @@ Turning it off stops new sends only. Stops, brackets and take-profit legs alread
 
 For a listed trader, every transaction the runtime wants to send goes through these steps in order. Nothing is sent if any step fails.
 
-1. The usual shadow simulation must pass.
-2. The trader is read fresh from chain. Its position authority must be its Privy wallet.
+1. The trader is read fresh from chain: its position, its stops and whether its conditional-orders account exists (a stop placed in Phoenix's own UI creates it). Every later step uses this read, not the one from when the order was armed.
+2. The usual shadow simulation must pass. The trader's position authority must be its Privy wallet.
 3. The instructions are rebuilt with the Privy wallet as signer and fee payer.
 4. `live::market_orders` decodes the bytes: Ratchet's Privy allowlist, one signer, and every market order reduce-only and IOC.
 5. The exact transaction is simulated, reading the position after and the fill.
@@ -107,6 +107,7 @@ A refusal is logged (`live: not sent: …` in the Fly logs) and shows on the tra
 |---|---|
 | Shadow simulation first | `the shadow simulation failed: <the simulation's error>` |
 | Delegation | `the position authority … isn't the trader's Privy wallet …`, `no Privy wallet for …` |
+| Fresh read | `couldn't read the trader: …` |
 | Simulation of the exact transaction | `the simulation failed: …`, `couldn't simulate: …`, `couldn't read a blockhash: …` |
 | Privy allowlist and one signer | `instruction N calls …, which no rule allows`, `instruction N is not one of …`, `a live transaction has exactly one signer` |
 | Allowlist | `… is not a live trader` |

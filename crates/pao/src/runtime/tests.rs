@@ -1951,3 +1951,64 @@ async fn a_second_trail_on_one_position_is_refused() {
         Ok("o4".into())
     );
 }
+
+#[tokio::test]
+async fn breakeven_and_a_cross_stop_count_as_driving_the_stop() {
+    let mut fake = Fake::new(true);
+    fake.info.get_mut().entries = BTreeMap::from([("SOL".to_string(), (482, -298_840_000))]);
+    let (mut world, _rx) = live_world(Rc::new(fake));
+    let order = |spec| NewOrder {
+        trader: DEMO_TRADER.into(),
+        symbol: "SOL".into(),
+        spec,
+    };
+    let breakeven = || {
+        order(OrderSpec::Breakeven {
+            trigger_profit_pct: 2.0,
+        })
+    };
+    let cross = |action| {
+        order(OrderSpec::Cross {
+            ref_symbol: "BTC".into(),
+            direction: super::Direction::Below,
+            level: 1.0,
+            action,
+        })
+    };
+    assert_eq!(world.add(trailing("SOL"), 0).await.unwrap(), "o1");
+    assert_eq!(
+        world.add(breakeven(), 0).await.unwrap_err(),
+        "This SOL position already has a trailing stop (o1). Cancel it first: two orders moving one stop on Phoenix would undo each other."
+    );
+    assert_eq!(
+        world
+            .add(cross(super::CrossAction::Stop { stop_price: 1.0 }), 0)
+            .await
+            .unwrap_err(),
+        "This SOL position already has a trailing stop (o1). Cancel it first: two orders moving one stop on Phoenix would undo each other."
+    );
+    // Orders that only close or take profit arm next to it.
+    world
+        .add(cross(super::CrossAction::Close { close_pct: 50.0 }), 0)
+        .await
+        .unwrap();
+    world
+        .add(
+            order(OrderSpec::LiquidationBuffer {
+                min_margin_ratio: 1.5,
+                trim_pct: 25.0,
+            }),
+            0,
+        )
+        .await
+        .unwrap();
+
+    world.cancel("o1").unwrap();
+    let be = world.add(breakeven(), 0).await.unwrap();
+    assert_eq!(
+        world.add(trailing("SOL"), 0).await.unwrap_err(),
+        format!(
+            "This SOL position already has a breakeven order that moves its stop ({be}). Cancel it first: two orders moving one stop on Phoenix would undo each other."
+        )
+    );
+}

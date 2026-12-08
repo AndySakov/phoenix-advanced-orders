@@ -269,7 +269,7 @@ impl<S: Shadow> World<S> {
             .trader
             .parse()
             .map_err(|_| format!("not a trader account address: {}", order.trader))?;
-        self.one_trail(&trader, &order.spec, &order.symbol)?;
+        self.one_stop_driver(&trader, &order.spec, &order.symbol)?;
         self.refresh(trader).await?;
         if self.orders.len() >= MAX_ORDERS {
             let oldest = self
@@ -320,17 +320,22 @@ impl<S: Shadow> World<S> {
         Ok(id)
     }
 
-    /// Refuses a second order that trails the Phoenix stop of a position one already trails:
-    /// each would replace the other's stop.
-    fn one_trail(&self, trader: &Pubkey, spec: &OrderSpec, symbol: &str) -> Result<(), String> {
-        let Some(new) = trails(spec, symbol) else {
+    /// Refuses a second order that moves the Phoenix stop of a position another order already
+    /// moves: each would replace the other's stop.
+    fn one_stop_driver(
+        &self,
+        trader: &Pubkey,
+        spec: &OrderSpec,
+        symbol: &str,
+    ) -> Result<(), String> {
+        let Some(new) = moves_stop(spec, symbol) else {
             return Ok(());
         };
         for e in &self.orders {
             if &e.trader != trader || e.view.state.is_terminal() {
                 continue;
             }
-            let Some(old) = trails(&e.view.spec, &e.view.symbol) else {
+            let Some(old) = moves_stop(&e.view.spec, &e.view.symbol) else {
                 continue;
             };
             let shared = match (new.is_empty(), old.is_empty()) {
@@ -347,6 +352,8 @@ impl<S: Shadow> World<S> {
             let from = match e.view.spec {
                 OrderSpec::AutoProtect { .. } => "a trailing stop from Auto-protect",
                 OrderSpec::Bracket { .. } => "a trailing stop from a bracket",
+                OrderSpec::Breakeven { .. } => "a breakeven order that moves its stop",
+                OrderSpec::Cross { .. } => "a cross order that places its stop",
                 _ => "a trailing stop",
             };
             return Err(format!(
@@ -746,9 +753,17 @@ impl<S: Shadow> World<S> {
 
 /// The positions whose Phoenix stop `spec` trails: `None` for an order that trails none, an
 /// empty list for every position on the trader.
-fn trails(spec: &OrderSpec, symbol: &str) -> Option<Vec<String>> {
+/// The positions whose Phoenix stop `spec` places or moves (empty: every position on the
+/// account), or `None` if it never touches a stop.
+fn moves_stop(spec: &OrderSpec, symbol: &str) -> Option<Vec<String>> {
     match spec {
-        OrderSpec::Trailing { .. } | OrderSpec::Bracket { .. } => Some(vec![symbol.to_string()]),
+        OrderSpec::Trailing { .. }
+        | OrderSpec::Bracket { .. }
+        | OrderSpec::Breakeven { .. }
+        | OrderSpec::Cross {
+            action: super::CrossAction::Stop { .. },
+            ..
+        } => Some(vec![symbol.to_string()]),
         OrderSpec::AutoProtect { symbols, .. } => Some(symbols.clone().unwrap_or_default()),
         _ => None,
     }
