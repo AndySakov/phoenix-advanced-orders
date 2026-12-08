@@ -15,6 +15,12 @@
     builder's trader account (`CAN_DEPOSIT`). `onboarded` = registered at 5 bps and can deposit.
   - `pao fees [--volume USDC] [--symbol SOL] [--builder PUBKEY]` prints both.
 
+- `pao report [dir]` (PR 2): one Markdown table of every saved run in `data/shadow`: builder,
+  transactions simulated, failed, fills, builder fees in the run, failure names. Reads the five
+  line formats the shadow binaries print, and counts the demo's folded backstop retries.
+  Output saved in `docs/shadow-runs.md`. Test: the saved demos match their own summary lines
+  (ours 78 simulated, 77 failed; stand-in 3 ok, 0.1488 USDC from the printed per-fill fees).
+
 ## Observed
 - 2026-12-08 19:55 EAT, `pao fees`: our builder `FcweyJ…` has `builder_state` owned by Flight with
   fee_bps 5, and trader account `27M9Ac…` exists with CAN_DEPOSIT false: not onboarded. The
@@ -27,4 +33,4 @@
 ## Next
 - Wire `FeesView` into `GET /api/fees` and feed the ledger from executor sim results (app-server
   and runtime own those; offered in PR comments).
-- `pao report`: one table of every saved run in `data/shadow`.
+- README could link `docs/shadow-runs.md` (left out to avoid README conflicts during the sprint).

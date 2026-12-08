@@ -14,6 +14,7 @@ pub mod recording;
 pub mod register;
 pub mod report;
 pub mod rpc;
+pub mod runs;
 pub mod session;
 pub mod trailing;
 
