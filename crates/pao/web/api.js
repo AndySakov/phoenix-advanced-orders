@@ -58,6 +58,7 @@ export const api = {
   cancel: (id) => request("DELETE", `/api/orders/${enc(id)}`),
   demo: (body) => request("POST", "/api/demo", body || {}),
   fees: () => request("GET", "/api/fees"),
+  templates: () => request("GET", "/api/templates"),
   feesFor: (volume, symbol) => request("GET", `/api/fees?volume=${enc(volume)}&symbol=${enc(symbol)}`),
   // `topic` carries the registration's token when this browser holds one. It goes in a header or the body, never
   // the URL, so it stays out of browser history and proxy logs.
