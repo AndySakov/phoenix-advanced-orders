@@ -24,10 +24,9 @@ with `tower::ServiceExt::oneshot`). Dispatch in `bin/pao.rs` is one line.
   capped at 10,000 clients; past that, new clients share one bucket. Body limit 16 KiB. Nothing in the server signs or sends.
 
 ## Live instance and tunnel
-BLOCKED (Temi): once #32 merges, `live.sh` must start the server with
-`pao app --port 8400 --public-host ratchet-app.teminife.com`, or the Cloudflare Tunnel
-(which forwards `Host: ratchet-app.teminife.com` to 127.0.0.1:8400) gets 403. Without the
-flag the server answers only to 127.0.0.1 / localhost.
+`live.sh` starts `pao app --port 8400 --public-host ratchet-app.teminife.com`. Checked
+21:35: https://ratchet-app.teminife.com serves the UI, `/api/health` (`stubs: []`) and the
+live stream through the tunnel.
 
 ## Contract notes for app-ui
 - `Review.tx_base64` is `null` when nothing was built (stub, or a check refused).
@@ -35,8 +34,14 @@ flag the server answers only to 127.0.0.1 / localhost.
   large), 422 (unknown order kind or missing field).
 - `DELETE /api/orders/{id}` returns the `OrderView` after cancelling.
 
-## Next
-1. Replace stubs as account / delegation / runtime / fees merge.
-2. `/api/demo` running the engine (trailing + cross) with sim events.
-3. Cancel is bound to the client that placed the order (403 otherwise). Follow-up: bind
-   orders to a wallet signature once wallet sign-in exists; order ids are sequential.
+## Done
+Orders, demo and stream run on `pao::runtime` (#71), fees on `pao::fees` (#49); no route
+is stubbed.
+
+## Follow-ups
+- Cancel answers 404 for every runtime error; "the runtime has stopped" should be 503.
+  Needs a way to stop a test runtime in `pao::runtime` to test it.
+- Cancel ownership is per client IP: visitors behind one NAT can cancel each other's
+  orders until wallet sign-in exists.
+- The no-UI fallback page and the startup log still say every transaction is simulated
+  and nothing is sent (the 20:32 one-quiet-indicator rule).
