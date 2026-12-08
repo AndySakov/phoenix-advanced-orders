@@ -189,6 +189,11 @@ async fn every_order_kind_parses_with_its_defaults() {
             json!({ "at_unix_ms": 1_765_000_000_000u64 }),
             json!({ "at_unix_ms": 1_765_000_000_000u64, "close_pct": 100.0 }),
         ),
+        (
+            "drawdown_guard",
+            json!({ "max_loss_usdc": 25.0 }),
+            json!({ "max_loss_usdc": 25.0 }),
+        ),
     ] {
         let (status, body) = call(
             &app,
@@ -208,21 +213,6 @@ async fn every_order_kind_parses_with_its_defaults() {
             .unwrap();
         assert_eq!(o["kind"], kind);
         assert_eq!(o["params"], echoed);
-    }
-    // These parse, but the runtime doesn't run them yet.
-    for (kind, params) in [("drawdown_guard", json!({ "max_loss_usdc": 25.0 }))] {
-        let (status, body) = call(
-            &app,
-            "POST",
-            "/api/orders",
-            Some(json!({ "trader": TRADER, "symbol": "SOL", "kind": kind, "params": params })),
-        )
-        .await;
-        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-        assert_eq!(
-            body["error"],
-            format!("{kind} orders aren't in the runtime yet")
-        );
     }
 }
 
