@@ -185,6 +185,7 @@ pub fn router(state: AppState, web_dir: &std::path::Path) -> Router {
         .route("/api/demo", post(demo))
         .route("/api/stream", get(stream))
         .route("/api/fees", get(fees))
+        .route("/api/templates", get(templates))
         .merge(alerts::router(
             state.runtime.published(),
             alerts::Policy::from_env(),
@@ -758,6 +759,10 @@ async fn fees(
     );
     view.estimate = estimate;
     Ok(Json(view))
+}
+
+async fn templates() -> Json<Vec<crate::templates::Template>> {
+    Json(crate::templates::templates())
 }
 
 #[cfg(test)]
