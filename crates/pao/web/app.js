@@ -610,7 +610,10 @@ function traderView(traderAddr, sessionId) {
   renderPositions(); renderOrders(); renderTx(); renderAcctTabs(); renderTicket();
   loadTrader(); loadOrders();
   api.templates().then((ts) => { V.templates = Array.isArray(ts) ? ts : []; renderTicket(); }).catch(() => { V.templates = []; });
+  let opened = false;
   stream(sessionId ? { session: sessionId } : { trader: traderAddr }, onEvent, (st) => {
+    // A reconnect usually means the server restarted and forgot its orders: show what it has now.
+    if (st === "open") { if (opened) { loadOrders(); if (!sessionId) loadTrader(); } opened = true; }
     els.streamState.textContent = st === "open" ? (sessionId ? "replaying" : "streaming") : st === "retrying" ? "reconnecting..." : "stream closed";
     els.streamState.className = `small ${st === "open" ? "ok" : "muted"}`;
   }).then((close) => { S.close = close; }).catch((e) => { els.streamState.textContent = `no stream: ${e.message}`; });

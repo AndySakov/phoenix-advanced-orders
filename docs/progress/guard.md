@@ -69,3 +69,5 @@ a fresh read.
   armed still aren't watched.
 - Marks never go stale (watchdog, #84). The guard measures from every market's latest mark,
   so a dead feed for one market keeps its last price. Ignore marks older than N slots.
+  BLOCKED: needs Temi to pick N. Nothing in the code sets how old a mark may be, and the rules
+  rule out inventing one. With N chosen it's a few lines in `runtime/guard.rs`.
