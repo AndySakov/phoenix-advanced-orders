@@ -34,6 +34,11 @@
 //! simulated position back to show the exit finishing. A second clock read shows it doesn't
 //! fire again. Before the time, it prints when it would fire.
 //!
+//! `shadow guard <trader_account> <max_loss_usdc> [recording.det] [--snapshot]`: the drawdown
+//! guard over recorded marks (default `data/marks/sol-btc-fresh-600s.det`). PnL is from the
+//! trader's entry costs, or from the first mark with `--snapshot`. When the loss reaches the
+//! limit, every position is closed with a Flight-wrapped reduce-only IOC, simulated.
+//!
 //! `shadow scale-out <trader_account> <SYMBOL> <recording.det> <PRICE:PCT>...`: take profit in
 //! chunks over recorded marks. Each level fires once when SYMBOL's recorded mark reaches it;
 //! each close is a Flight-wrapped reduce-only IOC sized from the position read, priced from
@@ -94,6 +99,13 @@ async fn main() -> anyhow::Result<()> {
         None => pao::trailing::DEFAULT_BACKSTOP_SLOTS,
     };
     let rehearse = match args.iter().position(|a| a == "--rehearse") {
+        Some(i) => {
+            args.remove(i);
+            true
+        }
+        None => false,
+    };
+    let snapshot = match args.iter().position(|a| a == "--snapshot") {
         Some(i) => {
             args.remove(i);
             true
@@ -167,6 +179,17 @@ async fn main() -> anyhow::Result<()> {
             )
             .await
         }
+        (Some("guard"), 3..=4) => {
+            guard(
+                args[1].parse()?,
+                args[2].parse()?,
+                args.get(3)
+                    .map_or("data/marks/sol-btc-fresh-600s.det", String::as_str),
+                snapshot,
+                builder,
+            )
+            .await
+        }
         (Some("scale-out"), 5..) => {
             scale_out(args[1].parse()?, &args[2], &args[3], &args[4..], builder).await
         }
@@ -178,6 +201,7 @@ async fn main() -> anyhow::Result<()> {
              shadow replay <trader> <SYMBOL> <recording.det> <trail_bps> | \
              shadow cross <trader> <TARGET> <REF> <below|above> <level> <recording.det> <close PCT|stop PRICE> | \
              shadow session <trader> <SYMBOL> <lead_minutes> [--rehearse] | \
+             shadow guard <trader> <max_loss_usdc> [recording.det] [--snapshot] | \
              shadow scale-out <trader> <SYMBOL> <recording.det> <PRICE:PCT>...; \
              add --stand-in-builder to name someone else's registered builder instead of ours"
         ),
@@ -1782,5 +1806,257 @@ async fn time_exit(
         iso(now_ms()?),
         exit.on_clock(now_ms()?)
     );
+    Ok(())
+}
+
+/// Live marks for `symbols`, waiting up to 10 s for each.
+async fn live_marks(symbols: &[String]) -> anyhow::Result<std::collections::BTreeMap<String, f64>> {
+    let mut marks = std::collections::BTreeMap::new();
+    if symbols.is_empty() {
+        return Ok(marks);
+    }
+    let until = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    let (_feed, mut rx) = pao::feed::subscribe(symbols, until)?;
+    while marks.len() < symbols.len() {
+        let Some(tick) = rx.recv().await else { break };
+        if tick.mark_price > 0.0 {
+            marks.insert(tick.symbol, tick.mark_price);
+        }
+    }
+    for s in symbols {
+        anyhow::ensure!(marks.contains_key(s), "no live {s} mark in 10s");
+    }
+    Ok(marks)
+}
+
+/// The drawdown guard over recorded marks. Positions and entry costs are the trader's as
+/// they are now; marks come from the recording (markets it doesn't hold are pinned at their
+/// live mark). When the loss reaches `max_loss_usdc`, every position is closed with a
+/// Flight-wrapped reduce-only IOC sized from the read, simulated against the account and
+/// book as they are now; each simulated post-state is fed back as the next read.
+async fn guard(
+    trader_account: Pubkey,
+    max_loss_usdc: f64,
+    recording: &str,
+    force_snapshot: bool,
+    builder: Pubkey,
+) -> anyhow::Result<()> {
+    use pao::executor::simulate_reading;
+    use pao::orders::guard::{
+        DrawdownGuard, Position, Step, positions_from_account, usdc_to_quote_lots,
+    };
+    use pao::trailing::PositionSide;
+    use phoenix_rise::math::quantities::Ticks;
+
+    let exchange = std::fs::read("data/exchange/exchange.json")?;
+    let metadata = metadata_from_json(&exchange)?;
+    let store = store_from_json(&std::fs::read("data/exchange/snapshot.json")?)?;
+    let executor = Executor::new(&metadata, store, builder);
+    let rpc = SolanaRpc::from_env();
+    let symbol_of: std::collections::BTreeMap<u64, String> = metadata
+        .symbols()
+        .filter_map(|s| Some((u64::from(metadata.get_market(s)?.asset_id), s.clone())))
+        .collect();
+    let symbol = |a: u64| {
+        symbol_of
+            .get(&a)
+            .cloned()
+            .unwrap_or_else(|| format!("asset {a}"))
+    };
+    let calc = |s: &str| {
+        metadata
+            .get_market_calculator(s)
+            .copied()
+            .ok_or_else(|| anyhow::anyhow!("unknown {s}"))
+    };
+    // Quote lots per base lot.
+    let to_mark = |s: &str, price: f64| -> anyhow::Result<u64> {
+        let c = calc(s)?;
+        Ok(c.price_to_ticks(price)?.as_inner() * c.tick_size.as_inner())
+    };
+    let max_loss = usdc_to_quote_lots(max_loss_usdc)
+        .ok_or_else(|| anyhow::anyhow!("max loss must be a positive USDC amount"))?;
+
+    let t = chain::trader(&rpc, trader_account).await?;
+    let data = chain::account_data(&rpc, trader_account)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("no account {trader_account}"))?;
+    let mut read: Vec<Position> = positions_from_account(&data)?
+        .into_iter()
+        .filter(|p| p.base_lots != 0)
+        .collect();
+    anyhow::ensure!(!read.is_empty(), "{trader_account} has no open positions");
+    println!("trader {trader_account} at slot {}", t.slot);
+    println!(
+        "  position authority {} (signs; simulated, never sent)",
+        t.position_authority
+    );
+    for p in &read {
+        let s = symbol(p.asset_id);
+        let c = calc(&s)?;
+        let entry = p.virtual_quote_lots.map(|vq| {
+            vq.unsigned_abs() as f64
+                / p.base_lots.unsigned_abs() as f64
+                / c.tick_size.as_inner() as f64
+        });
+        println!(
+            "  {s} {} {} lots, entry {}",
+            if p.base_lots > 0 { "long" } else { "short" },
+            p.base_lots.unsigned_abs(),
+            entry.map_or("unknown".into(), |e| format!(
+                "{:.4}",
+                c.ticks_to_price(Ticks::new(e.round() as u64))
+            ))
+        );
+    }
+
+    let file = std::fs::read(recording)?;
+    let ticks: Vec<pao::mark::MarkTick> = det::file::decode_log_file(&file)?
+        .into_iter()
+        .filter(|r| r.source == det::Source::Event)
+        .filter_map(|r| {
+            let (_, b) = r.payload.split_first()?;
+            <pao::mark::MarkTick as det::Recordable>::decode(b)
+        })
+        .collect();
+    let first_slot = ticks
+        .first()
+        .ok_or_else(|| anyhow::anyhow!("{recording} has no marks"))?
+        .slot;
+    let held: Vec<String> = read.iter().map(|p| symbol(p.asset_id)).collect();
+    let live = live_marks(&held).await?;
+    println!(
+        "recording {recording}; marks are the recording's, simulations run against the account and book as they are now"
+    );
+    let mut guard = DrawdownGuard::new(format!("guard-{trader_account}"), max_loss, force_snapshot)
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    for s in &held {
+        if !ticks.iter().any(|t| &t.symbol == s) {
+            println!(
+                "  {s} isn't in the recording: pinned at its live mark {}",
+                live[s]
+            );
+            guard.on_mark(
+                metadata
+                    .get_market(s)
+                    .map(|m| u64::from(m.asset_id))
+                    .unwrap_or(0),
+                first_slot,
+                to_mark(s, live[s])?,
+            );
+        }
+    }
+    guard.on_positions(first_slot, &read);
+    println!(
+        "guard: close every position reduce-only when unrealized loss reaches {max_loss_usdc} USDC\n"
+    );
+
+    let mut tripped_at = None;
+    let mut last_print = 0;
+    let mut low: Option<(i64, u64)> = None;
+    for tick in &ticks {
+        let Some(m) = metadata.get_market(&tick.symbol) else {
+            continue;
+        };
+        let step = guard.on_mark(
+            u64::from(m.asset_id),
+            tick.slot,
+            to_mark(&tick.symbol, tick.mark_price)?,
+        );
+        if let Some(pnl) = guard.pnl()
+            && low.is_none_or(|(l, _)| pnl < l)
+        {
+            low = Some((pnl, tick.slot));
+        }
+        if tick.slot >= last_print + 300 || step.is_some() {
+            last_print = tick.slot;
+            println!(
+                "slot {}  {} {}  {}",
+                tick.slot,
+                tick.symbol,
+                tick.mark_price,
+                guard.view(symbol).detail
+            );
+        }
+        if let Some(Step::Tripped { slot, .. }) = step {
+            tripped_at = Some(slot);
+            break;
+        }
+    }
+    let Some(slot) = tripped_at else {
+        let low = low.map_or("no PnL".into(), |(l, s)| {
+            format!("lowest {:.2} USDC at slot {s}", l as f64 / 1e6)
+        });
+        println!(
+            "\nthe loss never reached {max_loss_usdc} USDC in the recording ({low}); nothing to close"
+        );
+        return Ok(());
+    };
+
+    let who = Delegation {
+        trader_account,
+        signer: t.position_authority,
+        subaccount_index: t.subaccount_index,
+    };
+    for read_slot in (slot + 1..).take(3) {
+        let steps = guard.on_positions(read_slot, &read);
+        if steps.is_empty() {
+            break;
+        }
+        let mut next = read.clone();
+        for step in steps {
+            match step {
+                Step::Close {
+                    slot,
+                    asset_id,
+                    side,
+                    base_lots,
+                    client_order_id,
+                } => {
+                    let s = symbol(asset_id);
+                    let mark = live[&s];
+                    let (order_side, limit) = match side {
+                        PositionSide::Long => (Side::Ask, mark * (1.0 - SLIPPAGE)),
+                        PositionSide::Short => (Side::Bid, mark * (1.0 + SLIPPAGE)),
+                    };
+                    let ioc = ReduceOnlyIoc {
+                        symbol: s.clone(),
+                        side: order_side,
+                        base_lots,
+                        limit_price: limit,
+                        client_order_id,
+                    };
+                    let ix = executor.wrap(executor.reduce_only_ioc(who, &ioc).await?, who)?;
+                    let sim = simulate_reading(
+                        &rpc,
+                        &unsigned_transaction(&[ix], t.authority),
+                        &[trader_account],
+                    )
+                    .await?;
+                    println!(
+                        "slot {slot}  close {base_lots} {s} lots ({side:?}) reduce-only, limit {limit:.4} (live mark {mark} ±1%), client order id {client_order_id:#034x}\n    sim at slot {}: {}",
+                        sim.slot,
+                        report::fill_report(&sim, trader_account, u32::try_from(asset_id)?)?
+                    );
+                    guard.close_settled(asset_id, slot + 1);
+                    if let (None, Some(Some(after))) = (&sim.err, sim.accounts.first()) {
+                        let left = chain::base_lots(after, asset_id)?;
+                        for p in next.iter_mut().filter(|p| p.asset_id == asset_id) {
+                            p.base_lots = left;
+                        }
+                    }
+                }
+                Step::Tripped { .. } => {}
+                Step::Done { slot } => {
+                    println!("slot {slot}  done: the read shows every position closed");
+                }
+            }
+        }
+        next.retain(|p| p.base_lots != 0);
+        read = next;
+    }
+    if guard.phase() != pao::orders::guard::Phase::Done {
+        println!("still open after 3 rounds: {read:?}");
+    }
     Ok(())
 }
