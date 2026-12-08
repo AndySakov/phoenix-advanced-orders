@@ -15,10 +15,11 @@
     builder's trader account (`CAN_DEPOSIT`). `onboarded` = registered at 5 bps and can deposit.
   - `pao fees [--volume USDC] [--symbol SOL] [--builder PUBKEY]` prints both.
 
-- `/api/fees` and `/api/health` wired (PR 3): `AppState::publish` records every `sim` event with a
-  fill into the ledger. `/api/fees` returns `FeesView` with the live builder read and, given
-  `?volume=&symbol=`, an estimate at that market's listed taker fee. `/api/health`'s
-  `builder_onboarded` comes from the same cached read. The `fees` stub is gone.
+- `pao report [dir]` (PR 2): one Markdown table of every saved run in `data/shadow`: builder,
+  transactions simulated, failed, fills, builder fees in the run, failure names. Reads the five
+  line formats the shadow binaries print, and counts the demo's folded backstop retries.
+  Output saved in `docs/shadow-runs.md`. Test: the saved demos match their own summary lines
+  (ours 78 simulated, 77 failed; stand-in 3 ok, 0.1488 USDC from the printed per-fill fees).
 
 ## Observed
 - 2026-12-08 19:55 EAT, `pao fees`: our builder `FcweyJ…` has `builder_state` owned by Flight with
@@ -29,7 +30,12 @@
   calculator says it uses the listed rate and that a trader with an override pays a different
   Phoenix fee. Not investigated further.
 
+- `/api/fees` and `/api/health` wired (#49): `AppState::publish` records every `sim` event with a
+  fill into the ledger. `/api/fees` returns `FeesView` with the live builder read and, given
+  `?volume=&symbol=`, an estimate at that market's listed taker fee. `builder_onboarded` comes
+  from the same cached read.
+
 ## Next
-- Runtime must emit `sim` events with `fill` from `FillLots::from_simulation(sim, trader, builder).to_fill(calc)`
-  for the ledger to fill up. Until then the panel shows 0 fills.
-- `pao report`: one table of every saved run in `data/shadow`.
+- When runtime (#62, reverted in #67) relands, feed the ledger from `Runtime::published()`. That
+  version is written and tested (local branch `fees/api-runtime`).
+- README could link `docs/shadow-runs.md` (left out to avoid README conflicts during the sprint).

@@ -222,7 +222,14 @@ pub struct OrderView {
     pub created_ms: u64,
 }
 
-pub use crate::fees::Fill;
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Fill {
+    pub lots: u64,
+    pub avg_price: f64,
+    pub quote_usdc: f64,
+    pub phoenix_fee_usdc: f64,
+    pub builder_fee_usdc: f64,
+}
 
 /// One server-sent event.
 #[derive(Clone, Debug, PartialEq, Serialize)]

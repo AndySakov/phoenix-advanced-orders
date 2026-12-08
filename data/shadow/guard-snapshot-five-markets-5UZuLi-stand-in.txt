@@ -1,0 +1,32 @@
+builder: stand-in E32qxm1PAH47vF3adQZR387PcSLseEYvuE9nPEy59pfJ (someone else's, public key only)
+  its trader account can receive Flight fees
+trader 5UZuLi75W95zZk9u34CqrLtjbbeGXtHF2CRjJnXTEV9X at slot 479064113
+  position authority CdD94znUpBjLpAxgWfQA1xobHnJxNqLYLpj8P4z32bN7 (signs; simulated, never sent)
+  SOL long 3602 lots, entry 69.4100
+  BTC long 3990 lots, entry 43194.0000
+  ETH short 39 lots, entry 2002.2000
+  ZEC long 9 lots, entry 214.7400
+  JTO long 435431 lots, entry 0.1557
+recording data/marks/sol-btc-fresh-600s.det; marks are the recording's, simulations run against the account and book as they are now
+  ETH isn't in the recording: pinned at its live mark 1413.4
+  ZEC isn't in the recording: pinned at its live mark 737.2
+  JTO isn't in the recording: pinned at its live mark 0.1577
+guard: close every position reduce-only when unrealized loss reaches 40 USDC
+
+slot 478300601  SOL 61.87  waiting for a mark on every open position
+slot 478300901  SOL 61.84  unrealized PnL -22.23 USDC from the mark when armed (no entry price used), funding not counted; trips at -40.00
+slot 478301201  BTC 46121  unrealized PnL -24.58 USDC from the mark when armed (no entry price used), funding not counted; trips at -40.00
+slot 478301501  SOL 61.85  unrealized PnL -20.67 USDC from the mark when armed (no entry price used), funding not counted; trips at -40.00
+slot 478301801  BTC 46109  unrealized PnL -30.45 USDC from the mark when armed (no entry price used), funding not counted; trips at -40.00
+slot 478301830  BTC 46082  tripped at slot 478301830: unrealized PnL -41.94 USDC reached -40.00; closing 5 position(s) reduce-only
+slot 478301831  close 3602 SOL lots (Long) reduce-only, limit 58.5882 (live mark 59.18 ±1%), client order id 0x16fc6aa05dc7d48eb534e222a31e1ef2
+    sim at slot 479064123: ok, Some(254877) CU, 1 fill(s): [filled 3602 lots for 2132023800 quote lots], position after 0, builder fee 1065638 quote lots from 5UZuLi75W95zZk9u34CqrLtjbbeGXtHF2CRjJnXTEV9X to 8yg2JR7UxPgyjkLrT35pCAtvJ5HfwsBMVLUzbqdsAvoM
+slot 478301831  close 3990 BTC lots (Long) reduce-only, limit 46007.2800 (live mark 46472 ±1%), client order id 0x2ff587d1ffe5579dc9417a01f4d039d2
+    sim at slot 479064124: ok, Some(264934) CU, 1 fill(s): [filled 3990 lots for 18538202500 quote lots], position after 0, builder fee 9265857 quote lots from 5UZuLi75W95zZk9u34CqrLtjbbeGXtHF2CRjJnXTEV9X to 8yg2JR7UxPgyjkLrT35pCAtvJ5HfwsBMVLUzbqdsAvoM
+slot 478301831  close 39 ETH lots (Short) reduce-only, limit 1427.5340 (live mark 1413.4 ±1%), client order id 0x18c2b147548e1675a4f2566f030fea6a
+    sim at slot 479064125: ok, Some(248989) CU, 1 fill(s): [filled 39 lots for 55126500 quote lots], position after 0, builder fee 27572 quote lots from 5UZuLi75W95zZk9u34CqrLtjbbeGXtHF2CRjJnXTEV9X to 8yg2JR7UxPgyjkLrT35pCAtvJ5HfwsBMVLUzbqdsAvoM
+slot 478301831  close 9 ZEC lots (Long) reduce-only, limit 729.8280 (live mark 737.2 ±1%), client order id 0xad7c76465202c610897fd21c391fd183
+    sim at slot 479064126: ok, Some(239059) CU, 1 fill(s): [filled 9 lots for 66340800 quote lots], position after 0, builder fee 33158 quote lots from 5UZuLi75W95zZk9u34CqrLtjbbeGXtHF2CRjJnXTEV9X to 8yg2JR7UxPgyjkLrT35pCAtvJ5HfwsBMVLUzbqdsAvoM
+slot 478301831  close 435431 JTO lots (Long) reduce-only, limit 0.1561 (live mark 0.1577 ±1%), client order id 0x3760adbe842bede0c9e1fe157e1c781f
+    sim at slot 479064127: ok, Some(218449) CU, 1 fill(s): [filled 435431 lots for 6848107740 quote lots], position after 0, builder fee 3422855 quote lots from 5UZuLi75W95zZk9u34CqrLtjbbeGXtHF2CRjJnXTEV9X to 8yg2JR7UxPgyjkLrT35pCAtvJ5HfwsBMVLUzbqdsAvoM
+slot 478301832  done: the read shows every position closed

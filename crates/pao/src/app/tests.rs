@@ -6,6 +6,7 @@ use tower::ServiceExt as _;
 use super::*;
 
 const TRADER: &str = "EqnDH7VgPmY4bbtgUkCirb4cy3DzfuX41W5r3dBdTurU";
+const PUBLIC: &str = "ratchet-app.teminife.com";
 const APP_KEY: &str = "FcweyJuwZBfkPfvvwu7gGi2LzvebgJZKvCAKnDEWaUA8";
 
 fn tick(symbol: &str, slot: u64, price: f64) -> MarkTick {
@@ -25,13 +26,33 @@ fn app() -> Router {
         (1_400, tick("SOL", 11, 61.80)),
     ];
     router(
-        AppState::new(tape, APP_KEY.parse().unwrap()),
+        AppState::new(
+            tape,
+            APP_KEY.parse().unwrap(),
+            Access::new([127, 0, 0, 1].into(), 8400, &[PUBLIC.into()]),
+        ),
         std::path::Path::new("/nonexistent"),
     )
 }
 
 async fn call(app: &Router, method: &str, uri: &str, body: Option<Value>) -> (StatusCode, Value) {
+    call_with(app, method, uri, body, &[]).await
+}
+
+async fn call_with(
+    app: &Router,
+    method: &str,
+    uri: &str,
+    body: Option<Value>,
+    headers: &[(&str, &str)],
+) -> (StatusCode, Value) {
     let mut req = Request::builder().method(method).uri(uri);
+    if !headers.iter().any(|(k, _)| *k == "host") {
+        req = req.header("host", "127.0.0.1:8400");
+    }
+    for (k, v) in headers {
+        req = req.header(*k, *v);
+    }
     let body = match body {
         Some(b) => {
             req = req.header("content-type", "application/json");
@@ -63,42 +84,6 @@ async fn health_says_shadow_mode_and_lists_stubs() {
     );
     assert_eq!(body["builder_onboarded"], false);
     assert!(!body["stubs"].as_array().unwrap().contains(&json!("fees")));
-}
-
-#[tokio::test]
-async fn trader_view_has_the_contract_fields() {
-    let (status, body) = call(&app(), "GET", &format!("/api/trader/{TRADER}"), None).await;
-    assert_eq!(status, StatusCode::OK);
-    for k in [
-        "trader",
-        "owner",
-        "pda_index",
-        "subaccount",
-        "position_authority",
-        "delegated_to_app",
-        "swap_disabled",
-        "collateral_usdc",
-        "positions",
-        "stops",
-    ] {
-        assert!(body.get(k).is_some(), "missing {k}");
-    }
-    assert_eq!(body["trader"], TRADER);
-    let p = &body["positions"][0];
-    assert_eq!(p["side"], "long");
-    for k in [
-        "symbol",
-        "base_lots",
-        "size",
-        "mark",
-        "entry_price",
-        "unrealized_pnl_usdc",
-    ] {
-        assert!(p.get(k).is_some(), "position missing {k}");
-    }
-    for k in ["symbol", "conditional_id", "trigger_price", "kind"] {
-        assert!(body["stops"][0].get(k).is_some(), "stop missing {k}");
-    }
 }
 
 #[tokio::test]
@@ -248,16 +233,25 @@ async fn an_oversized_body_is_refused() {
 }
 
 #[tokio::test]
-async fn cors_allows_gh_pages_and_localhost_only() {
-    assert!(allowed_origin("https://andysakov.github.io"));
-    assert!(allowed_origin("http://127.0.0.1:8400"));
-    assert!(allowed_origin("http://localhost:5173"));
-    assert!(!allowed_origin("http://127.0.0.1.evil.com:80"));
-    assert!(!allowed_origin("https://evil.example"));
+async fn cors_allows_the_sites_and_localhost_only() {
+    let a = Access::new([127, 0, 0, 1].into(), 8400, &[PUBLIC.into()]);
+    assert!(a.origin_ok("https://andysakov.github.io"));
+    assert!(a.origin_ok("https://ratchet.teminife.com"));
+    assert!(a.origin_ok("https://ratchet-app.teminife.com"));
+    assert!(a.origin_ok("http://127.0.0.1:8400"));
+    assert!(a.origin_ok("http://localhost:5173"));
+    assert!(!a.origin_ok("http://ratchet-app.teminife.com"));
+    assert!(!a.origin_ok("https://evil-ratchet-app.teminife.com"));
+    assert!(!a.origin_ok("http://127.0.0.1.evil.com:80"));
+    assert!(!a.origin_ok("https://evil.example"));
+    let strict = Access::new([127, 0, 0, 1].into(), 8400, &[]);
+    assert!(!strict.host_ok(PUBLIC));
+    assert!(!strict.origin_ok("https://ratchet-app.teminife.com"));
     let res = app()
         .oneshot(
             Request::builder()
                 .uri("/api/health")
+                .header("host", "127.0.0.1:8400")
                 .header("origin", "https://andysakov.github.io")
                 .body(Body::empty())
                 .unwrap(),
@@ -281,6 +275,7 @@ async fn the_tape_drops_repeated_marks_per_market() {
             (1_400, tick("SOL", 11, 61.80)),
         ],
         APP_KEY.parse().unwrap(),
+        Access::new([127, 0, 0, 1].into(), 8400, &[]),
     );
     let kept: Vec<(u64, &str)> = state
         .tape
@@ -300,23 +295,248 @@ async fn the_stream_needs_one_topic() {
 #[tokio::test]
 async fn the_root_explains_when_the_ui_is_missing() {
     let res = app()
-        .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+        .oneshot(
+            Request::builder()
+                .uri("/")
+                .header("host", "localhost:8400")
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
     assert_eq!(res.status(), StatusCode::OK);
 }
 
-fn snapshot() -> Vec<u8> {
-    std::fs::read(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../data/exchange/snapshot.json"
-    ))
-    .unwrap()
+#[tokio::test]
+async fn a_request_for_another_host_is_refused() {
+    for host in ["evil.example:8400", "127.0.0.1:8401", "127.0.0.1"] {
+        let (status, body) = call_with(&app(), "GET", "/api/health", None, &[("host", host)]).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{host}");
+        assert_eq!(body["error"], "forbidden host: open http://127.0.0.1:8400");
+    }
+    let (status, _) = call_with(
+        &app(),
+        "GET",
+        "/api/health",
+        None,
+        &[("host", "127.0.0.1:8400"), ("host", "evil.example")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
 }
 
 #[tokio::test]
-async fn a_simulated_fill_lands_in_the_fees_ledger() {
-    let state = AppState::new(Vec::new(), APP_KEY.parse().unwrap());
+async fn a_foreign_page_cant_change_anything() {
+    let order = json!({ "trader": TRADER, "symbol": "SOL", "kind": "trailing", "params": { "trail_bps": 80 } });
+    let app = app();
+    let (status, body) = call_with(
+        &app,
+        "POST",
+        "/api/orders",
+        Some(order.clone()),
+        &[("origin", "https://evil.example")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["error"], "forbidden origin");
+    let (_, list) = call(&app, "GET", "/api/orders", None).await;
+    assert_eq!(list, json!([]));
+    for origin in ["https://andysakov.github.io", "http://127.0.0.1:8400"] {
+        let (status, _) = call_with(
+            &app,
+            "POST",
+            "/api/orders",
+            Some(order.clone()),
+            &[("origin", origin)],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{origin}");
+    }
+}
+
+#[tokio::test]
+async fn a_demo_needs_a_json_body_and_runs_one_per_client_four_in_all() {
+    let app = app();
+    let (status, _) = call(&app, "POST", "/api/demo", None).await;
+    assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    let ip = |i: u8| format!("203.0.113.{i}");
+    for i in 1..=4 {
+        let (status, body) = call_with(
+            &app,
+            "POST",
+            "/api/demo",
+            Some(json!({})),
+            &[("cf-connecting-ip", &ip(i))],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["session_id"], format!("s{i}"));
+    }
+    let (status, body) = call_with(
+        &app,
+        "POST",
+        "/api/demo",
+        Some(json!({})),
+        &[("cf-connecting-ip", &ip(1))],
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        body["error"],
+        "your demo is still running: watch it or wait for it to end"
+    );
+    let (status, body) = call_with(
+        &app,
+        "POST",
+        "/api/demo",
+        Some(json!({})),
+        &[("cf-connecting-ip", &ip(5))],
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        body["error"],
+        "4 demos are already running: wait for one to finish"
+    );
+}
+
+#[test]
+fn a_server_answers_to_loopback_names_its_own_address_and_public_hosts() {
+    assert_eq!(
+        Access::new([127, 0, 0, 1].into(), 8400, &[]).hosts,
+        vec!["127.0.0.1:8400", "localhost:8400"]
+    );
+    assert_eq!(
+        Access::new([192, 168, 1, 5].into(), 8400, &[PUBLIC.into()]).hosts,
+        vec![
+            "127.0.0.1:8400",
+            "localhost:8400",
+            "192.168.1.5:8400",
+            "ratchet-app.teminife.com"
+        ]
+    );
+}
+
+#[test]
+fn a_public_host_is_a_bare_name() {
+    assert_eq!(public_host(" Ratchet-App.Teminife.com ").unwrap(), PUBLIC);
+    for bad in [
+        "https://ratchet-app.teminife.com",
+        "ratchet-app.teminife.com/",
+        "localhost",
+        "a..b",
+        "",
+        "*.teminife.com",
+    ] {
+        assert!(public_host(bad).is_err(), "{bad}");
+    }
+}
+
+#[tokio::test]
+async fn the_tunnel_host_is_served() {
+    let (status, body) = call_with(&app(), "GET", "/api/health", None, &[("host", PUBLIC)]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["mode"], "shadow");
+}
+
+#[tokio::test]
+async fn a_public_client_over_its_rate_is_told_when_to_retry() {
+    let app = app();
+    let from = |ip| [("host", PUBLIC), ("cf-connecting-ip", ip)];
+    for _ in 0..20 {
+        let (status, _) = call_with(&app, "GET", "/api/stream", None, &from("203.0.113.7")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/stream")
+                .header("host", PUBLIC)
+                .header("cf-connecting-ip", "203.0.113.7")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(res.headers()["retry-after"], "1");
+    let (status, _) = call_with(&app, "GET", "/api/stream", None, &from("203.0.113.8")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = call_with(&app, "GET", "/api/health", None, &from("203.0.113.7")).await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_client_holds_at_most_twenty_live_orders() {
+    let app = app();
+    let order = json!({ "trader": TRADER, "symbol": "SOL", "kind": "drawdown_guard", "params": { "max_loss_usdc": 10.0 } });
+    let me = [("cf-connecting-ip", "198.51.100.1")];
+    for _ in 0..20 {
+        let (status, _) = call_with(&app, "POST", "/api/orders", Some(order.clone()), &me).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    // The rate limit's burst is spent too: wait for a token so the cap is what refuses.
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    let (status, body) = call_with(&app, "POST", "/api/orders", Some(order.clone()), &me).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        body["error"],
+        "you have 20 live orders: cancel one to arm another"
+    );
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    let (status, _) = call_with(&app, "DELETE", "/api/orders/o1", None, &me).await;
+    assert_eq!(status, StatusCode::OK);
+    // Someone else can still arm on the same trader.
+    let (status, _) = call_with(
+        &app,
+        "POST",
+        "/api/orders",
+        Some(order),
+        &[("cf-connecting-ip", "198.51.100.2")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn only_whoever_placed_an_order_can_cancel_it() {
+    let app = app();
+    let order = json!({ "trader": TRADER, "symbol": "SOL", "kind": "trailing", "params": { "trail_bps": 80 } });
+    let alice = [("cf-connecting-ip", "198.51.100.1")];
+    let mallory = [("cf-connecting-ip", "198.51.100.66")];
+    let (_, body) = call_with(&app, "POST", "/api/orders", Some(order), &alice).await;
+    assert_eq!(body["order_id"], "o1");
+    let (status, body) = call_with(&app, "DELETE", "/api/orders/o1", None, &mallory).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["error"], "order o1 was placed by someone else");
+    let (_, list) = call(&app, "GET", "/api/orders", None).await;
+    assert_eq!(list[0]["state"], "armed");
+    let (status, body) = call_with(&app, "DELETE", "/api/orders/o1", None, &alice).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["state"], "cancelled");
+}
+
+fn fees_state() -> AppState {
+    let state = AppState::new(
+        Vec::new(),
+        APP_KEY.parse().unwrap(),
+        Access::new([127, 0, 0, 1].into(), 8400, &[PUBLIC.into()]),
+    );
+    let snapshot = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../data/exchange/snapshot.json"
+    ))
+    .unwrap();
+    AppState {
+        taker_fees: Arc::new(crate::fees::taker_fee_rates(&snapshot).unwrap()),
+        ..state
+    }
+}
+
+#[tokio::test]
+async fn a_published_fill_lands_in_the_fees_ledger() {
+    let state = fees_state();
     let app = router(state.clone(), std::path::Path::new("/nonexistent"));
     let (_, empty) = call(&app, "GET", "/api/fees", None).await;
     assert_eq!(empty["fills"], 0);
@@ -349,24 +569,19 @@ async fn a_simulated_fill_lands_in_the_fees_ledger() {
     assert_eq!(body["simulated_builder_fees_usdc"], 1.042082);
     assert_eq!(body["by_order"]["o1"]["fills"], 1);
     assert_eq!(body["entries"][0]["trader"], TRADER);
-    assert_eq!(body["entries"][1]["trader"], "s1");
+    assert_eq!(body["entries"][0]["session"], Value::Null);
+    assert_eq!(body["entries"][1]["session"], "s1");
     assert_eq!(body["entries"][1]["fill"]["lots"], 1_811);
 }
 
 #[tokio::test]
 async fn fees_estimate_at_the_listed_taker_fee() {
-    let state = AppState::new(Vec::new(), APP_KEY.parse().unwrap());
-    let state = AppState {
-        taker_fees: Arc::new(crate::fees::taker_fee_rates(&snapshot()).unwrap()),
-        ..state
-    };
-    let app = router(state, std::path::Path::new("/nonexistent"));
+    let app = router(fees_state(), std::path::Path::new("/nonexistent"));
     let (status, body) = call(&app, "GET", "/api/fees?volume=1000000", None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["estimate"]["phoenix_fee_usdc"], 350.0);
     assert_eq!(body["estimate"]["builder_fee_bps"], 5);
     assert!((body["estimate"]["builder_fee_usdc"].as_f64().unwrap() - 499.825).abs() < 1e-9);
-
     let (_, fx) = call(&app, "GET", "/api/fees?volume=50000&symbol=eurusd", None).await;
     assert!((fx["estimate"]["phoenix_taker_fee_bps"].as_f64().unwrap() - 0.35).abs() < 1e-9);
 

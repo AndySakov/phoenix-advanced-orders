@@ -1,0 +1,17 @@
+builder: stand-in E32qxm1PAH47vF3adQZR387PcSLseEYvuE9nPEy59pfJ (someone else's, public key only)
+  its trader account can receive Flight fees
+trader jEvUqWNyqSvCMP1Tj6EEDwUurwdur2Vti4GkqBP155j at slot 479062507
+  position authority 3J8fozTLeYQ6cVzpKNeDqWRDcEGoTAj2HtWh2Hquq2QW (signs; simulated, never sent)
+  SOL long 26326 lots, entry 111.7900
+recording data/marks/sol-btc-fresh-600s.det; marks are the recording's, simulations run against the account and book as they are now
+guard: close every position reduce-only when unrealized loss reaches 30 USDC
+
+slot 478300601  SOL 61.87  unrealized PnL 0.00 USDC from the mark when armed (no entry price used), funding not counted; trips at -30.00
+slot 478300901  SOL 61.84  unrealized PnL -7.90 USDC from the mark when armed (no entry price used), funding not counted; trips at -30.00
+slot 478301201  BTC 46121  unrealized PnL -10.53 USDC from the mark when armed (no entry price used), funding not counted; trips at -30.00
+slot 478301501  SOL 61.85  unrealized PnL -5.27 USDC from the mark when armed (no entry price used), funding not counted; trips at -30.00
+slot 478301801  BTC 46109  unrealized PnL -18.43 USDC from the mark when armed (no entry price used), funding not counted; trips at -30.00
+slot 478301858  SOL 61.75  tripped at slot 478301858: unrealized PnL -31.59 USDC reached -30.00; closing 1 position(s) reduce-only
+slot 478301859  close 26326 SOL lots (Long) reduce-only, limit 58.5387 (live mark 59.13 ±1%), client order id 0xb44cb5a21c4507acc40ce0f7a9eee093
+    sim at slot 479062516: ok, Some(191813) CU, 1 fill(s): [filled 26326 lots for 15571028200 quote lots], position after 0, builder fee 7783061 quote lots from jEvUqWNyqSvCMP1Tj6EEDwUurwdur2Vti4GkqBP155j to 8yg2JR7UxPgyjkLrT35pCAtvJ5HfwsBMVLUzbqdsAvoM
+slot 478301860  done: the read shows every position closed
