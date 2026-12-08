@@ -24,7 +24,7 @@ Open http://127.0.0.1:8400/. For invented data without the server: `python3 -m h
 - "Play the replay": marks stream for SOL and BTC. Once the runtime drives it, an "About this replay" box says how the tape was rebased onto today's marks.
 
 ## Wallet
-- With Phantom or Solflare unlocked, Connect appears top right; your traders list (takes a few seconds on public RPC).
+- With a Solana wallet unlocked, "Connect wallet" appears top right (with the wallet's icon, never its name); your traders list (takes a few seconds on public RPC).
 - On a trader you own: "Delegate the app key" shows the Review: instructions, server checks, the page's own decode of the bytes, lamports out, simulation. Sign shows only if every check passes. If any fails: "Signing is not offered". (failure)
 
 ## Presets, breakeven and auto-protect

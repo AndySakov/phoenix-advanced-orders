@@ -30,8 +30,10 @@
   calculator says it uses the listed rate and that a trader with an override pays a different
   Phoenix fee. Not investigated further.
 
+- `/api/fees` and `/api/health` wired (#49): a task records every `sim` event with a fill that
+  the runtime publishes (`Runtime::published()`, live and demo) into the ledger. `/api/fees` returns `FeesView` with the live builder read and, given
+  `?volume=&symbol=`, an estimate at that market's listed taker fee. `builder_onboarded` comes
+  from the same cached read.
+
 ## Next
-- Wire `FeesView` into `GET /api/fees` and feed the ledger from executor sim results (app-server
-  and runtime own those; offered in PR comments).
 - README could link `docs/shadow-runs.md` (left out to avoid README conflicts during the sprint).
-- `pao report`: one table of every saved run in `data/shadow`.

@@ -101,7 +101,6 @@ p { margin: 0; }
 @media (max-width: 640px) { .about { display: none; } }
 .walletbox { margin-left: auto; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .about + .walletbox { margin-left: 16px; }
-.walletname { font-size: 0.8125rem; color: var(--muted); }
 
 /* Buttons */
 .plate {

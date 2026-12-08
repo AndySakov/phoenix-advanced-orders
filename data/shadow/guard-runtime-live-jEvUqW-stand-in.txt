@@ -1,0 +1,6 @@
+{"type":"order","order":{"order_id":"ord-1","trader":"jEvUqWNyqSvCMP1Tj6EEDwUurwdur2Vti4GkqBP155j","symbol":"SOL","kind":"drawdown_guard","params":{"max_loss_usdc":13000.0},"state":"armed","detail":"watching 1 position(s) on this trader; closes all of them reduce-only when unrealized loss reaches 13000 USDC","created_ms":1796749109206}}
+{"type":"step","order_id":"ord-1","kind":"drawdown_guard","step":"tripped","slot":479067683,"detail":"tripped at slot 479067683: unrealized PnL -13928.46 USDC reached -13000.00; closing 1 position(s) reduce-only"}
+{"type":"step","order_id":"ord-1","kind":"drawdown_guard","step":"close","slot":479067683,"detail":"26326 SOL lots (Long) reduce-only at mark 58.88"}
+{"type":"sim","order_id":"ord-1","ok":true,"units":195875,"error":null,"fill":{"lots":26326,"avg_price":58.887442832181115,"quote_usdc":15502.7082,"phoenix_fee_usdc":4.883354,"builder_fee_usdc":7.748912},"stop_after":null}
+{"type":"step","order_id":"ord-1","kind":"drawdown_guard","step":"done","slot":479067683,"detail":"done: every position on the trader is closed"}
+{"type":"order","order":{"order_id":"ord-1","trader":"jEvUqWNyqSvCMP1Tj6EEDwUurwdur2Vti4GkqBP155j","symbol":"SOL","kind":"drawdown_guard","params":{"max_loss_usdc":13000.0},"state":"done","detail":"done: every position on the trader is closed","created_ms":1796749109206}}
