@@ -34,7 +34,7 @@ Revert-to-confirm passed for #79, #81, #84, #85, #91 and #102 (#102 reproduces t
 - Privy wallets have no owner, so the app secret alone can change their policy (#92).
 - Each new wallet store creates one more identical Privy policy, and none are removed (#102).
 - Stale-mark limit for the drawdown guard needs a number (#95).
-- Closes fail with `TraderCapabilityDenied` until Phoenix onboards our builder.
+- ~~Closes fail with `TraderCapabilityDenied` until Phoenix onboards our builder.~~ Resolved 2026-12-08: our builder was onboarded on 8 Dec (a deposit), and closes through it now pay the builder fee.
 - Cloudflare holds pre-#97 UI files until its cache expires or the zone is purged once (#103).
 
 ## Follow-ups

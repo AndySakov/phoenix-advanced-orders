@@ -67,15 +67,15 @@ On screen: the fee numbers from `PROGRESS.md` (stand-in section).
 > Every order goes through Flight with our builder code at 5 basis points. Market orders
 > pay in the same transaction: in simulation, closing 1,811 SOL lots paid the builder 0.521
 > USDC, 5 bps of proceeds after Phoenix's fee. Conditional fills pay T+1. Our builder is
-> registered on chain at 5 bps, for about 0.01 SOL; once Phoenix onboards its trading
-> account, those fees land in it.
+> registered on chain at 5 bps, for about 0.01 SOL, and Phoenix has onboarded its trading
+> account, so those fees land in it.
 
 ### 2:50-3:00 Status
 
 On screen: the README's "Verified and not verified" list.
 
-> Everything you saw ran in shadow mode against mainnet. Next: get the builder account
-> onboarded by Phoenix, put the key in Privy, and go live with a small position.
+> Everything you saw ran in shadow mode against mainnet. The builder account is onboarded
+> by Phoenix and the key is in Privy. Next: go live with a small position.
 
 ## Demo video shot list (about 2:00)
 
@@ -127,9 +127,8 @@ of older marks prices its closes away from the book and shows "no fill".
 ### Things not to say
 
 - That anything was sent or filled on chain. Fills are simulations against the live book.
-- That we earn fees today. Our builder is registered (`FcweyJu…`, 5 bps), but its trader
-  account isn't onboarded by Phoenix yet, so a fill paying it fails with
-  `Trader(CapabilityDenied)`. The demo names an onboarded builder's public key
-  (`--stand-in-builder`), so the simulation shows the fee end to end. Say "registered,
-  awaiting Phoenix onboarding" if asked.
+- That we have earned fees. Our builder is registered (`FcweyJu…`, 5 bps) and Phoenix
+  onboarded its trader account on 2026-12-08, so a fill can pay it, but no real fill has yet.
+  Recordings made before that name an onboarded builder's public key (`--stand-in-builder`).
+  Say "registered and onboarded, no live fills yet" if asked.
 - That the keeper's firing was shown. The keeper isn't simulated; the backstop is.
