@@ -2,13 +2,18 @@
 //! session of that trader's owner wallet. Viewing stays open.
 //!
 //! 1. `POST /api/auth/challenge { owner, trader }`: the trader's on-chain owner must be
-//!    `owner`. Returns a Sign In With Solana style message with a single-use nonce that
-//!    expires in [`CHALLENGE_TTL_MS`].
+//!    `owner`. Returns a Sign In With Solana style message whose nonce carries the time it
+//!    was issued and a MAC under a key only this server holds, so nothing is stored for it:
+//!    unsigned requests take up no memory and can't crowd out or void anyone's sign-in.
 //! 2. The wallet signs the message (`solana:signMessage`).
-//! 3. `POST /api/auth/session { nonce, signature }`: the nonce is used up whatever happens;
-//!    the signature must be the owner's over that exact message, and the owner is read from
-//!    chain again. Returns a token good for [`SESSION_TTL_MS`] on that trader only.
+//! 3. `POST /api/auth/session { owner, trader, nonce, signature }`: the MAC must check out
+//!    for this host, owner and trader; the nonce must be under [`CHALLENGE_TTL_MS`] old and
+//!    unused; the signature must be the owner's over the exact message; and the owner is read
+//!    from chain again. Returns a token good for [`SESSION_TTL_MS`] on that trader only.
 //! 4. Requests that change something send the token in [`SESSION_HEADER`].
+//!
+//! Memory grows only with valid owner signatures: used nonces (kept until they expire) and
+//! sessions, each capped per trader, so only a trader's owner can fill that trader's share.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -19,6 +24,7 @@ use axum::routing::post;
 use axum::{Json, Router};
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use solana_pubkey::Pubkey;
 
 use super::{ApiError, bad, pubkey};
@@ -26,25 +32,19 @@ use super::{ApiError, bad, pubkey};
 pub const SESSION_HEADER: &str = "x-ratchet-session";
 pub const CHALLENGE_TTL_MS: u64 = 5 * 60_000;
 pub const SESSION_TTL_MS: u64 = 30 * 60_000;
-/// Outstanding challenges and live sessions, each; past that, new ones are refused.
-const MAX_PENDING: usize = 10_000;
-/// Outstanding challenges for one owner and trader, from different clients.
-const MAX_PER_TRADER: usize = 8;
+/// Sign-ins (used nonces) one owner and trader may make per [`CHALLENGE_TTL_MS`].
+const SIGN_INS_PER_TRADER: usize = 16;
+/// Live sessions per owner and trader; a new one past this ends the oldest.
+const SESSIONS_PER_TRADER: usize = 8;
+/// Used nonces and live sessions in all, each: reached only by owners of thousands of
+/// traders signing in at once.
+const MAX_SIGNED: usize = 100_000;
 
 /// Reads a trader account's owner wallet from chain; `None`: no such trader.
 pub type OwnerOf =
     Arc<dyn Fn(Pubkey) -> BoxFuture<'static, anyhow::Result<Option<Pubkey>>> + Send + Sync>;
 /// Unix milliseconds.
 pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
-
-struct Challenge {
-    owner: Pubkey,
-    trader: Pubkey,
-    /// Who asked: a new challenge replaces only the same client's.
-    client: String,
-    message: String,
-    expires_ms: u64,
-}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Session {
@@ -56,7 +56,10 @@ pub struct Session {
 pub struct Auth {
     owner_of: OwnerOf,
     clock: Clock,
-    challenges: Mutex<HashMap<String, Challenge>>,
+    /// Keys the nonces' MACs; drawn at start, so a restart voids sign-ins in progress.
+    key: [u8; 32],
+    /// Nonces already signed in with, until they expire: owner, trader, expiry.
+    used: Mutex<HashMap<String, (Pubkey, Pubkey, u64)>>,
     sessions: Mutex<HashMap<String, Session>>,
 }
 
@@ -65,7 +68,8 @@ impl Auth {
         Self {
             owner_of,
             clock,
-            challenges: Mutex::default(),
+            key: random_bytes(),
+            used: Mutex::default(),
             sessions: Mutex::default(),
         }
     }
@@ -135,69 +139,68 @@ impl Auth {
         }
     }
 
+    fn mac(
+        &self,
+        domain: &str,
+        owner: Pubkey,
+        trader: Pubkey,
+        rand: &str,
+        issued: u64,
+    ) -> [u8; 32] {
+        hmac(
+            &self.key,
+            format!("{domain}\n{owner}\n{trader}\n{rand}\n{issued}").as_bytes(),
+        )
+    }
+
     async fn challenge(
         &self,
         domain: &str,
-        client: &str,
         owner: Pubkey,
         trader: Pubkey,
     ) -> Result<ChallengeView, ApiError> {
         self.owner_is(owner, trader).await?;
-        let now = (self.clock)();
-        let nonce = random_hex();
-        let expires_ms = now + CHALLENGE_TTL_MS;
-        let message = message(domain, owner, trader, &nonce, now, expires_ms);
-        let mut challenges = self.challenges.lock().expect("unpoisoned");
-        // A client's new challenge replaces its last for this trader; nobody else's is touched,
-        // so another client can't void the nonce the owner's wallet is signing.
-        challenges.retain(|_, c| {
-            c.expires_ms > now && (c.owner, c.trader, c.client.as_str()) != (owner, trader, client)
-        });
-        if challenges
-            .values()
-            .filter(|c| (c.owner, c.trader) == (owner, trader))
-            .count()
-            >= MAX_PER_TRADER
-        {
-            return Err(ApiError(
-                StatusCode::TOO_MANY_REQUESTS,
-                "too many sign-ins in progress for this trader: try again in a few minutes".into(),
-            ));
-        }
-        if challenges.len() >= MAX_PENDING {
-            return Err(ApiError(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "too many sign-ins in progress: try again in a few minutes".into(),
-            ));
-        }
-        challenges.insert(
-            nonce.clone(),
-            Challenge {
-                owner,
-                trader,
-                client: client.to_string(),
-                message: message.clone(),
-                expires_ms,
-            },
+        let issued = (self.clock)();
+        let rand = hex(&random_bytes()[..16]);
+        let nonce = format!(
+            "{rand}.{issued}.{}",
+            hex(&self.mac(domain, owner, trader, &rand, issued))
         );
+        let expires_ms = issued + CHALLENGE_TTL_MS;
         Ok(ChallengeView {
+            message: message(domain, owner, trader, &nonce, issued, expires_ms),
+            owner: owner.to_string(),
+            trader: trader.to_string(),
             nonce,
-            message,
             expires_ms,
         })
     }
 
-    async fn session(&self, nonce: &str, signature: &str) -> Result<SessionView, ApiError> {
-        // Used up here, whatever follows: a nonce signs in at most once.
-        let c = self
-            .challenges
-            .lock()
-            .expect("unpoisoned")
-            .remove(nonce)
-            .ok_or_else(|| {
-                unauthorized("this sign-in request is unknown or already used: start again")
-            })?;
-        if c.expires_ms <= (self.clock)() {
+    async fn session(
+        &self,
+        domain: &str,
+        owner: Pubkey,
+        trader: Pubkey,
+        nonce: &str,
+        signature: &str,
+    ) -> Result<SessionView, ApiError> {
+        let not_ours =
+            || unauthorized("this sign-in request isn't one this server issued: start again");
+        let mut parts = nonce.split('.');
+        let (Some(rand), Some(issued), Some(mac), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return Err(not_ours());
+        };
+        let issued: u64 = issued.parse().map_err(|_| not_ours())?;
+        if !same(
+            hex(&self.mac(domain, owner, trader, rand, issued)).as_bytes(),
+            mac.as_bytes(),
+        ) {
+            return Err(not_ours());
+        }
+        let expires_ms = issued + CHALLENGE_TTL_MS;
+        if expires_ms <= (self.clock)() {
             return Err(unauthorized("this sign-in request expired: start again"));
         }
         let sig: [u8; 64] = bs58::decode(signature)
@@ -205,24 +208,34 @@ impl Auth {
             .ok()
             .and_then(|b| b.try_into().ok())
             .ok_or_else(|| bad("signature must be 64 bytes, base58"))?;
-        if !solana_transaction::Signature::from(sig).verify(c.owner.as_ref(), c.message.as_bytes())
-        {
+        let message = message(domain, owner, trader, nonce, issued, expires_ms);
+        if !solana_transaction::Signature::from(sig).verify(owner.as_ref(), message.as_bytes()) {
             return Err(unauthorized(format!(
-                "the signature isn't {}'s over the sign-in message",
-                c.owner
+                "the signature isn't {owner}'s over the sign-in message"
             )));
         }
-        self.owner_is(c.owner, c.trader).await?;
+        self.use_nonce(nonce, owner, trader, expires_ms)?;
+        self.owner_is(owner, trader).await?;
         let now = (self.clock)();
-        let token = random_hex();
+        let token = hex(&random_bytes());
         let s = Session {
-            owner: c.owner,
-            trader: c.trader,
+            owner,
+            trader,
             expires_ms: now + SESSION_TTL_MS,
         };
         let mut sessions = self.sessions.lock().expect("unpoisoned");
         sessions.retain(|_, s| s.expires_ms > now);
-        if sessions.len() >= MAX_PENDING {
+        let mine: Vec<(String, u64)> = sessions
+            .iter()
+            .filter(|(_, x)| (x.owner, x.trader) == (owner, trader))
+            .map(|(k, x)| (k.clone(), x.expires_ms))
+            .collect();
+        if mine.len() >= SESSIONS_PER_TRADER
+            && let Some((oldest, _)) = mine.iter().min_by_key(|(_, e)| *e)
+        {
+            sessions.remove(oldest);
+        }
+        if sessions.len() >= MAX_SIGNED {
             return Err(ApiError(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "too many sessions: try again in a few minutes".into(),
@@ -237,11 +250,75 @@ impl Auth {
         })
     }
 
+    /// Marks `nonce` used: a nonce signs in once. Only a valid owner signature gets here.
+    fn use_nonce(
+        &self,
+        nonce: &str,
+        owner: Pubkey,
+        trader: Pubkey,
+        expires_ms: u64,
+    ) -> Result<(), ApiError> {
+        let now = (self.clock)();
+        let mut used = self.used.lock().expect("unpoisoned");
+        used.retain(|_, (_, _, e)| *e > now);
+        if used.contains_key(nonce) {
+            return Err(unauthorized(
+                "this sign-in request was already used: start again",
+            ));
+        }
+        if used
+            .values()
+            .filter(|(o, t, _)| (*o, *t) == (owner, trader))
+            .count()
+            >= SIGN_INS_PER_TRADER
+        {
+            return Err(ApiError(
+                StatusCode::TOO_MANY_REQUESTS,
+                "too many sign-ins for this trader in the last few minutes: wait a few minutes"
+                    .into(),
+            ));
+        }
+        if used.len() >= MAX_SIGNED {
+            return Err(ApiError(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "too many sign-ins right now: try again in a few minutes".into(),
+            ));
+        }
+        used.insert(nonce.to_string(), (owner, trader, expires_ms));
+        Ok(())
+    }
+
     fn sign_out(&self, headers: &HeaderMap) {
         if let Some(t) = headers.get(SESSION_HEADER).and_then(|v| v.to_str().ok()) {
             self.sessions.lock().expect("unpoisoned").remove(t);
         }
     }
+}
+
+fn hmac(key: &[u8; 32], msg: &[u8]) -> [u8; 32] {
+    let (mut ipad, mut opad) = ([0x36u8; 64], [0x5cu8; 64]);
+    for (i, k) in key.iter().enumerate() {
+        ipad[i] ^= k;
+        opad[i] ^= k;
+    }
+    let inner = Sha256::new()
+        .chain_update(ipad)
+        .chain_update(msg)
+        .finalize();
+    Sha256::new()
+        .chain_update(opad)
+        .chain_update(inner)
+        .finalize()
+        .into()
+}
+
+/// Equal, in time that doesn't depend on where they differ.
+fn same(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// The text the owner signs.
@@ -277,12 +354,11 @@ fn iso(ms: u64) -> String {
         .unwrap_or_default()
 }
 
-/// 32 random bytes, hex: a fresh keypair's secret seed, drawn from the OS RNG.
-fn random_hex() -> String {
-    solana_keypair::Keypair::new().secret_bytes()[..]
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+/// 32 random bytes: a fresh keypair's secret seed, drawn from the OS RNG.
+fn random_bytes() -> [u8; 32] {
+    solana_keypair::Keypair::new().secret_bytes()[..32]
+        .try_into()
+        .expect("32 bytes")
 }
 
 fn now_ms() -> u64 {
@@ -303,6 +379,8 @@ struct ChallengeRequest {
 
 #[derive(Serialize)]
 pub struct ChallengeView {
+    pub owner: String,
+    pub trader: String,
     pub nonce: String,
     pub message: String,
     pub expires_ms: u64,
@@ -310,6 +388,8 @@ pub struct ChallengeView {
 
 #[derive(Deserialize)]
 struct SessionRequest {
+    owner: String,
+    trader: String,
     nonce: String,
     signature: String,
 }
@@ -329,29 +409,35 @@ pub fn router<S: Clone + Send + Sync + 'static>(auth: Arc<Auth>) -> Router<S> {
         .with_state(auth)
 }
 
+/// The host check already admitted this name: one of the names this server answers to.
+fn domain(headers: &HeaderMap) -> &str {
+    headers
+        .get(axum::http::header::HOST)
+        .and_then(|h| h.to_str().ok())
+        .unwrap_or("ratchet-app.teminife.com")
+}
+
 async fn challenge(
     State(auth): State<Arc<Auth>>,
-    axum::Extension(client): axum::Extension<super::limit::Client>,
     headers: HeaderMap,
     Json(req): Json<ChallengeRequest>,
 ) -> Result<Json<ChallengeView>, ApiError> {
     let owner = pubkey(&req.owner, "owner")?;
     let trader = pubkey(&req.trader, "trader")?;
-    // The host check already admitted this name: one of the names this server answers to.
-    let domain = headers
-        .get(axum::http::header::HOST)
-        .and_then(|h| h.to_str().ok())
-        .unwrap_or("ratchet-app.teminife.com");
-    Ok(Json(
-        auth.challenge(domain, &client.0, owner, trader).await?,
-    ))
+    Ok(Json(auth.challenge(domain(&headers), owner, trader).await?))
 }
 
 async fn session(
     State(auth): State<Arc<Auth>>,
+    headers: HeaderMap,
     Json(req): Json<SessionRequest>,
 ) -> Result<Json<SessionView>, ApiError> {
-    Ok(Json(auth.session(&req.nonce, &req.signature).await?))
+    let owner = pubkey(&req.owner, "owner")?;
+    let trader = pubkey(&req.trader, "trader")?;
+    Ok(Json(
+        auth.session(domain(&headers), owner, trader, &req.nonce, &req.signature)
+            .await?,
+    ))
 }
 
 async fn sign_out(State(auth): State<Arc<Auth>>, headers: HeaderMap) -> Json<serde_json::Value> {

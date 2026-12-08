@@ -1031,7 +1031,7 @@ async fn sign_in(app: &Router, signer: &solana_keypair::Keypair, c: &Value) -> (
         app,
         "POST",
         "/api/auth/session",
-        Some(json!({ "nonce": c["nonce"], "signature": sig.to_string() })),
+        Some(json!({ "owner": c["owner"], "trader": c["trader"], "nonce": c["nonce"], "signature": sig.to_string() })),
         &[NO_SESSION],
     )
     .await
@@ -1164,14 +1164,23 @@ async fn a_used_nonce_is_refused() {
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert_eq!(
         body["error"],
-        "this sign-in request is unknown or already used: start again"
+        "this sign-in request was already used: start again"
     );
-    // A failed attempt uses the nonce up too.
-    let (_, c) = challenge(&app, &owner().pubkey().to_string()).await;
-    let (status, _) = sign_in(&app, &solana_keypair::Keypair::new_from_array([9; 32]), &c).await;
+    // A nonce this server didn't issue, or one moved to another trader, is refused.
+    let mut forged = c.clone();
+    forged["nonce"] = json!(format!("00{}", &c["nonce"].as_str().unwrap()[2..]));
+    let (status, body) = sign_in(&app, &owner(), &forged).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
-    let (status, _) = sign_in(&app, &owner(), &c).await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        body["error"],
+        "this sign-in request isn't one this server issued: start again"
+    );
+    let mut moved = c.clone();
+    moved["trader"] = json!("EqnDH7VgPmY4bbtgUkCirb4cy3DzfuX41W5r3dBdTurU");
+    assert_eq!(
+        sign_in(&app, &owner(), &moved).await.0,
+        StatusCode::UNAUTHORIZED
+    );
 }
 
 #[tokio::test]
@@ -1350,38 +1359,25 @@ async fn live_all_makes_owners_live_and_the_kill_switch_overrides_it() {
 }
 
 #[tokio::test]
-async fn another_client_cant_void_the_owners_challenge() {
+async fn nobody_elses_challenges_void_or_crowd_out_the_owners() {
     let (app, _) = signed_app();
-    let ask = |ip: &'static str| {
-        let app = app.clone();
-        async move {
-            call_with(
-                &app,
-                "POST",
-                "/api/auth/challenge",
-                Some(json!({ "owner": owner().pubkey().to_string(), "trader": TRADER })),
-                &[("cf-connecting-ip", ip), NO_SESSION],
-            )
-            .await
-        }
-    };
-    let (_, owners) = ask("198.51.100.1").await;
-    // Someone else asks over and over: the owner's challenge stands, and theirs stop at 8.
-    let mut refused = 0;
-    for i in 0..20 {
+    let (_, owners) = challenge(&app, &owner().pubkey().to_string()).await;
+    for i in 0..50 {
         let ip: &'static str = Box::leak(format!("203.0.113.{i}").into_boxed_str());
-        let (status, _) = ask(ip).await;
-        refused += usize::from(status == StatusCode::TOO_MANY_REQUESTS);
+        call_with(
+            &app,
+            "POST",
+            "/api/auth/challenge",
+            Some(json!({ "owner": owner().pubkey().to_string(), "trader": TRADER })),
+            &[("cf-connecting-ip", ip), NO_SESSION],
+        )
+        .await;
     }
-    assert_eq!(refused, 13);
     let (status, body) = sign_in(&app, &owner(), &owners).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    // The same client asking again replaces its own last challenge.
-    let (_, first) = ask("198.51.100.1").await;
-    let (_, second) = ask("198.51.100.1").await;
-    assert_eq!(
-        sign_in(&app, &owner(), &first).await.0,
-        StatusCode::UNAUTHORIZED
-    );
-    assert_eq!(sign_in(&app, &owner(), &second).await.0, StatusCode::OK);
+    // Two challenges from one client are both good, once each.
+    let (_, a) = challenge(&app, &owner().pubkey().to_string()).await;
+    let (_, b) = challenge(&app, &owner().pubkey().to_string()).await;
+    assert_eq!(sign_in(&app, &owner(), &a).await.0, StatusCode::OK);
+    assert_eq!(sign_in(&app, &owner(), &b).await.0, StatusCode::OK);
 }

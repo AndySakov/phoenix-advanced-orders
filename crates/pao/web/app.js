@@ -194,7 +194,7 @@ async function signInAsOwner(t) {
   if (me !== t.owner) throw new Error(`only this account's owner wallet (${fmt.short(t.owner)}) can do this; ${fmt.short(me)} is connected`);
   const c = await api.challenge(me, t.trader);
   toast("Sign the message in your wallet to prove you own this account. It isn't a transaction and costs nothing.");
-  saveOwnerSession(await api.signIn(c.nonce, await W.signMessage(S.session, c.message)));
+  saveOwnerSession(await api.signIn(me, t.trader, c.nonce, await W.signMessage(S.session, c.message)));
 }
 // `fn` as `t`'s owner; signs in again once if the server says the session ended.
 async function withOwner(t, fn) {

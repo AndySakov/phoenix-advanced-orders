@@ -76,7 +76,7 @@ export const api = {
   events: (trader) => request("GET", `/api/events?trader=${enc(trader)}`),
   cancel: (id, trader) => request("DELETE", `/api/orders/${enc(id)}`, null, asOwner(trader)),
   challenge: (owner, trader) => request("POST", "/api/auth/challenge", { owner, trader }),
-  signIn: (nonce, signature) => request("POST", "/api/auth/session", { nonce, signature }),
+  signIn: (owner, trader, nonce, signature) => request("POST", "/api/auth/session", { owner, trader, nonce, signature }),
   signOut: (trader) => request("DELETE", "/api/auth/session", null, asOwner(trader)),
   demo: (body) => request("POST", "/api/demo", body || {}),
   fees: () => request("GET", "/api/fees"),
