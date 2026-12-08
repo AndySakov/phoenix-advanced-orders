@@ -21,7 +21,7 @@ use crate::executor::{
     unsigned_transaction,
 };
 use crate::landing::Landed;
-use crate::live::{Attempt, Build, Gate, LiveConfig, LiveSim, Outcome, Ticket, Wire};
+use crate::live::{Attempt, Build, Gate, LiveConfig, LiveSim, Outcome, SimulateExact as _, Ticket, Wire};
 use crate::mark::MarkTick;
 use crate::privy::Privy;
 use crate::rpc::SolanaRpc;
@@ -633,23 +633,8 @@ struct ChainWire {
     builder_account: Pubkey,
 }
 
-impl Wire for ChainWire {
-    async fn latest_blockhash(&self) -> anyhow::Result<solana_message::Hash> {
-        let r = self
-            .rpc
-            .call(
-                "getLatestBlockhash",
-                serde_json::json!([{"commitment": "confirmed"}]),
-            )
-            .await?;
-        let hash = bs58::decode(r["value"]["blockhash"].as_str().unwrap_or_default())
-            .into_vec()?
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("bad blockhash in {r}"))?;
-        Ok(solana_message::Hash::new_from_array(hash))
-    }
-
-    async fn simulate(&self, tx: &[u8], trader: Pubkey, symbol: &str) -> anyhow::Result<LiveSim> {
+impl ChainWire {
+    async fn simulate_live(&self, tx: &[u8], trader: Pubkey, symbol: &str) -> anyhow::Result<LiveSim> {
         let sim = simulate_exact(&self.rpc, tx, &[trader]).await?;
         if let Some(e) = &sim.err {
             return Ok(LiveSim {
@@ -685,16 +670,53 @@ impl Wire for ChainWire {
             fill_usdc,
         })
     }
+}
+
+impl crate::live::SimulateExact for ChainWire {
+    fn simulate_exact<'a>(
+        &'a self,
+        tx: &'a [u8],
+        trader: Pubkey,
+        symbol: &'a str,
+    ) -> futures::future::BoxFuture<'a, anyhow::Result<LiveSim>> {
+        Box::pin(self.simulate_live(tx, trader, symbol))
+    }
+}
+
+impl Wire for ChainWire {
+    async fn latest_blockhash(&self) -> anyhow::Result<solana_message::Hash> {
+        let r = self
+            .rpc
+            .call(
+                "getLatestBlockhash",
+                serde_json::json!([{"commitment": "confirmed"}]),
+            )
+            .await?;
+        let hash = bs58::decode(r["value"]["blockhash"].as_str().unwrap_or_default())
+            .into_vec()?
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("bad blockhash in {r}"))?;
+        Ok(solana_message::Hash::new_from_array(hash))
+    }
+
+    async fn simulate(&self, tx: &[u8], trader: Pubkey, symbol: &str) -> anyhow::Result<LiveSim> {
+        self.simulate_exact(tx, trader, symbol).await
+    }
 
     async fn land(
         &self,
-        _ticket: Ticket,
+        ticket: Ticket,
         trader: Pubkey,
         build: Build<'_>,
     ) -> anyhow::Result<Landed> {
-        let signer = crate::live::PrivySigner {
+        let privy = crate::live::PrivySigner {
             privy: &self.privy,
             trader,
+        };
+        let signer = crate::live::SimulateFirst {
+            ticket: &ticket,
+            sim: self,
+            signer: &privy,
         };
         crate::landing::land(&crate::landing::Rpc::new(self.rpc.url()), &signer, build).await
     }

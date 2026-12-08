@@ -225,12 +225,65 @@ pub struct LiveSim {
 }
 
 /// Proof that [`Gate::reserve`] cleared a transaction for one trader. Only this module can
-/// make one; landing takes it by value.
-pub struct Ticket(Pubkey);
+/// make one; landing takes it by value. It carries the check and the limits it passed, which
+/// [`SimulateFirst`] applies again to the final transaction.
+pub struct Ticket {
+    check: Check,
+    config: LiveConfig,
+}
 
 impl Ticket {
     pub fn trader(&self) -> Pubkey {
-        self.0
+        self.check.trader
+    }
+}
+
+/// Simulates the exact bytes a signer is about to sign.
+pub trait SimulateExact: Send + Sync {
+    fn simulate_exact<'a>(
+        &'a self,
+        tx: &'a [u8],
+        trader: Pubkey,
+        symbol: &'a str,
+    ) -> futures::future::BoxFuture<'a, anyhow::Result<LiveSim>>;
+}
+
+/// The signer [`Wire::land`] gives landing. Landing adds the priority fee and then asks it to
+/// sign; it simulates that exact transaction, runs every limit on the result again, and only
+/// then has `signer` sign it. What is simulated is what is signed and sent.
+pub struct SimulateFirst<'a, S> {
+    pub ticket: &'a Ticket,
+    pub sim: &'a dyn SimulateExact,
+    pub signer: &'a S,
+}
+
+impl<S: LiveSigner> LiveSigner for SimulateFirst<'_, S> {
+    fn sign(
+        &self,
+        tx: VersionedTransaction,
+    ) -> futures::future::BoxFuture<'_, anyhow::Result<VersionedTransaction>> {
+        Box::pin(async move {
+            let bytes = crate::landing::wire(&tx);
+            let check = &self.ticket.check;
+            let market_orders =
+                market_orders(&bytes).map_err(|e| anyhow::anyhow!("refused to sign: {e}"))?;
+            let sim = self
+                .sim
+                .simulate_exact(&bytes, check.trader, &check.symbol)
+                .await?;
+            if let Some(e) = sim.error {
+                anyhow::bail!("refused to sign: the final transaction's simulation failed: {e}");
+            }
+            let check = Check {
+                after: sim.position_after,
+                market_orders,
+                simulated_fill_usdc: sim.fill_usdc,
+                ..check.clone()
+            };
+            check_limits(&self.ticket.config, &check)
+                .map_err(|e| anyhow::anyhow!("refused to sign the final transaction: {e}"))?;
+            self.signer.sign(tx).await
+        })
     }
 }
 
@@ -242,10 +295,11 @@ pub type Build<'a> = &'a dyn Fn(Hash) -> VersionedTransaction;
 #[allow(async_fn_in_trait)]
 pub trait Wire {
     async fn latest_blockhash(&self) -> anyhow::Result<Hash>;
-    /// Simulates `tx` exactly as it will be signed, but for the blockhash.
+    /// Simulates `tx` as built, before landing adds the priority fee.
     async fn simulate(&self, tx: &[u8], trader: Pubkey, symbol: &str) -> anyhow::Result<LiveSim>;
-    /// [`crate::landing::land`] with the trader's [`PrivySigner`]: priority fee, sign, send,
-    /// confirm. Takes a [`Ticket`], so only [`Gate::send`] can call it.
+    /// [`crate::landing::land`] with the trader's [`PrivySigner`] behind [`SimulateFirst`]:
+    /// priority fee, simulate, sign, send, confirm. Takes a [`Ticket`], so only a send
+    /// [`Gate::reserve`] cleared can land.
     async fn land(
         &self,
         ticket: Ticket,
@@ -331,7 +385,10 @@ impl Gate {
         }
         window.push_back(now_ms);
         self.in_flight.insert(trader);
-        Ok(Ticket(trader))
+        Ok(Ticket {
+            check: check.clone(),
+            config: self.config.clone(),
+        })
     }
 
     /// Releases `trader` after landing; a send that may still land keeps it blocked.
