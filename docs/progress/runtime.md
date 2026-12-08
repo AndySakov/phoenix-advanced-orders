@@ -80,7 +80,7 @@ registered builder (public key only, labelled). Should the app's demo do the sam
 - DELETE is idempotent: cancelling a finished order returns it unchanged.
 - `/api/stream?trader=` asks the runtime to watch the trader's markets, so positions get live
   marks before any order is armed. A session stream ends after the demo's `end` step
-  ("replay finished: N transactions simulated, M failed").
+  ("replay finished: N transactions, M failed").
 - Verified with the binary on :8473: demo stream (source → armed 59.09 → 58.97 → sim ok), a
   live trailing order on `4jFc9m…` armed from Phoenix's live feed (95 live marks in 25 s,
   ratchet sim ok, stop 58.91 on chain after), BTC order 422 "has no BTC position", cancel.

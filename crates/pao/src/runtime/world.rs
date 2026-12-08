@@ -111,7 +111,7 @@ impl<S: Shadow> World<S> {
             "end",
             slot,
             format!(
-                "replay finished: {} transactions simulated, {} failed; nothing was sent",
+                "replay finished: {} transactions, {} failed",
                 self.sims.0, self.sims.1
             ),
         );
@@ -230,7 +230,7 @@ impl<S: Shadow> World<S> {
             return Ok(());
         }
         e.view.state = OrderState::Cancelled;
-        e.view.detail = "cancelled: nothing more is simulated for it".into();
+        e.view.detail = "cancelled".into();
         self.out.send(
             Some(&e.trader),
             Event::Order {
@@ -469,7 +469,7 @@ pub(crate) fn source_note(
     );
     if factors.is_empty() {
         return format!(
-            "replaying {recorded} as recorded: no live mark to rebase onto, so closes are priced from the tape and may not fill against today's book. Shadow mode: every transaction is simulated against mainnet, nothing is sent"
+            "replaying {recorded} as recorded: no live mark to rebase onto, so closes are priced from the tape and may not fill against today's book"
         );
     }
     let moves: Vec<String> = factors
@@ -482,7 +482,7 @@ pub(crate) fn source_note(
         })
         .collect();
     format!(
-        "replaying {recorded}, each market's moves rebased onto its mark now: {}. Simulations run against today's accounts and book. Shadow mode: nothing is sent",
+        "replaying {recorded}, each market's moves rebased onto its mark now: {}",
         moves.join(", ")
     )
 }

@@ -576,7 +576,7 @@ impl Machine for CrossMachine {
                 } else {
                     self.state = OrderState::Error;
                     self.detail = format!(
-                        "the stop placement failed in simulation: {}",
+                        "the stop placement failed: {}",
                         sim.error.as_deref().unwrap_or("unknown error")
                     );
                     vec![step("error", self.detail.clone())]

@@ -426,7 +426,7 @@ fn rebasing_moves_the_recorded_marks_onto_todays_prices() {
     assert_eq!(rebased.len(), tape().len());
     assert_eq!(
         world::source_note(&tape(), &factors, metadata()),
-        "replaying the marks recorded on 2026-12-06 (data/marks/sol-btc-fresh-600s.det), each market's moves rebased onto its mark now: BTC 46179 → 46382 (×1.0044), SOL 61.87 → 59.02 (×0.9539). Simulations run against today's accounts and book. Shadow mode: nothing is sent"
+        "replaying the marks recorded on 2026-12-06 (data/marks/sol-btc-fresh-600s.det), each market's moves rebased onto its mark now: BTC 46179 → 46382 (×1.0044), SOL 61.87 → 59.02 (×0.9539)"
     );
     let (same, none) = world::rebase(&tape(), &BTreeMap::new(), metadata());
     assert!(none.is_empty());
