@@ -57,4 +57,4 @@ At https://ratchet-app.teminife.com, Watch trader PFaQCgKcY7Zq46Svam4GPveopudgUU
 5. Arm a Trailing stop. A chip "Trail 0.80% · <stop>" appears in the TP / SL cell, "Open orders 1" lists it (Market, Type, Trigger, Status, Created, Cancel), and Transactions lists the armed step and stop moves with time, market and price. Cancel it from Open orders: the count goes away.
 6. Owner wallet connected (4oHE…zYMZ): the header shows a white "Enable trading" button that opens the delegate Review. Once delegated it reads "Trading enabled" with Revoke in its menu.
 7. 390 px wide: summary in two columns, the tabs scroll, each position is a stacked block with labelled figures, and the positions panel comes before the chart.
-8. Failure case: with the server unreachable the summary shows "unavailable" (hover for the reason) and Positions reads "Positions unavailable."
+8. Failure case: open `#/trader/` with an address that isn't a Phoenix trader. The header reads "Couldn't read trader …" with Try again, the summary strip is gone, and Positions reads "Positions unavailable." If only Phoenix's margin read fails, the summary shows "unavailable" (hover for the reason).

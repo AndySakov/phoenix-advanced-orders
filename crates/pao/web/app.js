@@ -358,6 +358,7 @@ function traderView(traderAddr, sessionId) {
       th("uPnL", "Unrealized PnL at the mark, USDC and % of entry value.", ".r"),
       sessionId ? null : th("Funding", "Phoenix's projected funding for the next hour; positive means this position pays.", ".r"),
       th("TP / SL", "Native take-profit / stop-loss triggers on the account, then Ratchet orders on this market."), th("", null, ".r")));
+    if (!t && V.traderError) { els.positions.replaceChildren(h("p.empty", "Positions unavailable.")); els.summary.replaceChildren(); return; }
     if (!t) { els.positions.replaceChildren(tw("table.grid.acct-grid", head, skeletonRows(sessionId ? 8 : 9))); renderSummary(); return; }
     if (!t.positions.length) { els.positions.replaceChildren(h("p.empty", "No open positions.")); renderSummary(); renderAcctTabs(); return; }
     const fund = Object.fromEntries((V.health?.positions || []).map((f) => [f.symbol, f]));
@@ -537,13 +538,14 @@ function traderView(traderAddr, sessionId) {
     if (!traderAddr) return;
     try {
       V.trader = await api.trader(traderAddr);
+      V.traderError = null;
       for (const p of V.trader.positions) if (p.mark != null && V.marks[p.symbol] == null) V.marks[p.symbol] = p.mark;
       if (!V.userPickedSymbol && V.trader.positions.length && !V.trader.positions.some((p) => p.symbol === V.symbol)) V.symbol = V.trader.positions[0].symbol;
       renderHead(); renderPositions(); renderOrders(); renderTabs(); renderTicket(); drawChart();
       loadHealth();
     } catch (e) {
       els.head.replaceChildren(errorBox(`Couldn't read trader ${traderAddr}: ${e.message}`, loadTrader));
-      els.positions.replaceChildren(h("p.empty", "Positions unavailable."));
+      V.traderError = e.message; renderPositions();
     }
   }
   async function loadHealth() {
