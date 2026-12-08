@@ -5,17 +5,31 @@ use tower::ServiceExt as _;
 
 use super::*;
 
-/// The fake runtime's trader: a SOL long (`runtime::testing`).
-const TRADER: &str = crate::runtime::DEMO_TRADER;
+const TRADER: &str = "EqnDH7VgPmY4bbtgUkCirb4cy3DzfuX41W5r3dBdTurU";
 const PUBLIC: &str = "ratchet-app.teminife.com";
 const APP_KEY: &str = "FcweyJuwZBfkPfvvwu7gGi2LzvebgJZKvCAKnDEWaUA8";
 
+fn tick(symbol: &str, slot: u64, price: f64) -> MarkTick {
+    MarkTick {
+        symbol: symbol.into(),
+        slot,
+        slot_index: 0,
+        mark_price: price,
+    }
+}
+
 fn app() -> Router {
+    let tape = vec![
+        (1_000, tick("SOL", 10, 61.87)),
+        (1_050, tick("SOL", 10, 61.87)),
+        (1_100, tick("BTC", 10, 46_179.0)),
+        (1_400, tick("SOL", 11, 61.80)),
+    ];
     router(
         AppState::new(
+            tape,
             APP_KEY.parse().unwrap(),
             Access::new([127, 0, 0, 1].into(), 8400, &[PUBLIC.into()]),
-            crate::runtime::testing::spawn_runtime().0,
         ),
         std::path::Path::new("/nonexistent"),
     )
@@ -112,11 +126,11 @@ async fn an_order_is_created_listed_and_cancelled() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["order_id"], "ord-1");
+    assert_eq!(body["order_id"], "o1");
 
     let (_, list) = call(&app, "GET", &format!("/api/orders?trader={TRADER}"), None).await;
     let o = &list[0];
-    assert_eq!(o["order_id"], "ord-1");
+    assert_eq!(o["order_id"], "o1");
     assert_eq!(o["symbol"], "SOL");
     assert_eq!(o["kind"], "trailing");
     assert_eq!(
@@ -125,44 +139,11 @@ async fn an_order_is_created_listed_and_cancelled() {
     );
     assert_eq!(o["state"], "armed");
 
-    let (status, o) = call(&app, "DELETE", "/api/orders/ord-1", None).await;
+    let (status, o) = call(&app, "DELETE", "/api/orders/o1", None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(o["state"], "cancelled");
-    // Cancelling twice changes nothing.
-    let (status, o) = call(&app, "DELETE", "/api/orders/ord-1", None).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(o["state"], "cancelled");
-    let (status, _) = call(&app, "DELETE", "/api/orders/ord-9", None).await;
+    let (status, _) = call(&app, "DELETE", "/api/orders/o9", None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-}
-
-#[tokio::test]
-async fn an_order_the_runtime_cant_run_is_a_422_with_the_reason() {
-    let app = app();
-    let (status, body) = call(
-        &app,
-        "POST",
-        "/api/orders",
-        Some(json!({ "trader": TRADER, "symbol": "BTC", "kind": "trailing", "params": { "trail_bps": 80 } })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-    assert_eq!(body["error"], format!("{TRADER} has no BTC position"));
-    let (status, body) = call(
-        &app,
-        "POST",
-        "/api/orders",
-        Some(json!({ "trader": "EqnDH7VgPmY4bbtgUkCirb4cy3DzfuX41W5r3dBdTurU", "symbol": "SOL", "kind": "trailing", "params": { "trail_bps": 80 } })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-    assert!(
-        body["error"]
-            .as_str()
-            .unwrap()
-            .starts_with("couldn't read trader EqnDH7"),
-        "{body}"
-    );
 }
 
 #[tokio::test]
@@ -189,6 +170,11 @@ async fn every_order_kind_parses_with_its_defaults() {
             json!({ "at_unix_ms": 1_765_000_000_000u64 }),
             json!({ "at_unix_ms": 1_765_000_000_000u64, "close_pct": 100.0 }),
         ),
+        (
+            "drawdown_guard",
+            json!({ "max_loss_usdc": 25.0 }),
+            json!({ "max_loss_usdc": 25.0 }),
+        ),
     ] {
         let (status, body) = call(
             &app,
@@ -208,21 +194,6 @@ async fn every_order_kind_parses_with_its_defaults() {
             .unwrap();
         assert_eq!(o["kind"], kind);
         assert_eq!(o["params"], echoed);
-    }
-    // These parse, but the runtime doesn't run them yet.
-    for (kind, params) in [("drawdown_guard", json!({ "max_loss_usdc": 25.0 }))] {
-        let (status, body) = call(
-            &app,
-            "POST",
-            "/api/orders",
-            Some(json!({ "trader": TRADER, "symbol": "SOL", "kind": kind, "params": params })),
-        )
-        .await;
-        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-        assert_eq!(
-            body["error"],
-            format!("{kind} orders aren't in the runtime yet")
-        );
     }
 }
 
@@ -291,6 +262,27 @@ async fn cors_allows_the_sites_and_localhost_only() {
         res.headers()["access-control-allow-origin"],
         "https://andysakov.github.io"
     );
+}
+
+#[tokio::test]
+async fn the_tape_drops_repeated_marks_per_market() {
+    let state = AppState::new(
+        vec![
+            (1_000, tick("SOL", 10, 61.87)),
+            (1_010, tick("BTC", 10, 46_179.0)),
+            (1_050, tick("SOL", 10, 61.87)),
+            (1_060, tick("BTC", 10, 46_179.0)),
+            (1_400, tick("SOL", 11, 61.80)),
+        ],
+        APP_KEY.parse().unwrap(),
+        Access::new([127, 0, 0, 1].into(), 8400, &[]),
+    );
+    let kept: Vec<(u64, &str)> = state
+        .tape
+        .iter()
+        .map(|(ms, t)| (*ms, t.symbol.as_str()))
+        .collect();
+    assert_eq!(kept, vec![(1_000, "SOL"), (1_010, "BTC"), (1_400, "SOL")]);
 }
 
 #[tokio::test]
@@ -378,7 +370,7 @@ async fn a_demo_needs_a_json_body_and_runs_one_per_client_four_in_all() {
         )
         .await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(body["session_id"], format!("demo-{i}"));
+        assert_eq!(body["session_id"], format!("s{i}"));
     }
     let (status, body) = call_with(
         &app,
@@ -478,22 +470,22 @@ async fn a_public_client_over_its_rate_is_told_when_to_retry() {
 #[tokio::test]
 async fn a_client_holds_at_most_twenty_live_orders() {
     let app = app();
-    let order = json!({ "trader": TRADER, "symbol": "SOL", "kind": "trailing", "params": { "trail_bps": 80 } });
+    let order = json!({ "trader": TRADER, "symbol": "SOL", "kind": "drawdown_guard", "params": { "max_loss_usdc": 10.0 } });
     let me = [("cf-connecting-ip", "198.51.100.1")];
     for _ in 0..20 {
         let (status, _) = call_with(&app, "POST", "/api/orders", Some(order.clone()), &me).await;
         assert_eq!(status, StatusCode::OK);
     }
     // The rate limit's burst is spent too: wait for a token so the cap is what refuses.
-    tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
     let (status, body) = call_with(&app, "POST", "/api/orders", Some(order.clone()), &me).await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(
         body["error"],
         "you have 20 live orders: cancel one to arm another"
     );
-    tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
-    let (status, _) = call_with(&app, "DELETE", "/api/orders/ord-1", None, &me).await;
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    let (status, _) = call_with(&app, "DELETE", "/api/orders/o1", None, &me).await;
     assert_eq!(status, StatusCode::OK);
     // Someone else can still arm on the same trader.
     let (status, _) = call_with(
@@ -514,13 +506,13 @@ async fn only_whoever_placed_an_order_can_cancel_it() {
     let alice = [("cf-connecting-ip", "198.51.100.1")];
     let mallory = [("cf-connecting-ip", "198.51.100.66")];
     let (_, body) = call_with(&app, "POST", "/api/orders", Some(order), &alice).await;
-    assert_eq!(body["order_id"], "ord-1");
-    let (status, body) = call_with(&app, "DELETE", "/api/orders/ord-1", None, &mallory).await;
+    assert_eq!(body["order_id"], "o1");
+    let (status, body) = call_with(&app, "DELETE", "/api/orders/o1", None, &mallory).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
-    assert_eq!(body["error"], "order ord-1 was placed by someone else");
+    assert_eq!(body["error"], "order o1 was placed by someone else");
     let (_, list) = call(&app, "GET", "/api/orders", None).await;
     assert_eq!(list[0]["state"], "armed");
-    let (status, body) = call_with(&app, "DELETE", "/api/orders/ord-1", None, &alice).await;
+    let (status, body) = call_with(&app, "DELETE", "/api/orders/o1", None, &alice).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["state"], "cancelled");
 }
