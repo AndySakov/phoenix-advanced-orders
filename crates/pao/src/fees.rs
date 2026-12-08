@@ -272,8 +272,10 @@ pub struct FeesView {
     pub onboarded: bool,
     pub status: Option<BuilderStatus>,
     pub simulated_builder_fees_usdc: f64,
+    /// How many simulated fills the ledger holds.
+    pub fills: usize,
     pub by_order: BTreeMap<String, OrderFees>,
-    pub fills: Vec<LedgerEntry>,
+    pub entries: Vec<LedgerEntry>,
 }
 
 impl FeesView {
@@ -284,8 +286,9 @@ impl FeesView {
             onboarded: status.as_ref().is_some_and(|s| s.onboarded),
             status,
             simulated_builder_fees_usdc: ledger.simulated_builder_fees_usdc(),
+            fills: ledger.entries().len(),
             by_order: ledger.by_order(),
-            fills: ledger.entries().to_vec(),
+            entries: ledger.entries().to_vec(),
         }
     }
 }
@@ -574,7 +577,8 @@ mod tests {
             serde_json::to_value(FeesView::new(crate::executor::our_builder(), None, &l)).unwrap();
         assert_eq!(v["onboarded"], false);
         assert_eq!(v["simulated_builder_fees_usdc"], 0.875);
-        assert_eq!(v["fills"].as_array().unwrap().len(), 3);
-        assert_eq!(v["fills"][0]["fill"]["builder_fee_usdc"], 0.5);
+        assert_eq!(v["fills"], 3);
+        assert_eq!(v["entries"][0]["fill"]["builder_fee_usdc"], 0.5);
+        assert_eq!(v["by_order"]["a"]["fills"], 2);
     }
 }
