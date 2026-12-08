@@ -521,9 +521,16 @@ async fn processed_at_expiry_waits_and_ends_unknown_without_resending() {
         err,
         LandError::Unknown {
             signature: sig_of(&signer.signed()[0]),
+            last_valid_block_height: 99,
         }
     );
     assert_eq!(rpc.sent().len(), 1);
+    assert_eq!(
+        settle(&rpc, &sig_of(&signer.signed()[0]), 99)
+            .await
+            .unwrap(),
+        Settled::Pending
+    );
 }
 
 #[tokio::test]
@@ -533,14 +540,71 @@ async fn no_status_and_no_expiry_by_the_deadline_is_unknown() {
     let started = tokio::time::Instant::now();
     let err = land_error(land_with(&rpc, &signer, build, fast()).await);
     assert!(started.elapsed() >= fast().attempt_deadline);
+    let signature = sig_of(&signer.signed()[0]);
     assert_eq!(
         err,
         LandError::Unknown {
-            signature: sig_of(&signer.signed()[0]),
+            signature: signature.clone(),
+            last_valid_block_height: 150,
         }
     );
     assert_eq!(rpc.sent().len(), 1);
     assert!(!rpc.log().iter().any(|l| l.starts_with("history")));
+
+    assert_eq!(
+        settle(&rpc, &signature, 150).await.unwrap(),
+        Settled::Pending
+    );
+    rpc.0.lock().unwrap().height = 151;
+    assert_eq!(
+        settle(&rpc, &signature, 150).await.unwrap(),
+        Settled::Expired
+    );
+    assert_eq!(rpc.sent().len(), 1);
+}
+
+#[tokio::test]
+async fn an_unknown_send_that_lands_later_settles_as_landed() {
+    let rpc = FakeRpc::new(
+        &[(H1, 150), (H2, 300)],
+        vec![Plan {
+            send: Ok(()),
+            polls: vec![None],
+            history: None,
+        }],
+    );
+    let signer = FakeSigner::default();
+    let err = land_error(land_with(&rpc, &signer, build, fast()).await);
+    let LandError::Unknown {
+        signature,
+        last_valid_block_height: last_valid,
+    } = err
+    else {
+        panic!("{err:?}")
+    };
+    let sig: Signature = signature.parse().unwrap();
+    rpc.0.lock().unwrap().live.get_mut(&sig).unwrap().0.history =
+        Some(Some(status(160, Confirmation::Finalized)));
+    rpc.0.lock().unwrap().height = 151;
+    assert_eq!(
+        settle(&rpc, &signature, last_valid).await.unwrap(),
+        Settled::Landed(Landed {
+            signature: signature.clone(),
+            slot: 160,
+            status: Status::Finalized,
+        })
+    );
+}
+
+#[tokio::test]
+async fn settle_never_calls_a_failed_lookup_expired() {
+    let rpc = FakeRpc::new(&[], vec![]).with(|f| {
+        f.height = 1_000;
+        f.failing_polls = usize::MAX;
+    });
+    let sig = Signature::from([5; 64]).to_string();
+    assert!(settle(&rpc, &sig, 10).await.is_err());
+    assert!(settle(&rpc, "not a signature", 10).await.is_err());
 }
 
 #[tokio::test]
@@ -857,4 +921,20 @@ async fn mainnet_smoke() {
     let never = Signature::from([7; 64]);
     assert_eq!(rpc.signature_status(&never, false).await.unwrap(), None);
     assert_eq!(rpc.signature_status(&never, true).await.unwrap(), None);
+
+    assert!(matches!(
+        settle(&rpc, &signature.to_string(), last_valid)
+            .await
+            .unwrap(),
+        Settled::Landed(_)
+    ));
+    let never = never.to_string();
+    assert_eq!(
+        settle(&rpc, &never, height - 1).await.unwrap(),
+        Settled::Expired
+    );
+    assert_eq!(
+        settle(&rpc, &never, last_valid).await.unwrap(),
+        Settled::Pending
+    );
 }
