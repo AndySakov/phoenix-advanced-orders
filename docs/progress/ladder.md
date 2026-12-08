@@ -8,6 +8,13 @@
   fill closes only the remainder; lots the trader adds later are left alone; a flat or flipped
   position cancels the rest of the ladder.
 
+- `shadow scale-out <trader> <SYMBOL> <recording.det> <PRICE:PCT>...`: levels fire on the
+  recording's marks; each close is a Flight-wrapped reduce-only IOC priced from today's live mark
+  and simulated against the account as it is now. Saved runs: `data/shadow/scale-out-long-PFaQCg-stand-in.txt`
+  (302 lots, 90/91/121, flat at the end), `scale-out-short-aABWRc-stand-in.txt` (638 short,
+  50% + 25%, leaves 160), `scale-out-long-PFaQCg-ours.txt` (our builder isn't onboarded:
+  `TraderCapabilityDenied` on every close).
+
 ## Decisions
 - IOCs at the level, not native take-profit legs, for now. Phoenix's position conditional order
   can be sized in base lots (`size_base_lots`), but it holds one trigger per direction; whether a
