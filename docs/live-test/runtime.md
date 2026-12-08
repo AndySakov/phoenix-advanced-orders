@@ -23,3 +23,8 @@ Until the runtime is wired into `pao app` (PR #46), from a checkout:
 3. Failure cases: `"symbol":"BTC"` gives 422 "…has no BTC position"; `"kind":"bracket"` gives 422
    "bracket orders aren't in the runtime yet" (until [orders] #38); `DELETE /api/orders/ord-1`
    twice returns it `cancelled` both times.
+
+## Live backstops stop retrying
+1. Arm a tight live trailing order: POST `{"trader":"4jFc9mvciEyVPYmtRMkvt9x935i7K75uj55GwngHvMAF","symbol":"SOL","kind":"trailing","params":{"trail_bps":10}}` to `/api/orders` and watch `/api/stream?trader=4jFc9m…`.
+2. When SOL moves 0.1% against it, the stream shows `crossed`, then a `backstop` step and a failed `sim` (TraderCapabilityDenied) every ~8 s.
+3. After the 10th failed close the order goes `error`: "the backstop closed 10 times, 20 slots apart, …: the engine stops retrying". `GET /api/orders?trader=4jFc9m…` shows it `error`. Before this change it retried until restart.

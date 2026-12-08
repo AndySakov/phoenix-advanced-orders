@@ -243,6 +243,47 @@ fn filters_split_live_traders_from_demo_sessions() {
     assert!(!s.matches(&mark(None, None)));
 }
 
+/// A live order whose backstop closes keep failing stops after `LIVE_BACKSTOP_TRIES` closes
+/// instead of simulating one every 20 slots for good.
+#[tokio::test]
+async fn a_live_backstop_stops_after_ten_failed_closes() {
+    let (rt, subscribed) = spawn_runtime_with(false);
+    let mut events = rt.subscribe(Filter::Trader(DEMO_TRADER.into()));
+    let [trail, _] = demo_orders(DEMO_TRADER, 46_100.0).try_into().unwrap();
+    rt.add_order(trail).await.unwrap();
+    let (_, feed) = subscribed.recv().unwrap();
+    let marks = [(10, 61.87), (100, 61.73)]
+        .into_iter()
+        .chain((0..12).map(|k| (120 + 20 * k, if k % 2 == 0 { 61.72 } else { 61.73 })));
+    for (slot, mark_price) in marks {
+        feed.send(MarkTick {
+            symbol: "SOL".into(),
+            slot,
+            slot_index: 0,
+            mark_price,
+        })
+        .await
+        .unwrap();
+    }
+    let mut closes = 0;
+    let detail = loop {
+        let e = tokio::time::timeout(std::time::Duration::from_secs(5), events.recv())
+            .await
+            .expect("the order should stop")
+            .unwrap();
+        match e {
+            Event::Step { step, .. } if step == "backstop" => closes += 1,
+            Event::Order { order } if order.state == OrderState::Error => break order.detail,
+            _ => {}
+        }
+    };
+    assert_eq!(closes, world::LIVE_BACKSTOP_TRIES);
+    assert_eq!(
+        detail,
+        "the backstop closed 10 times, 20 slots apart, and the position is still 482 lots: the engine stops retrying"
+    );
+}
+
 #[tokio::test]
 async fn live_orders_are_listed_driven_by_the_feed_and_cancelled() {
     let (rt, subscribed) = spawn_runtime();
@@ -504,7 +545,7 @@ async fn a_demo_stops_the_backstop_after_three_closes_that_leave_the_position_op
     let lines = render(&events);
     assert_eq!(
         lines.last().unwrap(),
-        "o1 order Error: the backstop closed 3 times and the position is still 482 lots: this demo stops retrying here (a live order keeps retrying every 20 slots)"
+        "o1 order Error: the backstop closed 3 times, 20 slots apart, and the position is still 482 lots: the engine stops retrying"
     );
 }
 

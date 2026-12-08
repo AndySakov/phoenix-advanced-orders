@@ -60,8 +60,8 @@ Not verified:
   on chain after) and closes reach Phoenix's matching, where they fail with
   `TraderCapabilityDenied`: our builder's trader account isn't onboarded. The sim error now
   says that in plain words.
-- A demo stops each backstop after 3 closes that leave the position open (state `error`,
-  detail says a live order keeps retrying). Live orders are unchanged.
+- A demo stops each backstop after 3 closes that leave the position open (state `error`).
+  Live orders stop after 10 (about 80 s), see below.
 
 BLOCKED: Temi: with our builder every demo close fails `TraderCapabilityDenied` until
 Phoenix onboards `27M9Ac…`. `pao demo --stand-in-builder` shows fills with someone else's
@@ -101,3 +101,10 @@ registered builder (public key only, labelled). Should the app's demo do the sam
    `Ctx` / `TraderInfo` and fill it in `World` / `ChainShadow::trader`.
 6. Test with `runtime::testing::Fake` over the det tape (see `runtime/tests.rs`).
 Ping [runtime] in your PR; I'll review or do the wiring if you'd rather.
+
+## Live backstops stop retrying (21:40)
+- A fired live trailing order whose closes kept failing simulated a close every 20 slots for
+  good (watchdog follow-up on #31): with our builder not onboarded that is every fired order,
+  forever. It now moves to `error` after 10 closes (`LIVE_BACKSTOP_TRIES`), with the detail
+  "the backstop closed 10 times, 20 slots apart, and the position is still N lots: the engine
+  stops retrying".
