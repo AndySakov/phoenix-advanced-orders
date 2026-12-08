@@ -224,8 +224,8 @@ async fn wait_for(got: &Arc<Mutex<Vec<Value>>>, n: usize) -> Vec<Value> {
 #[tokio::test]
 async fn order_events_reach_the_registered_webhook_in_order() {
     let (url, got) = receiver(vec![]).await;
-    let (events, _) = broadcast::channel(64);
-    let app: Router = router(&events, local_policy());
+    let (events, _) = broadcast::channel::<Published>(64);
+    let app: Router = router(events.subscribe(), local_policy());
     let (status, body) = call(
         &app,
         "POST",
@@ -238,17 +238,19 @@ async fn order_events_reach_the_registered_webhook_in_order() {
     let token = body["token"].as_str().unwrap().to_string();
     assert_eq!(token.len(), 48);
 
+    let live = |trader: &str, event| Published {
+        trader: Some(trader.into()),
+        session: None,
+        event,
+    };
     events
-        .send((trader(), order("o7", OrderState::Armed)))
+        .send(live(TRADER, order("o7", OrderState::Armed)))
         .unwrap();
     events
-        .send((
-            Topic::Trader("other".into()),
-            order("o8", OrderState::Armed),
-        ))
+        .send(live("other", order("o8", OrderState::Armed)))
         .unwrap();
     events
-        .send((trader(), order("o7", OrderState::Fired)))
+        .send(live(TRADER, order("o7", OrderState::Fired)))
         .unwrap();
 
     let got = wait_for(&got, 2).await;
@@ -276,8 +278,8 @@ async fn order_events_reach_the_registered_webhook_in_order() {
 #[tokio::test]
 async fn only_the_token_holder_can_read_change_remove_or_test_fire_a_webhook() {
     let (url, got) = receiver(vec![]).await;
-    let (events, _) = broadcast::channel(64);
-    let app: Router = router(&events, local_policy());
+    let (events, _) = broadcast::channel::<Published>(64);
+    let app: Router = router(events.subscribe(), local_policy());
     let (_, reg) = call(
         &app,
         "POST",
@@ -330,8 +332,8 @@ async fn only_the_token_holder_can_read_change_remove_or_test_fire_a_webhook() {
 #[tokio::test]
 async fn test_alert_retries_server_errors_and_reports_the_outcome() {
     let (url, got) = receiver(vec![500, 503]).await;
-    let (events, _) = broadcast::channel(64);
-    let app: Router = router(&events, local_policy());
+    let (events, _) = broadcast::channel::<Published>(64);
+    let app: Router = router(events.subscribe(), local_policy());
     let (_, reg) = call(
         &app,
         "POST",
@@ -356,8 +358,8 @@ async fn test_alert_retries_server_errors_and_reports_the_outcome() {
 #[tokio::test]
 async fn a_client_error_is_not_retried() {
     let (url, got) = receiver(vec![404]).await;
-    let (events, _) = broadcast::channel(64);
-    let app: Router = router(&events, local_policy());
+    let (events, _) = broadcast::channel::<Published>(64);
+    let app: Router = router(events.subscribe(), local_policy());
     let (_, reg) = call(
         &app,
         "POST",
@@ -381,12 +383,12 @@ async fn a_client_error_is_not_retried() {
 
 #[tokio::test]
 async fn registration_refuses_private_targets_and_telegram_without_a_token() {
-    let (events, _) = broadcast::channel(64);
+    let (events, _) = broadcast::channel::<Published>(64);
     let strict = Policy {
         allow_local: false,
         ..local_policy()
     };
-    let app: Router = router(&events, strict);
+    let app: Router = router(events.subscribe(), strict);
     let (status, body) = call(
         &app,
         "POST",

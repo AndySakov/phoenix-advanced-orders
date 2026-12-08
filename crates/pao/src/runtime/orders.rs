@@ -295,9 +295,11 @@ pub(crate) fn time_exit(
     symbol: &str,
     side: PositionSide,
     at_unix_ms: i64,
-    close_pct: u8,
+    close_pct: f64,
     order_id: &str,
 ) -> Result<Box<dyn Machine>, String> {
+    let close_pct =
+        super::machine::whole_pct(close_pct).map_err(|e| format!("time exit refused: {e}"))?;
     let exit = TimeExit::new(&format!("{order_id}-{symbol}"), side, at_unix_ms, close_pct)
         .map_err(|e| format!("time exit refused: {e}"))?;
     Ok(Box::new(TimeExitMachine {
