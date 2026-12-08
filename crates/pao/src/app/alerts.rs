@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::extract::{Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -558,7 +558,6 @@ pub fn parse_webhook(raw: &str, allow_local: bool) -> Result<reqwest::Url, Strin
 struct TopicQuery {
     trader: Option<String>,
     session: Option<String>,
-    token: Option<String>,
 }
 
 fn new_token() -> Result<String, ApiError> {
@@ -578,6 +577,14 @@ fn new_token() -> Result<String, ApiError> {
 fn token_matches(r: &Registration, given: Option<&str>) -> bool {
     let (a, b) = (r.token.as_bytes(), given.unwrap_or("").as_bytes());
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// The header carrying a registration's token on GET and DELETE, so it never sits in a URL
+/// (browser history, proxy and tunnel logs). POSTs carry it in the body.
+pub const TOKEN_HEADER: &str = "x-alert-token";
+
+fn header_token(headers: &HeaderMap) -> Option<&str> {
+    headers.get(TOKEN_HEADER).and_then(|v| v.to_str().ok())
 }
 
 fn not_yours() -> ApiError {
@@ -701,24 +708,26 @@ fn view(topic: &Topic, r: &Registration) -> RegistrationView {
 
 async fn list(
     State(alerts): State<Alerts>,
+    headers: HeaderMap,
     Query(q): Query<TopicQuery>,
 ) -> Result<Json<Option<RegistrationView>>, ApiError> {
     let topic = topic(q.trader.as_deref(), q.session.as_deref())?;
     let regs = alerts.regs.lock().expect("unpoisoned");
     match regs.get(&topic) {
-        Some(r) if !token_matches(r, q.token.as_deref()) => Err(not_yours()),
+        Some(r) if !token_matches(r, header_token(&headers)) => Err(not_yours()),
         r => Ok(Json(r.map(|r| view(&topic, r)))),
     }
 }
 
 async fn unregister(
     State(alerts): State<Alerts>,
+    headers: HeaderMap,
     Query(q): Query<TopicQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let topic = topic(q.trader.as_deref(), q.session.as_deref())?;
     let mut regs = alerts.regs.lock().expect("unpoisoned");
     if let Some(r) = regs.get(&topic)
-        && !token_matches(r, q.token.as_deref())
+        && !token_matches(r, header_token(&headers))
     {
         return Err(not_yours());
     }
