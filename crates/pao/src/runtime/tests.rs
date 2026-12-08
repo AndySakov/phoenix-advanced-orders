@@ -56,6 +56,7 @@ async fn run_world(fake: Fake, backstop_tries: Option<u32>) -> (Vec<Published>, 
             tx,
             session: Some("demo-1".into()),
             views: None,
+            store: None,
         },
         "o",
     );
@@ -521,6 +522,7 @@ async fn a_scale_out_ladder_takes_each_level_once_on_the_demo_tape() {
             tx,
             session: Some("demo-1".into()),
             views: None,
+            store: None,
         },
         "o",
     );
@@ -591,6 +593,7 @@ async fn a_scale_out_over_a_hundred_percent_is_refused_at_arming() {
             tx,
             session: None,
             views: None,
+            store: None,
         },
         "o",
     );
@@ -654,6 +657,7 @@ async fn a_scale_out_whose_legs_are_refused_takes_profit_with_iocs() {
             tx,
             session: Some("demo-1".into()),
             views: None,
+            store: None,
         },
         "o",
     );
@@ -705,6 +709,7 @@ async fn run_protect_world(spec: OrderSpec, entries: &[(&str, i64)]) -> (Vec<Str
             tx,
             session: None,
             views: None,
+            store: None,
         },
         "p",
     );
@@ -804,6 +809,7 @@ async fn breakeven_is_refused_without_an_entry_price() {
             tx,
             session: None,
             views: None,
+            store: None,
         },
         "p",
     );
@@ -837,6 +843,7 @@ async fn run_orders(fake: Fake, orders: Vec<OrderSpec>) -> (Vec<Published>, Vec<
             tx,
             session: Some("demo-1".into()),
             views: None,
+            store: None,
         },
         "o",
     );
@@ -970,6 +977,7 @@ async fn position_after_a_half_close(fake: Fake) -> Option<i64> {
             tx,
             session: None,
             views: None,
+            store: None,
         },
         "o",
     );
@@ -1027,6 +1035,7 @@ async fn a_live_send_lands_off_the_tick_loop_and_its_result_comes_back_as_events
             tx,
             session: None,
             views: None,
+            store: None,
         },
         "o",
     );
@@ -1155,6 +1164,7 @@ async fn a_demo_session_only_simulates_even_on_a_live_trader() {
             tx,
             session: Some("demo-1".into()),
             views: None,
+            store: None,
         },
         "o",
     );
@@ -1268,6 +1278,7 @@ async fn a_time_exit_with_a_fractional_percent_is_refused_when_armed() {
             tx,
             session: None,
             views: None,
+            store: None,
         },
         "o",
     );
@@ -1305,6 +1316,7 @@ async fn run_guard_world_with(mut fake: Fake) -> (Vec<String>, Vec<Tx>) {
             tx,
             session: None,
             views: None,
+            store: None,
         },
         "g",
     );
@@ -1444,6 +1456,7 @@ fn test_world(shadow: Rc<Fake>) -> World<Fake> {
             tx,
             session: None,
             views: None,
+            store: None,
         },
         "o",
     )
@@ -1493,6 +1506,7 @@ async fn a_scale_out_says_its_legs_were_only_simulated() {
             tx,
             session: Some("demo-1".into()),
             views: None,
+            store: None,
         },
         "o",
     );
@@ -1535,6 +1549,7 @@ async fn a_guard_armed_after_a_partial_close_prices_the_rest_at_its_entry() {
             tx,
             session: None,
             views: None,
+            store: None,
         },
         "g",
     );
@@ -1603,6 +1618,7 @@ async fn a_guard_armed_mid_stream_measures_from_the_marks_the_runtime_already_ha
             tx,
             session: None,
             views: None,
+            store: None,
         },
         "g",
     );
@@ -1689,6 +1705,7 @@ async fn auto_protect_picks_up_a_position_opened_after_arming_when_polled() {
             tx,
             session: None,
             views: None,
+            store: None,
         },
         "p",
     );
@@ -1768,6 +1785,7 @@ fn live_world(fake: Rc<Fake>) -> (World<Fake>, broadcast::Receiver<Published>) {
             tx,
             session: None,
             views: None,
+            store: None,
         },
         "o",
     );
@@ -2018,4 +2036,243 @@ async fn a_simulated_order_on_a_live_trader_never_sends() {
         }
     }
     assert!(sims > 0);
+}
+
+mod restart {
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    use super::*;
+    use crate::persist::{PendingSend, Store};
+
+    fn trailing() -> NewOrder {
+        let [trail, _] = demo_orders(DEMO_TRADER, 46_100.0).try_into().unwrap();
+        trail
+    }
+
+    fn time_exit() -> NewOrder {
+        NewOrder {
+            simulate: false,
+            trader: DEMO_TRADER.into(),
+            symbol: "SOL".into(),
+            spec: OrderSpec::TimeExit {
+                at_unix_ms: i64::MAX,
+                close_pct: 100.0,
+            },
+        }
+    }
+
+    /// `rt`'s orders once they are restored and none is still resuming.
+    async fn resumed(rt: &Runtime) -> Vec<OrderView> {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let orders = rt.list_orders(None);
+                if !orders.is_empty() && orders.iter().all(|o| !o.detail.starts_with("resuming")) {
+                    return orders;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("orders should resume")
+    }
+
+    /// Drops `rt` and waits for its thread to let go of the store.
+    async fn stop(rt: Runtime) {
+        drop(rt);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    #[tokio::test]
+    async fn a_restart_keeps_armed_and_finished_orders_and_arms_them_again() {
+        let dir = crate::persist::test_dir("restart");
+        let (rt, _feeds) = spawn_stored(Arc::new(Store::open(&dir).unwrap()), Restart::default());
+        let trail = rt.add_order(trailing()).await.unwrap();
+        let exit = rt.add_order(time_exit()).await.unwrap();
+        rt.cancel_order(&exit).await.unwrap();
+        let before = rt.list_orders(None);
+        stop(rt).await;
+
+        let (rt, _feeds) = spawn_stored(Arc::new(Store::open(&dir).unwrap()), Restart::default());
+        let after = resumed(&rt).await;
+        assert_eq!(
+            after
+                .iter()
+                .map(|o| (o.order_id.as_str(), o.state, o.created_ms))
+                .collect::<Vec<_>>(),
+            vec![
+                (trail.as_str(), OrderState::Armed, before[0].created_ms),
+                (exit.as_str(), OrderState::Cancelled, before[1].created_ms),
+            ]
+        );
+        assert_eq!((trail.as_str(), exit.as_str()), ("ord-1", "ord-2"));
+        assert_eq!(after[0].spec, trailing().spec);
+        assert_eq!(
+            after[0].detail,
+            "waiting for the first SOL mark; will ratchet native stop #1 (now at 58.93)"
+        );
+        // A trail is armed on SOL again: a second one is refused, and new ids don't reuse old ones.
+        assert!(rt.add_order(trailing()).await.is_err());
+        assert_eq!(rt.add_order(time_exit()).await.unwrap(), "ord-3");
+    }
+
+    #[tokio::test]
+    async fn a_send_left_pending_is_settled_before_its_traders_orders_resume() {
+        let dir = crate::persist::test_dir("pending");
+        {
+            let s = Store::open(&dir).unwrap();
+            s.put_order(&OrderView {
+                simulate: false,
+                order_id: "ord-7".into(),
+                trader: DEMO_TRADER.into(),
+                symbol: "SOL".into(),
+                spec: trailing().spec,
+                state: OrderState::Armed,
+                detail: "ratcheted to 60.1".into(),
+                created_ms: 5,
+            });
+            s.put_pending(
+                DEMO_TRADER,
+                PendingSend {
+                    signature: "5pending".into(),
+                    last_valid_block_height: 300,
+                },
+            )
+            .unwrap();
+        }
+        let store = Arc::new(Store::open(&dir).unwrap());
+        let restart = Restart::default();
+        let (rt, subscribed) = spawn_stored(store.clone(), restart.clone());
+        let mut events = rt.subscribe(Filter::Trader(DEMO_TRADER.into()));
+        let (symbols, feed) = subscribed.recv().unwrap();
+        assert_eq!(symbols, vec!["SOL".to_string()]);
+        assert_eq!(
+            *restart.holds.lock().unwrap(),
+            vec![(trader(), "5pending".to_string(), 300)]
+        );
+        for (slot, mark_price) in [(10, 61.87), (100, 62.5), (200, 55.0)] {
+            feed.send(MarkTick {
+                symbol: "SOL".into(),
+                slot,
+                slot_index: 0,
+                mark_price,
+            })
+            .await
+            .unwrap();
+        }
+        tokio::time::sleep(world::RESUME_EVERY + Duration::from_millis(500)).await;
+        let o = &rt.list_orders(None)[0];
+        assert_eq!(
+            (o.order_id.as_str(), o.state, o.detail.as_str()),
+            (
+                "ord-7",
+                OrderState::Armed,
+                "resuming after a restart: waiting for an earlier live send 5pending to show on chain or expire"
+            )
+        );
+        while let Ok(Ok(Some(e))) = tokio::time::timeout(Duration::from_millis(50), async {
+            Ok::<_, ()>(events.recv().await)
+        })
+        .await
+        {
+            assert!(
+                !matches!(e, Event::Sim { .. } | Event::Step { .. }),
+                "nothing may run while the send is pending: {e:?}"
+            );
+        }
+        assert_eq!(store.runtime().pending.len(), 1);
+
+        restart.settled.store(true, Ordering::SeqCst);
+        let step = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(Event::Step { order_id, step, .. }) = events.recv().await
+                    && step == "resumed"
+                {
+                    return order_id;
+                }
+            }
+        })
+        .await
+        .expect("the order should resume once the send settles");
+        assert_eq!(step, "ord-7");
+        assert_eq!(store.runtime().pending, BTreeMap::new());
+        assert_eq!(resumed(&rt).await[0].state, OrderState::Armed);
+        assert_eq!(rt.add_order(time_exit()).await.unwrap(), "ord-8");
+    }
+
+    #[tokio::test]
+    async fn a_corrupt_file_starts_the_runtime_with_nothing_armed() {
+        let dir = crate::persist::test_dir("corrupt-runtime");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("runtime.json"), b"not json").unwrap();
+        let store = Arc::new(Store::open(&dir).unwrap());
+        assert_eq!(store.problems().len(), 1);
+        let (rt, _feeds) = spawn_stored(store, Restart::default());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(rt.list_orders(None), Vec::<OrderView>::new());
+        assert_eq!(rt.add_order(time_exit()).await.unwrap(), "ord-1");
+    }
+
+    #[tokio::test]
+    async fn an_order_that_had_fired_is_not_armed_again_after_a_restart() {
+        let dir = crate::persist::test_dir("fired");
+        {
+            let s = Store::open(&dir).unwrap();
+            s.put_order(&OrderView {
+                simulate: false,
+                order_id: "ord-1".into(),
+                trader: DEMO_TRADER.into(),
+                symbol: "SOL".into(),
+                spec: OrderSpec::TimeExit {
+                    at_unix_ms: 5,
+                    close_pct: 50.0,
+                },
+                state: OrderState::Fired,
+                detail: "closing 50%".into(),
+                created_ms: 5,
+            });
+        }
+        let (rt, _feeds) = spawn_stored(Arc::new(Store::open(&dir).unwrap()), Restart::default());
+        let o = &resumed(&rt).await[0];
+        assert_eq!(o.state, OrderState::Error);
+        assert!(
+            o.detail
+                .starts_with("not resumed after the server restarted: it had already fired"),
+            "{}",
+            o.detail
+        );
+    }
+
+    #[tokio::test]
+    async fn a_scale_out_is_not_armed_again_after_a_restart() {
+        let dir = crate::persist::test_dir("scale-out");
+        {
+            let s = Store::open(&dir).unwrap();
+            s.put_order(&OrderView {
+                simulate: false,
+                order_id: "ord-1".into(),
+                trader: DEMO_TRADER.into(),
+                symbol: "SOL".into(),
+                spec: OrderSpec::ScaleOut {
+                    levels: vec![ScaleLevel {
+                        price: 70.0,
+                        pct: 50,
+                    }],
+                },
+                state: OrderState::Armed,
+                detail: "take profit placed".into(),
+                created_ms: 5,
+            });
+        }
+        let (rt, _feeds) = spawn_stored(Arc::new(Store::open(&dir).unwrap()), Restart::default());
+        let o = &resumed(&rt).await[0];
+        assert_eq!(o.state, OrderState::Error);
+        assert!(
+            o.detail
+                .starts_with("not resumed after the server restarted"),
+            "{}",
+            o.detail
+        );
+    }
 }

@@ -160,6 +160,20 @@ pub async fn land(
     land_with(rpc, signer, build, Timing::default()).await
 }
 
+/// Called with each signed transaction's signature and its blockhash's last valid height,
+/// before it goes to the RPC. An `Err` stops the send: nothing goes out.
+pub type BeforeSend<'a> = &'a (dyn Fn(&str, u64) -> anyhow::Result<()> + Send + Sync);
+
+/// [`land`], calling `before_send` with each signature before it is sent.
+pub async fn land_recorded(
+    rpc: &impl LandingRpc,
+    signer: &dyn LiveSigner,
+    build: impl Fn(Hash) -> VersionedTransaction,
+    before_send: BeforeSend<'_>,
+) -> anyhow::Result<Landed> {
+    land_inner(rpc, signer, build, Timing::default(), before_send).await
+}
+
 /// Gets a blockhash, has `build` make the transaction, sets its priority fee, has `signer` sign
 /// it, sends it once and polls until it is confirmed. If the finalized block height passes the
 /// blockhash's last valid height and a ledger search finds no status, it was dropped, and one
@@ -169,6 +183,16 @@ pub async fn land_with(
     signer: &dyn LiveSigner,
     build: impl Fn(Hash) -> VersionedTransaction,
     timing: Timing,
+) -> anyhow::Result<Landed> {
+    land_inner(rpc, signer, build, timing, &|_, _| Ok(())).await
+}
+
+async fn land_inner(
+    rpc: &impl LandingRpc,
+    signer: &dyn LiveSigner,
+    build: impl Fn(Hash) -> VersionedTransaction,
+    timing: Timing,
+    before_send: BeforeSend<'_>,
 ) -> anyhow::Result<Landed> {
     let mut expired = Vec::new();
     for _ in 0..2 {
@@ -183,6 +207,7 @@ pub async fn land_with(
         set_priority_fee(&mut tx, price)?;
         let signed = signer.sign(tx.clone()).await?;
         let signature = check_signed(&tx, &signed)?;
+        before_send(&signature.to_string(), last_valid)?;
         if let Err(SendError::Rejected(message)) = rpc.send(&wire(&signed)).await {
             return Err(LandError::Rejected {
                 signature: signature.to_string(),

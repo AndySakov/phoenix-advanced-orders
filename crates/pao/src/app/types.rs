@@ -18,6 +18,8 @@ pub struct Health {
     pub live_traders: Vec<String>,
     /// `RATCHET_LIVE_ALL=1`: every trader is live.
     pub live_all: bool,
+    /// Saved state that didn't load (moved aside) or didn't save since the server started.
+    pub persist_problems: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]

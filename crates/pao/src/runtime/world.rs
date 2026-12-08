@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use phoenix_rise::api::PhoenixMetadata;
@@ -29,21 +30,42 @@ pub(crate) struct Publisher {
     pub session: Option<String>,
     /// The live world keeps the order list `GET /api/orders` reads.
     pub views: Option<Views>,
+    /// The live world keeps its orders here too, for the next run.
+    pub store: Option<Arc<crate::persist::Store>>,
 }
 
 impl Publisher {
     fn send(&self, trader: Option<&Pubkey>, event: Event) {
-        if let (Some(views), Event::Order { order }) = (&self.views, &event) {
-            views
-                .lock()
-                .expect("views lock")
-                .insert(order.order_id.clone(), order.clone());
+        if let Event::Order { order } = &event {
+            self.keep(order);
         }
         let _ = self.tx.send(Published {
             trader: trader.map(Pubkey::to_string),
             session: self.session.clone(),
             event,
         });
+    }
+
+    /// Lists `order` and keeps it for the next run, without publishing it.
+    fn keep(&self, order: &OrderView) {
+        if let Some(views) = &self.views {
+            views
+                .lock()
+                .expect("views lock")
+                .insert(order.order_id.clone(), order.clone());
+        }
+        if let Some(store) = &self.store {
+            store.put_order(order);
+        }
+    }
+
+    fn forget(&self, order_id: &str) {
+        if let Some(views) = &self.views {
+            views.lock().expect("views lock").remove(order_id);
+        }
+        if let Some(store) = &self.store {
+            store.remove_order(order_id);
+        }
     }
 }
 
@@ -54,6 +76,23 @@ struct Entry {
     /// A live trader's last placement, if it left nothing confirmed on Phoenix: the order
     /// says so instead of the stop its machine asked for.
     live: Option<Unplaced>,
+    /// Kept from an earlier run and not armed again yet: its machine does nothing.
+    waiting: bool,
+}
+
+/// The machine of an order that waits to be armed again after a restart.
+struct Paused;
+
+impl Machine for Paused {
+    fn on_mark(&mut self, _: &Ctx<'_>, _: &MarkTick, _: u64) -> Vec<Intent> {
+        Vec::new()
+    }
+    fn on_sim(&mut self, _: &Ctx<'_>, _: &Tx, _: &SimResult) -> Vec<Intent> {
+        Vec::new()
+    }
+    fn state(&self) -> (OrderState, String) {
+        (OrderState::Armed, "resuming after a restart".into())
+    }
 }
 
 /// A live placement the chain hasn't confirmed.
@@ -118,6 +157,9 @@ pub(crate) struct World<S> {
     now_ms: u64,
     /// Transactions simulated, and how many failed.
     sims: (u64, u64),
+    /// Sends an earlier run left pending, by trader: nothing of the trader's resumes until
+    /// its send settles.
+    held: BTreeMap<Pubkey, crate::persist::PendingSend>,
 }
 
 impl<S: Shadow> World<S> {
@@ -145,6 +187,186 @@ impl<S: Shadow> World<S> {
             backstop_tries: None,
             now_ms: 0,
             sims: (0, 0),
+            held: BTreeMap::new(),
+        }
+    }
+
+    /// Takes back what an earlier run kept. Finished orders are listed as they were. Each
+    /// live one waits, doing nothing, until [`World::resume_ready`] arms it again from a fresh
+    /// read of its trader. An order that had fired isn't resumed: it could act twice. Nor is
+    /// a scale-out: its take-profits may already be on Phoenix, and placing them again could
+    /// double them. Call [`Shadow::hold`] for each pending send first.
+    pub fn restore(&mut self, saved: crate::persist::RuntimeState) {
+        let mut orders: Vec<OrderView> = saved.orders.into_values().collect();
+        orders.sort_by_key(|o| (o.created_ms, o.order_id.clone()));
+        let excess = orders.len().saturating_sub(MAX_ORDERS);
+        for o in orders.drain(..excess) {
+            self.out.forget(&o.order_id);
+        }
+        self.held = saved
+            .pending
+            .into_iter()
+            .filter_map(|(t, p)| Some((t.parse().ok()?, p)))
+            .collect();
+        for mut view in orders {
+            if let Some(n) = view
+                .order_id
+                .strip_prefix(&self.id_prefix)
+                .and_then(|n| n.parse::<u64>().ok())
+            {
+                self.next_id = self.next_id.max(n + 1);
+            }
+            let Ok(trader) = view.trader.parse::<Pubkey>() else {
+                self.out.forget(&view.order_id);
+                continue;
+            };
+            let waiting = !view.state.is_terminal();
+            if view.state == OrderState::Fired {
+                view.state = OrderState::Error;
+                view.detail = "not resumed after the server restarted: it had already fired, and \
+                               arming it again could act twice. Check the position and arm it again."
+                    .into();
+                self.out.send(
+                    Some(&trader),
+                    Event::Order {
+                        order: view.clone(),
+                    },
+                );
+            } else if waiting && matches!(view.spec, OrderSpec::ScaleOut { .. }) {
+                view.state = OrderState::Error;
+                view.detail = "not resumed after the server restarted: its take-profits may \
+                               already be on Phoenix, and placing them again could double them. \
+                               Check Phoenix and arm it again."
+                    .into();
+                self.out.send(
+                    Some(&trader),
+                    Event::Order {
+                        order: view.clone(),
+                    },
+                );
+            } else if waiting {
+                view.detail = self.waiting_detail(&trader);
+                self.out.send(
+                    Some(&trader),
+                    Event::Order {
+                        order: view.clone(),
+                    },
+                );
+            } else {
+                self.out.keep(&view);
+            }
+            let waiting = !view.state.is_terminal();
+            self.orders.push(Entry {
+                view,
+                trader,
+                machine: Box::new(Paused),
+                live: None,
+                waiting,
+            });
+        }
+    }
+
+    fn waiting_detail(&self, trader: &Pubkey) -> String {
+        match self.held.get(trader) {
+            Some(p) => format!(
+                "resuming after a restart: waiting for an earlier live send {} to show on chain or expire",
+                p.signature
+            ),
+            None => "resuming after a restart: reading the trader from chain".into(),
+        }
+    }
+
+    /// Arms again each waiting order whose trader has no send that may still land, from a
+    /// fresh read of the trader. Returns whether anything still waits.
+    pub async fn resume_ready(&mut self) -> bool {
+        let traders: BTreeSet<Pubkey> = self
+            .orders
+            .iter()
+            .filter(|e| e.waiting && !e.view.state.is_terminal())
+            .map(|e| e.trader)
+            .chain(self.held.keys().copied())
+            .collect();
+        for trader in traders {
+            if !self.shadow.release(trader).await {
+                continue;
+            }
+            if let Some(p) = self.held.remove(&trader)
+                && let Some(store) = &self.out.store
+            {
+                store.remove_pending_if(&trader.to_string(), &p.signature);
+            }
+            self.resume(trader).await;
+        }
+        self.orders
+            .iter()
+            .any(|e| e.waiting && !e.view.state.is_terminal())
+            || !self.held.is_empty()
+    }
+
+    async fn resume(&mut self, trader: Pubkey) {
+        let read = self.refresh(trader).await;
+        for i in 0..self.orders.len() {
+            let e = &self.orders[i];
+            if !e.waiting || e.trader != trader {
+                continue;
+            }
+            if e.view.state.is_terminal() {
+                self.orders[i].waiting = false;
+                continue;
+            }
+            let (state, detail, machine) = match &read {
+                Err(why) => {
+                    let detail = format!("resuming after a restart: {why}; trying again");
+                    if detail != self.orders[i].view.detail {
+                        self.orders[i].view.detail = detail;
+                        let order = self.orders[i].view.clone();
+                        self.out.send(Some(&trader), Event::Order { order });
+                    }
+                    continue;
+                }
+                Ok(()) => match machine::build(
+                    &e.view.spec,
+                    &e.view.symbol,
+                    &self.traders[&trader],
+                    self.metadata,
+                    &e.view.order_id,
+                    self.backstop_tries,
+                ) {
+                    Ok(m) => {
+                        let (state, detail) = m.state();
+                        (state, detail, Some(m))
+                    }
+                    Err(why) => (
+                        OrderState::Error,
+                        format!("couldn't resume after a restart: {why}"),
+                        None,
+                    ),
+                },
+            };
+            let e = &mut self.orders[i];
+            e.waiting = false;
+            if let Some(m) = machine {
+                e.machine = m;
+                self.out.send(
+                    Some(&trader),
+                    Event::Step {
+                        order_id: e.view.order_id.clone(),
+                        kind: e.view.spec.kind().to_string(),
+                        step: "resumed".into(),
+                        slot: 0,
+                        detail: "armed again after a restart, from a fresh read of the trader"
+                            .into(),
+                    },
+                );
+            }
+            e.view.state = state;
+            e.view.detail = detail;
+            self.out.send(
+                Some(&trader),
+                Event::Order {
+                    order: e.view.clone(),
+                },
+            );
         }
     }
 
@@ -278,12 +500,7 @@ impl<S: Shadow> World<S> {
                 .position(|e| e.view.state.is_terminal())
                 .ok_or_else(|| format!("{MAX_ORDERS} orders are live: the order book is full"))?;
             let gone = self.orders.remove(oldest);
-            if let Some(views) = &self.out.views {
-                views
-                    .lock()
-                    .expect("views lock")
-                    .remove(&gone.view.order_id);
-            }
+            self.out.forget(&gone.view.order_id);
         }
         let id = format!("{}{}", self.id_prefix, self.next_id);
         let machine = machine::build(
@@ -317,6 +534,7 @@ impl<S: Shadow> World<S> {
             trader,
             machine,
             live: None,
+            waiting: false,
         });
         Ok(id)
     }
@@ -419,7 +637,7 @@ impl<S: Shadow> World<S> {
         );
         self.refresh_health(ts).await;
         for i in 0..self.orders.len() {
-            if self.orders[i].view.state.is_terminal() {
+            if self.orders[i].view.state.is_terminal() || self.orders[i].waiting {
                 continue;
             }
             let intents = {
@@ -906,10 +1124,33 @@ pub(crate) async fn replay<S: Shadow>(
     world.finish();
 }
 
-/// The runtime thread's loop: commands, live marks, and demo sessions as local tasks.
 /// How often auto-protect re-reads its traders' accounts for positions opened since arming.
 const PROTECT_POLL_SECS: u64 = 30;
 
+/// How often orders kept from an earlier run that still wait (for a pending send to settle,
+/// or a trader read that failed) try again.
+pub(crate) const RESUME_EVERY: Duration = Duration::from_secs(2);
+
+fn subscribe_new<M: MarkSource>(
+    symbols: BTreeSet<String>,
+    marks: &mut M,
+    subscribed: &mut BTreeSet<String>,
+    out: &mpsc::Sender<MarkTick>,
+) {
+    let new: Vec<String> = symbols.difference(subscribed).cloned().collect();
+    if new.is_empty() {
+        return;
+    }
+    match marks.subscribe(&new, out.clone()) {
+        Ok(()) => subscribed.extend(new),
+        Err(e) => eprintln!("pao runtime: mark feed for {new:?} failed: {e}"),
+    }
+}
+
+/// The runtime thread's loop: commands, live marks, and demo sessions as local tasks. With a
+/// store, it first takes back the orders an earlier run kept: each trader's pending send holds
+/// it, and its orders arm again from a fresh read once that send settles.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn drive<S: Shadow + 'static, M: MarkSource>(
     shadow: S,
     mut marks: M,
@@ -918,6 +1159,7 @@ pub(crate) async fn drive<S: Shadow + 'static, M: MarkSource>(
     mut cmds: mpsc::UnboundedReceiver<Cmd>,
     tx: broadcast::Sender<Published>,
     views: Views,
+    store: Option<Arc<crate::persist::Store>>,
 ) {
     let shadow = Rc::new(shadow);
     let mut landings = shadow.landings();
@@ -929,11 +1171,27 @@ pub(crate) async fn drive<S: Shadow + 'static, M: MarkSource>(
             tx: tx.clone(),
             session: None,
             views: Some(views),
+            store: store.clone(),
         },
         "ord-",
     );
     live.limit_backstop(LIVE_BACKSTOP_TRIES);
     let mut subscribed: BTreeSet<String> = BTreeSet::new();
+    let mut resuming = false;
+    if let Some(store) = &store {
+        let saved = store.runtime();
+        for (trader, pending) in &saved.pending {
+            match trader.parse() {
+                Ok(t) => shadow.hold(t, pending).await,
+                Err(_) => store.remove_pending(trader),
+            }
+        }
+        live.restore(saved);
+        resuming = live.resume_ready().await;
+        subscribe_new(live.symbols(), &mut marks, &mut subscribed, &tick_tx);
+    }
+    let mut resume = tokio::time::interval(RESUME_EVERY);
+    resume.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut sessions = 0u64;
     let mut poll = tokio::time::interval(std::time::Duration::from_secs(PROTECT_POLL_SECS));
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -945,6 +1203,10 @@ pub(crate) async fn drive<S: Shadow + 'static, M: MarkSource>(
                     None => std::future::pending().await,
                 }
             } => live.on_landed(l).await,
+            _ = resume.tick(), if resuming => {
+                resuming = live.resume_ready().await;
+                subscribe_new(live.symbols(), &mut marks, &mut subscribed, &tick_tx);
+            }
             _ = poll.tick() => {
                 for e in live.poll_protected().await {
                     eprintln!("pao runtime: auto-protect poll: {e}");
@@ -996,7 +1258,7 @@ pub(crate) async fn drive<S: Shadow + 'static, M: MarkSource>(
                     let mut world = World::new(
                         shadow.clone(),
                         metadata,
-                        Publisher { tx: tx.clone(), session: Some(session.clone()), views: None },
+                        Publisher { tx: tx.clone(), session: Some(session.clone()), views: None, store: None },
                         &format!("{session}-ord-"),
                     );
                     world.limit_backstop(DEMO_BACKSTOP_TRIES);

@@ -384,18 +384,14 @@ impl Gate {
         if self.in_flight.contains(&trader) {
             return Err("a send is already in flight for this trader".into());
         }
-        if let Some(u) = self.unresolved.get(&trader) {
-            if !matches!(
-                wire.settled(&u.signature, u.last_valid_block_height).await,
-                Ok(true)
-            ) {
-                return Err(format!(
-                    "an earlier send {} may still land; nothing else is sent for this trader \
-                     until it shows on chain or its blockhash expires",
-                    u.signature
-                ));
-            }
-            self.unresolved.remove(&trader);
+        if let Some(u) = self.unresolved.get(&trader).cloned()
+            && !self.release(wire, trader).await
+        {
+            return Err(format!(
+                "an earlier send {} may still land; nothing else is sent for this trader \
+                 until it shows on chain or its blockhash expires",
+                u.signature
+            ));
         }
         let window = self.sent.entry(trader).or_default();
         while window
@@ -415,6 +411,37 @@ impl Gate {
             check: check.clone(),
             config: self.config.clone(),
         })
+    }
+
+    /// Blocks `trader` until `signature`, a send an earlier run left without a final status,
+    /// shows on chain or can no longer land.
+    pub fn hold(&mut self, trader: Pubkey, signature: String, last_valid_block_height: u64) {
+        self.unresolved.insert(
+            trader,
+            Unresolved {
+                signature,
+                last_valid_block_height,
+            },
+        );
+    }
+
+    /// Whether `trader` has no send that may still land, settling the one it has if the chain
+    /// says it is settled. A send in flight counts as not settled; so do errors.
+    pub async fn release<W: Wire>(&mut self, wire: &W, trader: Pubkey) -> bool {
+        if self.in_flight.contains(&trader) {
+            return false;
+        }
+        let Some(u) = self.unresolved.get(&trader) else {
+            return true;
+        };
+        if !matches!(
+            wire.settled(&u.signature, u.last_valid_block_height).await,
+            Ok(true)
+        ) {
+            return false;
+        }
+        self.unresolved.remove(&trader);
+        true
     }
 
     /// Releases `trader` after landing; a send that may still land keeps it blocked.
@@ -714,6 +741,17 @@ pub async fn execute<W: Wire>(gate: &mut Gate, wire: &W, a: Attempt<'_>) -> Outc
     let landed = land(wire, ticket, &a.ixs, a.signer).await;
     gate.settle(a.trader, &landed);
     outcome(landed)
+}
+
+/// Whether `landed` is a send that may still land.
+pub fn may_still_land(landed: &anyhow::Result<Landed>) -> bool {
+    matches!(
+        landed
+            .as_ref()
+            .err()
+            .and_then(|e| e.downcast_ref::<LandError>()),
+        Some(LandError::Unknown { .. })
+    )
 }
 
 /// What a landing result means for the order.

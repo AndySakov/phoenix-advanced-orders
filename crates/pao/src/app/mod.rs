@@ -83,6 +83,8 @@ pub struct AppState {
     privy: Option<Arc<crate::privy::Privy>>,
     /// Live mode: whose transactions are sent for real. `None`: shadow mode for everyone.
     live: Option<Arc<crate::live::LiveConfig>>,
+    /// Where orders, events and alerts are kept across restarts. `None`: memory only.
+    store: Option<Arc<crate::persist::Store>>,
 }
 
 /// Who may call: the `Host` values this server answers to (anything else is DNS
@@ -168,12 +170,21 @@ impl AppState {
             streams: limit::Slots::new(MAX_STREAMS_PER_CLIENT, MAX_STREAMS),
             privy: None,
             live: None,
+            store: None,
         }
     }
 
     /// Checks owners with `auth` instead of reading them from mainnet.
     pub fn with_auth(mut self, auth: Arc<auth::Auth>) -> Self {
         self.auth = auth;
+        self
+    }
+
+    /// Takes back the events `store` kept and keeps events and alert registrations there.
+    /// The runtime keeps its orders in the same store.
+    pub fn with_store(mut self, store: Arc<crate::persist::Store>) -> Self {
+        *self.history.lock().expect("lock") = events::History::restored(store.clone());
+        self.store = Some(store);
         self
     }
 
@@ -241,10 +252,11 @@ pub fn router(state: AppState, web_dir: &std::path::Path) -> Router {
         .route("/api/events", get(trader_events))
         .route("/api/fees", get(fees))
         .route("/api/templates", get(templates))
-        .merge(alerts::router(
+        .merge(alerts::router_stored(
             state.runtime.published(),
             alerts::Policy::from_env(),
             state.auth.clone(),
+            state.store.clone(),
         ))
         .merge(auth::router(state.auth.clone()))
         .layer(RequestBodyLimitLayer::new(MAX_BODY))
@@ -385,9 +397,17 @@ pub async fn serve(config: Config) -> anyhow::Result<()> {
         }
         (live, _) => live,
     };
+    let store = Arc::new(crate::persist::Store::open(
+        std::path::Path::new("keys").join("state"),
+    )?);
+    println!(
+        "Orders, pending live sends, events and alerts are kept in {}",
+        store.dir().display()
+    );
     let runtime = crate::runtime::Runtime::mainnet_live(
         crate::executor::our_builder(),
         live.clone().zip(privy.clone()),
+        Some(store.clone()),
     )?;
     match &privy {
         Some(p) => println!(
@@ -404,7 +424,8 @@ pub async fn serve(config: Config) -> anyhow::Result<()> {
             &std::fs::read("data/exchange/snapshot.json")?,
         )?
         .with_shared_privy(privy)
-        .with_live(live.clone());
+        .with_live(live.clone())
+        .with_store(store);
     // The first sample scan takes about 30 s on public RPC: start it now so it's cached by the
     // time someone opens the read-only demo.
     tokio::spawn(async {
@@ -498,6 +519,11 @@ async fn health(State(state): State<AppState>) -> Json<Health> {
             .flat_map(|l| l.traders.iter().map(Pubkey::to_string))
             .collect(),
         live_all: state.live.as_ref().is_some_and(|l| l.all),
+        persist_problems: state
+            .store
+            .as_ref()
+            .map(|s| s.problems())
+            .unwrap_or_default(),
     })
 }
 

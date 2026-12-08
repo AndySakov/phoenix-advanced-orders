@@ -17,6 +17,7 @@ pub mod landing;
 pub mod live;
 pub mod mark;
 pub mod orders;
+pub mod persist;
 pub mod privy;
 pub mod recording;
 pub mod register;

@@ -464,6 +464,7 @@ async fn a_test_alert_without_a_webhook_still_reaches_the_browser_stream() {
         out: broadcast::channel(16).0,
         policy: local_policy(),
         auth: owner_session(),
+        store: None,
     };
     let mut rx = alerts.out.subscribe();
     let app: Router = Router::new()
@@ -520,4 +521,44 @@ async fn a_traders_alerts_change_only_with_its_owners_session() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_restart_keeps_a_traders_webhook_and_its_token() {
+    let dir = crate::persist::test_dir("alerts");
+    let (url, got) = receiver(vec![]).await;
+    let (events, _) = broadcast::channel::<Published>(64);
+    let store = || Some(Arc::new(crate::persist::Store::open(&dir).unwrap()));
+    let app: Router = router_stored(events.subscribe(), local_policy(), owner_session(), store());
+    let (_, reg) = call(
+        &app,
+        "POST",
+        "/api/alerts",
+        Some(json!({ "trader": TRADER, "webhook_url": url })),
+    )
+    .await;
+    let token = reg["token"].as_str().unwrap().to_string();
+    drop(app);
+
+    let app: Router = router_stored(events.subscribe(), local_policy(), owner_session(), store());
+    let mine = format!("/api/alerts?trader={TRADER}");
+    let (status, _) = call(&app, "GET", &mine, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (_, body) = call_with(&app, "GET", &mine, None, Some(&token)).await;
+    assert_eq!(body["webhook_url"], url);
+    events
+        .send(Published {
+            trader: Some(TRADER.into()),
+            session: None,
+            event: order("o9", OrderState::Armed),
+        })
+        .unwrap();
+    let got = wait_for(&got, 1).await;
+    assert_eq!(got[0]["order_id"], "o9");
+
+    let (_, body) = call_with(&app, "DELETE", &mine, None, Some(&token)).await;
+    assert_eq!(body["removed"], true);
+    let app: Router = router_stored(events.subscribe(), local_policy(), owner_session(), store());
+    let (_, body) = call(&app, "GET", &mine, None).await;
+    assert_eq!(body, Value::Null);
 }

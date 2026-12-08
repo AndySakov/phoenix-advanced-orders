@@ -786,3 +786,48 @@ fn live_all_makes_every_trader_live_and_the_kill_switch_still_wins() {
     }
     assert!(LiveConfig::from_vars_all(None, None, None, Some("yes")).is_err());
 }
+
+#[tokio::test]
+async fn a_send_an_earlier_run_left_pending_holds_the_trader_until_it_settles() {
+    let wire = FakeWire::ok(382);
+    let mut gate = Gate::new(config());
+    gate.hold(temi(), "before-restart".into(), 300);
+    assert!(!gate.release(&wire, temi()).await);
+    let build = |h: Hash| live_transaction(&[], wallet(), h);
+    let e = gate
+        .send(&wire, &close_check(), &build, 0)
+        .await
+        .err()
+        .unwrap();
+    assert!(e.contains("before-restart may still land"), "{e}");
+    assert_eq!(wire.landed.borrow().len(), 0);
+    *wire.settled.borrow_mut() = true;
+    assert!(gate.release(&wire, temi()).await);
+    assert_eq!(
+        *wire.asked.borrow(),
+        [
+            ("before-restart".to_string(), 300),
+            ("before-restart".to_string(), 300),
+            ("before-restart".to_string(), 300)
+        ]
+    );
+    assert!(gate.send(&wire, &close_check(), &build, 0).await.is_ok());
+    assert_eq!(wire.landed.borrow().len(), 1);
+}
+
+#[tokio::test]
+async fn a_trader_with_a_send_in_flight_is_not_released() {
+    let wire = FakeWire::ok(382);
+    let mut gate = Gate::new(config());
+    let _ticket = gate.reserve(&wire, &close_check(), 0).await.unwrap();
+    assert!(!gate.release(&wire, temi()).await);
+    gate.settle(
+        temi(),
+        &Ok(Landed {
+            signature: "5ig".into(),
+            slot: 1,
+            status: Status::Confirmed,
+        }),
+    );
+    assert!(gate.release(&wire, temi()).await);
+}

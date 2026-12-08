@@ -268,6 +268,8 @@ pub struct Alerts {
     out: broadcast::Sender<Alert>,
     policy: Policy,
     auth: Arc<super::auth::Auth>,
+    /// Traders' registrations are kept here for the next run (demo sessions' aren't).
+    store: Option<Arc<crate::persist::Store>>,
 }
 
 #[derive(Clone)]
@@ -296,12 +298,24 @@ pub fn router<S: Clone + Send + Sync + 'static>(
     policy: Policy,
     auth: Arc<super::auth::Auth>,
 ) -> Router<S> {
+    router_stored(events, policy, auth, None)
+}
+
+/// [`router`], with the traders' registrations `store` kept, and keeping every change there.
+pub fn router_stored<S: Clone + Send + Sync + 'static>(
+    events: broadcast::Receiver<Published>,
+    policy: Policy,
+    auth: Arc<super::auth::Auth>,
+    store: Option<Arc<crate::persist::Store>>,
+) -> Router<S> {
     let alerts = Alerts {
         regs: Arc::default(),
         out: broadcast::channel(256).0,
         policy,
         auth,
+        store,
     };
+    alerts.restore();
     tokio::spawn(dispatch(alerts.clone(), events));
     Router::new()
         .route("/api/alerts", post(register).get(list).delete(unregister))
@@ -334,6 +348,74 @@ impl Alerts {
             Topic::Trader(t) => self.auth.require(headers, t).map(|_| ()),
             Topic::Session(_) => Ok(()),
         }
+    }
+
+    /// Registers again every trader registration the store kept. One whose webhook no longer
+    /// passes the checks is dropped and reported.
+    fn restore(&self) {
+        let Some(store) = &self.store else { return };
+        let mut regs = self.regs.lock().expect("unpoisoned");
+        for saved in store.alerts().into_iter().take(MAX_REGISTRATIONS) {
+            let Ok(topic) = topic(Some(&saved.trader), None) else {
+                continue;
+            };
+            let webhook_url = match saved
+                .webhook_url
+                .as_deref()
+                .map(|u| parse_webhook(u, self.policy.allow_local))
+                .transpose()
+            {
+                Ok(u) => u,
+                Err(e) => {
+                    eprintln!("pao persist: dropped the alerts of {}: {e}", saved.trader);
+                    continue;
+                }
+            };
+            let telegram = saved
+                .telegram_chat_id
+                .clone()
+                .zip(self.policy.telegram_token.clone())
+                .map(|(chat, token)| (self.policy.telegram_api.clone(), token, chat));
+            let (tx, rx) = mpsc::channel(QUEUE);
+            let status: Arc<Mutex<(Delivery, Delivery)>> = Arc::default();
+            tokio::spawn(worker(
+                rx,
+                Target {
+                    webhook: webhook_url.clone(),
+                    telegram,
+                    allow_local: self.policy.allow_local,
+                },
+                status.clone(),
+            ));
+            regs.insert(
+                topic,
+                Registration {
+                    token: saved.token,
+                    webhook_url,
+                    telegram_chat_id: saved.telegram_chat_id,
+                    queue: tx,
+                    status,
+                    last_test_ms: 0,
+                },
+            );
+        }
+    }
+
+    fn save(&self, regs: &BTreeMap<Topic, Registration>) {
+        let Some(store) = &self.store else { return };
+        let saved: Vec<crate::persist::SavedAlert> = regs
+            .iter()
+            .filter_map(|(topic, r)| match topic {
+                Topic::Trader(t) => Some(crate::persist::SavedAlert {
+                    trader: t.clone(),
+                    token: r.token.clone(),
+                    webhook_url: r.webhook_url.as_ref().map(|u| u.to_string()),
+                    telegram_chat_id: r.telegram_chat_id.clone(),
+                }),
+                Topic::Session(_) => None,
+            })
+            .collect();
+        store.save_alerts(&saved);
     }
 
     fn emit(&self, topic: &Topic, alert: Alert) {
@@ -694,6 +776,7 @@ async fn register(
                 last_test_ms: 0,
             },
         );
+        alerts.save(&regs);
     }
     tokio::spawn(worker(rx, target, status));
     let regs = alerts.regs.lock().expect("unpoisoned");
@@ -746,6 +829,9 @@ async fn unregister(
         return Err(not_yours());
     }
     let removed = regs.remove(&topic).is_some();
+    if removed {
+        alerts.save(&regs);
+    }
     Ok(Json(serde_json::json!({ "removed": removed })))
 }
 
