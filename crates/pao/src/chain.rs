@@ -32,7 +32,16 @@ pub async fn trader(rpc: &SolanaRpc, trader_account: Pubkey) -> anyhow::Result<T
             .as_str()
             .ok_or_else(|| anyhow::anyhow!("no account {trader_account}"))?,
     )?;
-    let t = Trader::try_from_account_bytes(&data)?;
+    trader_view(
+        trader_account,
+        &data,
+        r["context"]["slot"].as_u64().unwrap_or(0),
+    )
+}
+
+/// [`trader`] from the account's bytes, read at `slot`.
+pub fn trader_view(trader_account: Pubkey, data: &[u8], slot: u64) -> anyhow::Result<TraderView> {
+    let t = Trader::try_from_account_bytes(data)?;
     let h = t.header();
     Ok(TraderView {
         trader_account,
@@ -41,7 +50,7 @@ pub async fn trader(rpc: &SolanaRpc, trader_account: Pubkey) -> anyhow::Result<T
         pda_index: h.trader_pda_index,
         subaccount_index: h.trader_subaccount_index,
         positions: positions(&t),
-        slot: r["context"]["slot"].as_u64().unwrap_or(0),
+        slot,
     })
 }
 

@@ -222,6 +222,8 @@ pub struct LiveSim {
     /// The trader's base lots in the market after.
     pub position_after: Option<i64>,
     pub fill_usdc: f64,
+    /// The simulation's program logs.
+    pub logs: Vec<String>,
 }
 
 /// Proof that [`Gate::reserve`] cleared a transaction for one trader. Only this module can
@@ -463,7 +465,7 @@ pub fn market_orders(tx: &[u8]) -> Result<Vec<MarketOrder>, String> {
         if *program != crate::register::FLIGHT {
             continue;
         }
-        let inner = data.get(8..).ok_or("short proxy instruction")?;
+        let inner = crate::privy::proxied(data).ok_or("not a Flight proxy Ratchet sends")?;
         if inner.get(..8) == Some(&crate::privy::PLACE_MARKET_ORDER[..]) {
             out.push(decode_market_order(&inner[8..])?);
         }

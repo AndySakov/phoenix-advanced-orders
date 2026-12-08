@@ -25,6 +25,10 @@ pub const PRIVY_API: &str = "https://api.privy.io";
 /// sha256("global:<name>")[..8], written out by hand; `tests::discriminators_match_the_sdk`
 /// checks them against phoenix-rise.
 pub const PROXY_INSTRUCTION: [u8; 8] = [24, 154, 56, 104, 106, 8, 35, 7];
+pub const PROXY_INSTRUCTION_WITH_FEE_OVERRIDE: [u8; 8] = [225, 237, 101, 127, 134, 17, 167, 68];
+/// `Some(0u64)` in borsh: the only fee override Ratchet sends, for a trader that is the
+/// builder's own trader account (Phoenix refuses a fee transfer from an account to itself).
+pub const ZERO_FEE_OVERRIDE: [u8; 9] = [1, 0, 0, 0, 0, 0, 0, 0, 0];
 /// The Phoenix placements the engine sends through Flight.
 pub const PLACE_MARKET_ORDER: [u8; 8] = [90, 118, 192, 252, 192, 99, 39, 145];
 pub const PLACE_POSITION_CONDITIONAL_ORDER: [u8; 8] = [65, 108, 83, 129, 76, 193, 92, 143];
@@ -44,6 +48,9 @@ pub struct Ix {
     /// after the proxy's discriminator is the inner instruction's.
     #[serde(skip)]
     pub inner: &'static [[u8; 8]],
+    /// For a proxy: the exact bytes between its discriminator and the inner instruction.
+    #[serde(skip)]
+    pub prefix: &'static [u8],
 }
 
 /// Who checks a rule's instructions, not just its program.
@@ -87,12 +94,22 @@ pub fn rules() -> Vec<Rule> {
         Rule {
             name: "Flight order placement",
             program: FLIGHT,
-            instructions: &[Ix {
-                name: "proxy_instruction",
-                discriminator: PROXY_INSTRUCTION,
-                args: &[],
-                inner: &[PLACE_MARKET_ORDER, PLACE_POSITION_CONDITIONAL_ORDER],
-            }],
+            instructions: &[
+                Ix {
+                    name: "proxy_instruction",
+                    discriminator: PROXY_INSTRUCTION,
+                    args: &[],
+                    inner: &[PLACE_MARKET_ORDER, PLACE_POSITION_CONDITIONAL_ORDER],
+                    prefix: &[],
+                },
+                Ix {
+                    name: "proxy_instruction_with_fee_override",
+                    discriminator: PROXY_INSTRUCTION_WITH_FEE_OVERRIDE,
+                    args: &[],
+                    inner: &[PLACE_MARKET_ORDER, PLACE_POSITION_CONDITIONAL_ORDER],
+                    prefix: &ZERO_FEE_OVERRIDE,
+                },
+            ],
             enforced: Enforced::PrivyProgramRatchetInstruction,
         },
         Rule {
@@ -108,12 +125,14 @@ pub fn rules() -> Vec<Rule> {
                         ("disable_second", "bool"),
                     ],
                     inner: &[],
+                    prefix: &[],
                 },
                 Ix {
                     name: "create_conditional_orders_account",
                     discriminator: CREATE_CONDITIONAL_ORDERS_ACCOUNT,
                     args: &[("capacity", "u8")],
                     inner: &[],
+                    prefix: &[],
                 },
             ],
             enforced: Enforced::PrivyInstruction,
@@ -207,12 +226,13 @@ pub fn check(tx: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// `rest` (the data after the discriminator) is exactly `ix`'s args, or for a proxy, one of
-/// the inner instructions it may carry.
+/// `rest` (the data after the discriminator) is exactly `ix`'s args, or for a proxy, its
+/// prefix and one of the inner instructions it may carry.
 fn args_fit(ix: &Ix, rest: &[u8]) -> bool {
     if !ix.inner.is_empty() {
         return rest
-            .get(..8)
+            .strip_prefix(ix.prefix)
+            .and_then(|inner| inner.get(..8))
             .is_some_and(|d| ix.inner.iter().any(|a| a == d));
     }
     rest.len() == ix.args.len()
@@ -221,6 +241,17 @@ fn args_fit(ix: &Ix, rest: &[u8]) -> bool {
             "bool" => *b <= 1,
             _ => false,
         })
+}
+
+/// The Phoenix instruction inside a Flight proxy's `data`, for either proxy the rules allow.
+pub fn proxied(data: &[u8]) -> Option<&[u8]> {
+    let (disc, rest) = (data.get(..8)?, &data[8..]);
+    rules()
+        .iter()
+        .filter(|r| r.program == FLIGHT)
+        .flat_map(|r| r.instructions)
+        .find(|ix| !ix.inner.is_empty() && ix.discriminator == disc)
+        .and_then(|ix| rest.strip_prefix(ix.prefix))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

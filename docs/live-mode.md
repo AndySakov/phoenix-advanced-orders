@@ -42,9 +42,13 @@ A pass means the bytes live mode builds pass live mode's own checks and Privy's 
 How to read the results:
 
 - **Privy REFUSED**: live mode can't send that kind. Fix the policy (`crates/pao/src/privy.rs`, `rules()`) before going live.
-- **simulation FAILED `InvalidAccountForFee`** (or `AccountNotFound`): the delegate wallet pays the fees and holds no SOL. Send it about 0.02 SOL (each transaction costs a base fee plus at most 0.0005 SOL of priority fee, and a first stop may pay rent).
+- **simulation FAILED `InvalidAccountForFee`** (or `AccountNotFound`): the delegate wallet pays the fees and holds no SOL. Send it about 0.04 SOL: each transaction costs a base fee plus at most 0.0005 SOL of priority fee, and on a trader that has never had a Phoenix stop, the first stop or take-profit also creates its conditional-orders account (3,680 bytes, 0.0193 SOL of rent).
 - **close simulation FAILED `TraderCapabilityDenied`**: Phoenix refused the builder fee. Our builder was onboarded on 8 Dec (a deposit), so closes through it should fill and pay the fee. If you see this, check `pao fees`: it should say `onboarded: a fill can pay this builder`.
-- **ratchet simulation FAILED** with no stop on the trader: expected, they cancel index 1, which is empty. Privy's answer still counts.
+- **ratchet simulation FAILED** with no stop on the trader: expected, they cancel index 1, which is empty. Privy's answer still counts. (On a trader with no conditional-orders account yet, the ratchets create it first, and cancelling the empty index then passes.)
+- **simulation FAILED `InvalidAccountData`** on a stop, bracket or take-profit, with `ConditionalOrderHeader. Size: 0` in the logs: the trader's conditional-orders account doesn't exist and nothing created it. Ratchet creates it in the same transaction when the trader read says it is missing.
+- **close simulation FAILED `Custom 263`** (`AccountDuplicate`, "Trader accounts cannot be the same"): the trader account is the builder's own trader account, and the builder fee would be a transfer from the account to itself. Ratchet sends that account's orders with Flight's zero fee override, the only override `privy::check` allows.
+
+Add `--logs` to print each simulation's program logs. `--sim-only` builds and simulates with the trader's position authority as signer and skips Privy, so it needs no Privy secret.
 - **limits REFUSE `notional cap: …`**: the position is too big for the cap, and live mode would refuse that kind.
 - **no SOL or BTC position**: it builds for a 1-lot SOL long. Privy's answers still count, but live mode would refuse every send (`no SOL position to reduce`).
 

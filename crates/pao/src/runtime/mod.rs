@@ -360,6 +360,9 @@ pub struct TraderInfo {
     /// account read: the entry cost the drawdown guard measures PnL from. `positions` moves
     /// with simulated fills; this doesn't. Empty if the source doesn't carry it.
     pub entries: BTreeMap<String, (i64, i64)>,
+    /// Whether the trader's conditional-orders account exists. Without it, a stop or
+    /// take-profit creates it first.
+    pub conditional_orders: bool,
 }
 
 /// A transaction an order needs.

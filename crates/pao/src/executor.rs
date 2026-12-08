@@ -72,6 +72,9 @@ pub struct ReduceOnlyIoc {
     pub client_order_id: u128,
 }
 
+/// The conditional orders a new account holds, as Phoenix's SDK creates it.
+const CONDITIONAL_ORDERS_CAPACITY: u8 = 8;
+
 pub struct Executor<'a> {
     builder: PhoenixTxBuilder<'a>,
     flight: PhoenixFlightClient,
@@ -120,9 +123,42 @@ impl<'a> Executor<'a> {
     /// Wraps a routable placement in Flight's `proxy_instruction`, declared as signed by the
     /// position authority. Anything Flight doesn't route comes back unchanged.
     pub fn wrap(&self, ix: Instruction, who: Delegation) -> anyhow::Result<Instruction> {
+        self.wrap_as(ix, who, true)
+    }
+
+    /// The builder's own trader account pays no builder fee: Phoenix refuses a fee transfer
+    /// from an account to itself (`AccountDuplicate`), so its orders carry a zero fee override.
+    fn wrap_as(
+        &self,
+        ix: Instruction,
+        who: Delegation,
+        use_position_authority: bool,
+    ) -> anyhow::Result<Instruction> {
+        let fee_override =
+            (who.trader_account == self.flight.builder_trader_account()).then_some(0);
         Ok(self
             .flight
-            .try_wrap_order_instruction(ix, who.signer, true)?)
+            .try_wrap_order_instruction_with_fee_bps_override(
+                ix,
+                who.signer,
+                use_position_authority,
+                fee_override,
+            )?)
+    }
+
+    /// `CreateConditionalOrdersAccount` for `who`'s trader, paid by the signer: Phoenix needs
+    /// it before the trader's first stop or take-profit.
+    pub fn create_conditional_orders(&self, who: Delegation) -> anyhow::Result<Instruction> {
+        use phoenix_rise::ix::prelude::{
+            CreateConditionalOrdersAccountParams, create_create_conditional_orders_account_ix,
+        };
+        let params = CreateConditionalOrdersAccountParams::builder()
+            .payer(who.signer)
+            .trader_wallet(who.signer)
+            .trader_account(who.trader_account)
+            .capacity(CONDITIONAL_ORDERS_CAPACITY)
+            .build()?;
+        Ok(create_create_conditional_orders_account_ix(params)?.into())
     }
 }
 
@@ -409,9 +445,7 @@ impl Executor<'_> {
         ix: Instruction,
         who: Delegation,
     ) -> anyhow::Result<Instruction> {
-        Ok(self
-            .flight
-            .try_wrap_order_instruction(ix, who.signer, false)?)
+        self.wrap_as(ix, who, false)
     }
 }
 

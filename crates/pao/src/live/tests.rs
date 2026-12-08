@@ -266,6 +266,7 @@ impl FakeWire {
                 units: Some(60_000),
                 position_after: Some(position_after),
                 fill_usdc: 9.9,
+                logs: Vec::new(),
             },
             land: Ok(Landed {
                 signature: "5ig".into(),
