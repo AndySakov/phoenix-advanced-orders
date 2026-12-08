@@ -86,7 +86,7 @@ Or remove the list:
 
 Either one restarts the machine in shadow mode, and `/api/health` says `"mode":"shadow"`. To undo the kill switch: `flyctl secrets unset --app ratchet-app RATCHET_LIVE`.
 
-Turning it off stops new sends only. Stops, brackets and take-profit legs already placed stay on Phoenix and can still fill: cancel them in Phoenix's UI. Armed orders are kept in memory, so the restart also forgets them. Last resort: revoke the delegation in the app (one transaction you sign).
+Turning it off stops new sends only. Stops, brackets and take-profit legs already placed stay on Phoenix and can still fill: cancel them in Phoenix's UI. Armed orders survive the restart (see Restarts below) and resume in shadow mode, so cancel them in the app if you want them gone. Last resort: revoke the delegation in the app (one transaction you sign).
 
 ## What happens before a live send
 
@@ -123,7 +123,28 @@ A refusal is logged (`live: not sent: …` in the Fly logs) and shows on the tra
 
 How the notional bound is worked out: a close is lots × mark × 1.01. A stop or bracket is the whole position × its highest trigger × 1.02. Take-profit legs are the sum of the legs × 1.02. So the cap applies to stops too: on a 10 USD position, a bracket whose take-profit sits more than about 47% above the mark is refused (10 × 1.47 × 1.02 is just over 15).
 
-If landing fails after the gate passed, the transaction shows `Live: <error>`. The status is `failed` when nothing landed: the RPC refused it (`the RPC refused …`), or the blockhash expired twice (`blockhash expired twice without landing: …`). The status is `sent` when no status came back in time (`… has no status yet and may still land; not resending`). Then the trader gets nothing else until that signature shows on chain or its blockhash expires (or the server restarts). Landing runs off the runtime loop: while it runs, the order shows a `sending` step. After a send, the runtime reads the position from chain rather than from the simulation. When a stop or bracket lands, the order's next ratchet replaces the stop that landed (found in that read by its trigger), not the stop the trader had when the order was armed. A send that may still land (`sent`) is not reported to its order as failed: the order waits rather than act again. While a live trader has armed orders, the runtime reads it from chain again every 2 s, so a backstop never closes what Phoenix's keeper already filled, and a simulated fill is never counted as closed for a live trader.
+If landing fails after the gate passed, the transaction shows `Live: <error>`. The status is `failed` when nothing landed: the RPC refused it (`the RPC refused …`), or the blockhash expired twice (`blockhash expired twice without landing: …`). The status is `sent` when no status came back in time (`… has no status yet and may still land; not resending`). Then the trader gets nothing else until that signature shows on chain or its blockhash expires, across restarts too. Landing runs off the runtime loop: while it runs, the order shows a `sending` step. After a send, the runtime reads the position from chain rather than from the simulation. When a stop or bracket lands, the order's next ratchet replaces the stop that landed (found in that read by its trigger), not the stop the trader had when the order was armed. A send that may still land (`sent`) is not reported to its order as failed: the order waits rather than act again. While a live trader has armed orders, the runtime reads it from chain again every 2 s, so a backstop never closes what Phoenix's keeper already filled, and a simulated fill is never counted as closed for a live trader.
+
+## Restarts
+
+Every deploy restarts the server, and Fly can restart the machine on its own. What the server knows is kept in `keys/state/` on the Fly volume (`/app/keys/state`), each file written whole to a temporary file, synced and renamed, on every change:
+
+| File | What |
+|---|---|
+| `runtime.json` | Every order (armed and finished), and each live send that may still land |
+| `events/<trader>.json` | The trader's last 200 events (`GET /api/events`) |
+| `alerts.json` | Each trader's alert registration (webhook, Telegram chat, token). Demo sessions' aren't kept |
+
+Before a live transaction goes to the RPC, its signature and its blockhash's last valid block height go to `runtime.json`; if that write fails, nothing is sent. The entry goes when landing ends with a known result, and stays while the send may still land.
+
+On startup:
+
+1. Each send that may still land holds its trader: nothing is sent for it until the chain shows the signature or its blockhash expires (checked every 2 s). That send is never sent again.
+2. Each armed order waits (`resuming after a restart: …`) until its trader has no send pending, then is armed again from a fresh read of the trader from chain, as if just placed, with its order id and creation time. A `resumed` step marks it. A trailing stop keeps Phoenix's stop if it is tighter than the trail. An order that can't be armed again (the position is gone) ends in error, `couldn't resume after a restart: …`.
+3. An order that had already fired when the server stopped isn't armed again: it could act twice (a 50% time exit would close half of what is left). It ends in error with that reason.
+4. A scale-out isn't armed again: its take-profits may already be on Phoenix, and placing them again could double them. It ends in error with that reason: check Phoenix and arm it again.
+
+A file that doesn't parse is moved aside as `<file>.corrupt-<unix ms>`, printed, and listed in `/api/health` under `persist_problems`; the server starts without it (a corrupt `runtime.json`: nothing armed).
 
 ## What to watch
 

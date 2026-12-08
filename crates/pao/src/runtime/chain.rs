@@ -72,8 +72,13 @@ impl ChainShadow {
         self
     }
 
-    /// Sends for real for `live`'s traders; everyone else stays in shadow mode.
-    pub fn with_live(mut self, live: Option<(LiveConfig, Arc<Privy>)>) -> Self {
+    /// Sends for real for `live`'s traders; everyone else stays in shadow mode. Each send's
+    /// signature goes to `store` before it goes to the RPC, and leaves once it settles.
+    pub fn with_live(
+        mut self,
+        live: Option<(LiveConfig, Arc<Privy>)>,
+        store: Option<Arc<crate::persist::Store>>,
+    ) -> Self {
         self.live = live.map(|(config, privy)| {
             let (done, landings) = mpsc::unbounded_channel();
             Live {
@@ -84,6 +89,7 @@ impl ChainShadow {
                     privy,
                     metadata: self.metadata,
                     builder_account: self.builder_account,
+                    store,
                 },
                 done,
                 landings: std::cell::RefCell::new(Some(landings)),
@@ -233,6 +239,11 @@ impl ChainShadow {
         tokio::task::spawn_local(async move {
             let landed = crate::live::land(&wire, ticket, &ixs, signer).await;
             gate.lock().await.settle(trader, &landed);
+            if let Some(store) = &wire.store
+                && !crate::live::may_still_land(&landed)
+            {
+                store.remove_pending(&trader.to_string());
+            }
             let out = crate::live::outcome(landed);
             let sim = if out.landed() {
                 SimResult {
@@ -616,6 +627,23 @@ impl Shadow for ChainShadow {
         self.live.as_ref().is_some_and(|l| l.config.is_live(trader))
     }
 
+    async fn hold(&self, trader: Pubkey, pending: &crate::persist::PendingSend) {
+        if let Some(live) = &self.live {
+            live.gate.lock().await.hold(
+                trader,
+                pending.signature.clone(),
+                pending.last_valid_block_height,
+            );
+        }
+    }
+
+    async fn release(&self, trader: Pubkey) -> bool {
+        match &self.live {
+            Some(live) => live.gate.lock().await.release(&live.wire, trader).await,
+            None => true,
+        }
+    }
+
     async fn health(&self, trader: Pubkey, symbols: &[String]) -> anyhow::Result<HealthRead> {
         let margin = crate::hawkeye::margin(&self.rpc, self.metadata, trader).await?;
         let mut funding_micro_bps = BTreeMap::new();
@@ -701,6 +729,7 @@ struct ChainWire {
     privy: Arc<Privy>,
     metadata: &'static PhoenixMetadata,
     builder_account: Pubkey,
+    store: Option<Arc<crate::persist::Store>>,
 }
 
 impl crate::live::SimulateExact for ChainWire {
@@ -764,7 +793,25 @@ impl Wire for ChainWire {
             sim: self,
             signer: &privy,
         };
-        crate::landing::land(&crate::landing::Rpc::new(self.rpc.url()), &signer, build).await
+        let record = |signature: &str, last_valid_block_height: u64| match &self.store {
+            Some(store) => store
+                .put_pending(
+                    &trader.to_string(),
+                    crate::persist::PendingSend {
+                        signature: signature.to_string(),
+                        last_valid_block_height,
+                    },
+                )
+                .map_err(|e| anyhow::anyhow!("couldn't record the send before sending: {e:#}")),
+            None => Ok(()),
+        };
+        crate::landing::land_recorded(
+            &crate::landing::Rpc::new(self.rpc.url()),
+            &signer,
+            build,
+            &record,
+        )
+        .await
     }
 
     async fn settled(&self, signature: &str, last_valid: u64) -> anyhow::Result<bool> {
@@ -1140,7 +1187,7 @@ mod tests {
             .unwrap();
         let shadow = recorded_shadow()
             .with_rpc(fake_chain(chain.clone()).await)
-            .with_live(Some((config, Arc::new(privy))));
+            .with_live(Some((config, Arc::new(privy))), None);
 
         let armed = shadow.trader(trader).await.unwrap();
         assert!(!armed.conditional_orders);
@@ -1201,7 +1248,7 @@ mod tests {
             .unwrap();
         let shadow = recorded_shadow()
             .with_rpc(fake_chain(chain.clone()).await)
-            .with_live(Some((config, Arc::new(privy))));
+            .with_live(Some((config, Arc::new(privy))), None);
         let armed = shadow.trader(trader).await.unwrap();
         assert_eq!(armed.stops.get("SOL"), None);
         let ratchet = Tx::PlaceStop {
