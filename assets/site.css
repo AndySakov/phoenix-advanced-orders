@@ -92,6 +92,8 @@ p { margin: 0; }
 }
 .mark { display: flex; align-items: center; gap: 10px; text-decoration: none; font-weight: 800; letter-spacing: -0.01em; white-space: nowrap; }
 .mark svg { width: 28px; height: 28px; }
+.wordmark { display: flex; align-items: baseline; gap: 10px; font-size: 1.2rem; }
+.wordmark small { font-size: 0.8rem; font-weight: 600; color: var(--ink-2); letter-spacing: 0; }
 .mark rect { fill: var(--red); }
 .mark path { stroke: var(--on-red); stroke-width: 3; fill: none; }
 .frame nav { margin-left: auto; overflow-x: auto; scrollbar-width: none; }
@@ -395,6 +397,9 @@ caption { text-align: left; font-weight: 700; padding-bottom: 12px; font-size: 1
 .foot p { font-size: 0.88rem; color: var(--ink-2); max-width: 80ch; }
 
 /* Responsive */
+@media (max-width: 1280px) {
+  .wordmark small { display: none; }
+}
 @media (max-width: 1100px) {
   .board-grid { grid-template-columns: 1fr; }
   .side { display: grid; grid-template-columns: 1fr 1fr; }
@@ -436,7 +441,7 @@ caption { text-align: left; font-weight: 700; padding-bottom: 12px; font-size: 1
   .compare td.us { border-bottom: 1px solid rgb(127 127 127 / 0.35); }
 }
 @media (max-width: 520px) {
-  .mark span { font-size: 0.95rem; }
+  .wordmark small { display: none; }
   .frame { gap: 10px; }
   .frame > .plate { padding: 8px 12px; min-height: 40px; font-size: 0.86rem; }
   .frame > .plate span { display: none; }

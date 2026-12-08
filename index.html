@@ -3,9 +3,9 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Phoenix Advanced Orders</title>
-<meta name="description" content="Trailing stops and cross-market orders for Phoenix perps. Play the real 10-minute SOL/BTC tape and watch the stop ratchet. Every transaction simulated against mainnet; nothing is sent.">
-<meta property="og:title" content="Phoenix Advanced Orders">
+<title>Ratchet: advanced orders for Phoenix</title>
+<meta name="description" content="Ratchet: trailing stops and cross-market orders for Phoenix perps. Play the real 10-minute SOL/BTC tape and watch the stop ratchet. Every transaction simulated against mainnet; nothing is sent.">
+<meta property="og:title" content="Ratchet: advanced orders for Phoenix">
 <meta property="og:description" content="Trailing stops and cross-market orders for Phoenix perps, played on Phoenix's real SOL/BTC tape.">
 <meta property="og:image" content="media/posters/pitch.webp">
 <meta name="theme-color" content="#dbe2dc">
@@ -19,9 +19,9 @@
 <p class="banner"><span class="long">Built for the Solana Foundation Perps &amp; Prediction Markets hackathon. </span><span class="short">Hackathon build. </span>Every transaction is simulated against mainnet; nothing is sent.</p>
 
 <header class="frame">
-  <a class="mark" href="#top" aria-label="Phoenix Advanced Orders, top of page">
+  <a class="mark" href="#top" aria-label="Ratchet, advanced orders for Phoenix, top of page">
     <svg viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="6"/><path d="M6 24h6v-5h6v-5h8"/></svg>
-    <span>Phoenix Advanced Orders</span>
+    <span class="wordmark">Ratchet <small>Advanced orders for Phoenix</small></span>
   </a>
   <nav aria-label="Sections">
     <ul class="levers">
@@ -41,7 +41,7 @@
 <section class="hero" aria-labelledby="hero-title">
   <div class="hero-copy">
     <h1 id="hero-title">Phoenix has eight order types. Pro traders need more.</h1>
-    <p class="lede">Phoenix Advanced Orders adds trailing stops and cross-market orders. It ratchets Phoenix's own native stop behind the price, and lets BTC close your SOL. <span class="lede-more">Below is Phoenix's real <span class="nw">10-minute</span> SOL/BTC tape from 5 December 2026. </span>Press play.</p>
+    <p class="lede">Ratchet adds trailing stops and cross-market orders. It ratchets Phoenix's own native stop behind the price, and lets BTC close your SOL. <span class="lede-more">Below is Phoenix's real <span class="nw">10-minute</span> SOL/BTC tape from 5 December 2026. </span>Press play.</p>
   </div>
 
   <div class="board" id="board" aria-labelledby="board-title">
@@ -124,7 +124,7 @@
 <section class="pitch" id="pitch" aria-labelledby="pitch-title">
   <div class="pitch-copy">
     <h2 id="pitch-title">The three-minute version</h2>
-    <p>The gap, the two orders, who signs, the demo on a real trader's position, and the business model. In Temi's voice.</p>
+    <p>The gap, the two orders, who signs, the demo on a real trader's position, and the business model. In Temi's voice. The videos use the working name, Phoenix Advanced Orders.</p>
   </div>
   <figure class="screen">
     <video id="pitch-video" controls preload="none" playsinline poster="media/posters/pitch.webp" width="1920" height="1080">
@@ -154,14 +154,14 @@
     <table class="compare">
       <caption>Three ways to protect a SOL long</caption>
       <thead>
-        <tr><th scope="col"></th><th scope="col">Phoenix TP/SL</th><th scope="col">Watching the screen</th><th scope="col" class="us">Phoenix Advanced Orders</th></tr>
+        <tr><th scope="col"></th><th scope="col">Phoenix TP/SL</th><th scope="col">Watching the screen</th><th scope="col" class="us">Ratchet</th></tr>
       </thead>
       <tbody>
-        <tr><th scope="row">Stop follows the price up</th><td data-label="Phoenix TP/SL">No, a fixed trigger</td><td data-label="Watching the screen">If you're awake</td><td class="us" data-label="Phoenix Advanced Orders">Yes, ratchets the native stop</td></tr>
-        <tr><th scope="row">Acts on another market's price</th><td data-label="Phoenix TP/SL">No, its own market only</td><td data-label="Watching the screen">If you're watching both</td><td class="us" data-label="Phoenix Advanced Orders">Yes, fires once</td></tr>
-        <tr><th scope="row">If our engine stops</th><td data-label="Phoenix TP/SL">n/a</td><td data-label="Watching the screen">n/a</td><td class="us" data-label="Phoenix Advanced Orders">Last native stop stays live; Phoenix's keeper executes it</td></tr>
-        <tr><th scope="row">Can the signing key withdraw?</th><td data-label="Phoenix TP/SL">You sign</td><td data-label="Watching the screen">You sign</td><td class="us" data-label="Phoenix Advanced Orders">No: IncorrectAuthority, on five real traders</td></tr>
-        <tr><th scope="row">Cost</th><td data-label="Phoenix TP/SL">Phoenix's fee</td><td data-label="Watching the screen">Phoenix's fee</td><td class="us" data-label="Phoenix Advanced Orders">Phoenix's fee plus 5 bps builder fee</td></tr>
+        <tr><th scope="row">Stop follows the price up</th><td data-label="Phoenix TP/SL">No, a fixed trigger</td><td data-label="Watching the screen">If you're awake</td><td class="us" data-label="Ratchet">Yes, ratchets the native stop</td></tr>
+        <tr><th scope="row">Acts on another market's price</th><td data-label="Phoenix TP/SL">No, its own market only</td><td data-label="Watching the screen">If you're watching both</td><td class="us" data-label="Ratchet">Yes, fires once</td></tr>
+        <tr><th scope="row">If our engine stops</th><td data-label="Phoenix TP/SL">n/a</td><td data-label="Watching the screen">n/a</td><td class="us" data-label="Ratchet">Last native stop stays live; Phoenix's keeper executes it</td></tr>
+        <tr><th scope="row">Can the signing key withdraw?</th><td data-label="Phoenix TP/SL">You sign</td><td data-label="Watching the screen">You sign</td><td class="us" data-label="Ratchet">No: IncorrectAuthority, on five real traders</td></tr>
+        <tr><th scope="row">Cost</th><td data-label="Phoenix TP/SL">Phoenix's fee</td><td data-label="Watching the screen">Phoenix's fee</td><td class="us" data-label="Ratchet">Phoenix's fee plus 5 bps builder fee</td></tr>
       </tbody>
     </table>
   </div>
@@ -358,7 +358,7 @@ cargo run --release --bin shadow -- cross EZZecoTQipPxYw6Ub2dN2G74oa6pgkNAzYZK75
 </main>
 
 <footer class="foot">
-  <p>Phoenix Advanced Orders. Built by Temi for the Solana Foundation Perps &amp; Prediction Markets hackathon, December 2026. Shadow mode: simulated against mainnet, nothing sent. Phoenix and Solana are named for what this builds on; neither endorses it.</p>
+  <p>Ratchet, advanced orders for Phoenix. Built by Temi for the Solana Foundation Perps &amp; Prediction Markets hackathon, December 2026. Shadow mode: simulated against mainnet, nothing sent. Phoenix and Solana are named for what this builds on; neither endorses it.</p>
   <a class="plate plate-red" href="#pitch" data-play-pitch>Watch the pitch <span>3:16</span></a>
 </footer>
 
