@@ -457,6 +457,10 @@ pub trait Shadow {
     async fn execute(&self, who: &TraderInfo, tx: &Tx) -> SimResult {
         self.simulate(who, tx).await
     }
+    /// Whether [`Shadow::execute`] sends for `trader` for real.
+    fn is_live(&self, _trader: &Pubkey) -> bool {
+        false
+    }
     /// The finished landings of sends [`Shadow::execute`] started; `Some` once at most.
     fn landings(&self) -> Option<mpsc::UnboundedReceiver<Landing>> {
         None

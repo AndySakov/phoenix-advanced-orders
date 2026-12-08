@@ -46,6 +46,8 @@ pub(crate) struct Fake {
     pub executes: RefCell<u32>,
     /// What `execute` makes of a placement for a live trader; `None`: shadow mode.
     pub placed: Option<crate::live::Outcome>,
+    /// What `is_live` says for the trader.
+    pub live: bool,
     /// Sends held from an earlier run, and whether they have settled.
     pub restart: Restart,
 }
@@ -77,12 +79,17 @@ impl Fake {
             sending: false,
             executes: RefCell::default(),
             placed: None,
+            live: false,
             restart: Restart::default(),
         }
     }
 }
 
 impl Shadow for Fake {
+    fn is_live(&self, _: &Pubkey) -> bool {
+        self.live
+    }
+
     async fn hold(&self, trader: Pubkey, pending: &crate::persist::PendingSend) {
         self.restart.holds.lock().unwrap().push((
             trader,
