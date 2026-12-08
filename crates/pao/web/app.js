@@ -531,7 +531,7 @@ function traderView(traderAddr, sessionId) {
         if (sym === V.symbol) drawChart();
       }
       pushEvent("sim", e.ok
-        ? (e.fill ? `fill: ${fmt.num(e.fill.lots)} lots at ${fmt.price(e.fill.avg_price)}, builder fee ${fmt.usd6(e.fill.builder_fee_usdc)} USDC` : `stop now ${fmt.price(e.stop_after)}`)
+        ? (e.fill ? `fill: ${fmt.num(e.fill.lots)} lots at ${fmt.price(e.fill.avg_price)}, builder fee ${fmt.usd6(e.fill.builder_fee_usdc)} USDC` : e.stop_after != null ? `stop now ${fmt.price(e.stop_after)}` : "succeeded")
         : `failed: ${e.error}`);
       renderSims();
       if (e.fill) renderFees();
