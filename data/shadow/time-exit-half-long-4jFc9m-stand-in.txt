@@ -1,0 +1,10 @@
+builder: stand-in E32qxm1PAH47vF3adQZR387PcSLseEYvuE9nPEy59pfJ (someone else's, public key only)
+  its trader account can receive Flight fees
+trader 4jFc9mvciEyVPYmtRMkvt9x935i7K75uj55GwngHvMAF at slot 479063543: SOL Long 83 base lots
+time exit: close 50% reduce-only at 2026-12-08 16:43:47.401 UTC · client order id 0x9841cf1ab0c599ac7047855505a9b164
+now 2026-12-08 16:43:48.037 UTC: FIRED
+live mark 59.05 at slot 479063550
+CLOSE 41 of 83 lots, limit 58.4595, signed by position authority GQXd1bi9cQzBogjPxXGfc1PMWEDfEBmhwRCoTSDHeW1d (simulated, never sent)
+    sim at slot 479063552: ok, Some(183256) CU, 1 fill(s): [filled 41 lots for 24214600 quote lots], position after 42, builder fee 12103 quote lots from 4jFc9mvciEyVPYmtRMkvt9x935i7K75uj55GwngHvMAF to 8yg2JR7UxPgyjkLrT35pCAtvJ5HfwsBMVLUzbqdsAvoM
+position 42 at slot 479063552: Done { slot: 479063552 }
+second clock read at 2026-12-08 16:43:49.998 UTC: None (it fires once)

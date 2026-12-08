@@ -15,6 +15,10 @@
   50% + 25%, leaves 160), `scale-out-long-PFaQCg-ours.txt` (our builder isn't onboarded:
   `TraderCapabilityDenied` on every close).
 
+- Runtime: `OrderSpec::ScaleOut { levels: [{ price, pct }] }` and `runtime/scale_out.rs`
+  drive the engine from the runtime's marks and positions, a reduce-only `Tx::Close` per close,
+  giving up with `error` after 3 closes that don't take the level's lots.
+
 ## Decisions
 - Native take-profit legs fit (`shadow scale-out-native`, 2026-12-08). One Flight-wrapped
   transaction can place one `PlacePositionConditionalOrder` per level, each sized in base lots

@@ -70,18 +70,14 @@ p { margin: 0; }
 .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 .stack > * + * { margin-top: 10px; }
 
-/* Banner and frame */
-.banner {
-  border-bottom: 1px solid var(--line);
-  color: var(--muted); font-size: 0.78rem; padding: 7px var(--pad); text-align: center;
+/* Frame */
+.simflag, .mockflag, .stubflag {
+  display: inline-flex; align-items: center; gap: 6px; padding: 2px 8px; border-radius: 999px;
+  border: 1px solid var(--line-2); color: var(--muted);
+  font: 500 0.72rem/1.4 var(--sans); white-space: nowrap; cursor: help;
 }
-.banner strong { color: var(--text); font-weight: 600; }
-.banner strong::before { content: ""; display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: var(--green); margin-right: 7px; vertical-align: 1px; }
-.mockflag, .stubflag {
-  display: inline-block; margin-left: 10px; padding: 1px 7px; border-radius: 4px;
-  border: 1px dashed var(--muted); color: var(--text);
-  font: 500 0.72rem/1.4 var(--mono); letter-spacing: 0; vertical-align: middle;
-}
+.simflag::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--muted); }
+.mockflag, .stubflag { border-style: dashed; border-radius: 4px; font-family: var(--mono); color: var(--text); }
 .frame {
   position: sticky; top: 0; z-index: 20;
   display: flex; align-items: center; gap: 16px; flex-wrap: wrap;
@@ -263,7 +259,7 @@ summary:hover { color: var(--text); }
 /* Events */
 .events { list-style: none; margin: 0; padding: 0; max-height: 360px; overflow-y: auto; font-size: 0.8125rem; }
 .events li { display: flex; flex-wrap: wrap; gap: 2px 8px; align-items: baseline; padding: 7px 0; border-bottom: 1px solid var(--line); }
-.events:empty::before { content: "Steps, simulations and order changes appear here as they happen."; color: var(--muted); }
+.events:empty::before { content: "Steps, transactions and order changes appear here as they happen."; color: var(--muted); }
 .tag { font: 500 0.68rem/1.5 var(--mono); padding: 0 5px; border-radius: 3px; border: 1px solid var(--line-2); color: var(--muted); }
 .tag.t-step { color: var(--text); }
 .tag.t-order { color: var(--text); border-color: var(--muted); }
