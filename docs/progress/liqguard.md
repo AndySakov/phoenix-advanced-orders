@@ -26,5 +26,12 @@
   83 lots, ratio 25.70) a 25% trim simulated fine with the stand-in builder and Phoenix put the ratio
   at 34.39. With our builder the same trim fails `Trader(CapabilityDenied)` (not onboarded, known).
 
+- Runtime: both kinds run in `pao::runtime` (`runtime/health.rs`). The world reads Phoenix's margin
+  and funding through `Shadow::health` every 15 s (by mark arrival time) for traders with these
+  orders. After a simulated fill it takes Phoenix's margin from the close simulated with
+  `view_margin` after it (`Shadow::margin_after`), because the chain never sees the fill. A second
+  trim is reported, not simulated. Three failed simulations put an order in Error. Live runs:
+  `data/shadow/liqguard-runtime-*`.
+
 ## Next
-- Wire both kinds into the runtime once #31 lands (they are accepted by `POST /api/orders` and shown in the UI).
+- Visible in the app once #46 runs `POST /api/orders` on the runtime.

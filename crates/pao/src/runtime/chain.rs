@@ -12,7 +12,7 @@ use phoenix_rise::math::quantities::Ticks;
 use solana_pubkey::Pubkey;
 use tokio::sync::mpsc;
 
-use super::{FillLots, MarkSource, Shadow, SimResult, TraderInfo, Tx};
+use super::{FillLots, HealthRead, MarkSource, Shadow, SimResult, TraderInfo, Tx};
 use crate::executor::{
     Delegation, Executor, NativeStop, ReduceOnlyIoc, simulate_reading, unsigned_transaction,
 };
@@ -104,7 +104,12 @@ impl ChainShadow {
         })
     }
 
-    async fn close(&self, who: &TraderInfo, tx: &Tx) -> anyhow::Result<SimResult> {
+    /// The Flight-wrapped reduce-only IOC for `tx` and its limit price.
+    async fn close_ix(
+        &self,
+        who: &TraderInfo,
+        tx: &Tx,
+    ) -> anyhow::Result<(solana_instruction::Instruction, f64)> {
         let Tx::Close {
             symbol,
             side,
@@ -135,6 +140,14 @@ impl ChainShadow {
         let ix = self
             .executor
             .wrap(self.executor.reduce_only_ioc(d, &order).await?, d)?;
+        Ok((ix, limit_price))
+    }
+
+    async fn close(&self, who: &TraderInfo, tx: &Tx) -> anyhow::Result<SimResult> {
+        let Tx::Close { symbol, .. } = tx else {
+            unreachable!("close takes a Close");
+        };
+        let (ix, limit_price) = self.close_ix(who, tx).await?;
         let sim = simulate_reading(
             &self.rpc,
             &unsigned_transaction(&[ix], who.fee_payer),
@@ -233,6 +246,42 @@ impl Shadow for ChainShadow {
             error: Some(format!("couldn't simulate: {e}")),
             ..SimResult::default()
         })
+    }
+
+    async fn health(&self, trader: Pubkey, symbols: &[String]) -> anyhow::Result<HealthRead> {
+        let margin = crate::hawkeye::margin(&self.rpc, self.metadata, trader).await?;
+        let mut funding_micro_bps = BTreeMap::new();
+        for symbol in symbols {
+            let Some(m) = self.metadata.get_market(symbol) else {
+                continue;
+            };
+            let f = crate::hawkeye::funding(&self.rpc, self.metadata, trader, m.asset_id).await?;
+            funding_micro_bps.insert(symbol.clone(), f.projected_1h_rate_micro_bps);
+        }
+        Ok(HealthRead {
+            seq: 0,
+            slot: margin.slot,
+            at_ms: 0,
+            effective_collateral: margin.effective_collateral,
+            maintenance_margin: margin.maintenance_margin,
+            funding_micro_bps,
+            after_shadow_fill: false,
+        })
+    }
+
+    async fn margin_after(&self, who: &TraderInfo, tx: &Tx) -> Option<(i64, u64)> {
+        let (ix, _) = self.close_ix(who, tx).await.ok()?;
+        let sim = crate::hawkeye::simulate_then_margin(
+            &self.rpc,
+            self.metadata,
+            &[ix],
+            who.fee_payer,
+            who.trader,
+        )
+        .await
+        .ok()?;
+        sim.margin
+            .map(|m| (m.effective_collateral, m.maintenance_margin))
     }
 }
 

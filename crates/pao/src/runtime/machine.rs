@@ -18,6 +18,8 @@ pub(crate) struct Ctx<'a> {
     pub metadata: &'a PhoenixMetadata,
     pub marks: &'a BTreeMap<String, u64>,
     pub positions: &'a BTreeMap<String, i64>,
+    /// Phoenix's margin and funding for the trader, for kinds that act on them.
+    pub health: Option<&'a super::HealthRead>,
 }
 
 impl Ctx<'_> {
@@ -181,6 +183,26 @@ pub(crate) fn build(
                 ),
             }))
         }
+        OrderSpec::LiquidationBuffer {
+            min_margin_ratio,
+            trim_pct,
+        } => Ok(Box::new(super::health::BufferOrder::new(
+            symbol,
+            order_id,
+            *min_margin_ratio,
+            *trim_pct,
+        )?)),
+        OrderSpec::FundingGuard {
+            max_funding_bps_per_hour,
+            sustain_minutes,
+            close_pct,
+        } => Ok(Box::new(super::health::FundingOrder::new(
+            symbol,
+            order_id,
+            *max_funding_bps_per_hour,
+            *sustain_minutes,
+            *close_pct,
+        )?)),
         OrderSpec::Bracket { .. }
         | OrderSpec::TimeExit { .. }
         | OrderSpec::DrawdownGuard { .. } => {

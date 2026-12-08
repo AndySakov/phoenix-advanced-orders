@@ -8,7 +8,11 @@
 //! ```text
 //! pao liqguard buffer <trader> <SYMBOL> <min_margin_ratio> <trim_pct> [--reads N] [--every SECS]
 //! pao liqguard funding <trader> <SYMBOL> <max_bps_per_hour> <sustain_minutes> <close_pct> [--reads N] [--every SECS]
+//! pao liqguard runtime <trader> <SYMBOL> '<order spec JSON>' [--secs N]
 //! ```
+//!
+//! `runtime` arms the order in the app's runtime against mainnet and live marks, as
+//! `POST /api/orders` will, and prints every event it publishes for `--secs` (default 60).
 //!
 //! Flight transactions name our registered builder. Phoenix hasn't onboarded its trader
 //! account, so a fill that pays it fails with `Trader(CapabilityDenied)`. With
@@ -96,6 +100,12 @@ pub async fn run(mut args: Vec<String>) -> anyhow::Result<()> {
             },
         ))
     };
+    let secs: u64 = take("--secs")?.map_or(Ok(60), |v| v.parse())?;
+    if let ["runtime", trader, symbol, spec] =
+        args.iter().map(String::as_str).collect::<Vec<_>>()[..]
+    {
+        return runtime(trader, symbol, spec, builder, secs).await;
+    }
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["buffer", trader, symbol, ratio, trim] => {
             let (trader, m) = market(trader, symbol)?;
@@ -399,4 +409,77 @@ fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64)
+}
+
+async fn runtime(
+    trader: &str,
+    symbol: &str,
+    spec: &str,
+    builder: Pubkey,
+    secs: u64,
+) -> anyhow::Result<()> {
+    use pao::runtime::{Event, Filter, NewOrder, Runtime};
+    let spec = serde_json::from_str(spec)?;
+    let rt = Runtime::mainnet(builder)?;
+    let mut sub = rt.subscribe(Filter::Trader(trader.to_string()));
+    let id = rt
+        .add_order(NewOrder {
+            trader: trader.to_string(),
+            symbol: symbol.to_ascii_uppercase(),
+            spec,
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("refused: {e}"))?;
+    println!("armed {id}; printing events for {secs} s (marks: first of each 15 s)");
+    let until = tokio::time::Instant::now() + Duration::from_secs(secs);
+    let mut last_mark = 0u64;
+    loop {
+        let Ok(Some(e)) = tokio::time::timeout_at(until, sub.recv()).await else {
+            break;
+        };
+        match e {
+            Event::Mark {
+                symbol,
+                price,
+                slot,
+                ts,
+            } => {
+                if ts >= last_mark + 15_000 {
+                    last_mark = ts;
+                    println!("mark {symbol} {price} slot {slot}");
+                }
+            }
+            Event::Step {
+                order_id,
+                step,
+                detail,
+                slot,
+                ..
+            } => {
+                println!("{order_id} step {step} @{slot}: {detail}")
+            }
+            Event::Sim {
+                order_id,
+                ok,
+                error,
+                fill,
+                units,
+                ..
+            } => println!(
+                "{order_id} sim ok={ok} units={units:?} fill={} error={}",
+                fill.map_or("none".into(), |f| format!(
+                    "{} lots, {:.6} USDC, Phoenix fee {:.6}, builder fee {:.6}",
+                    f.lots, f.quote_usdc, f.phoenix_fee_usdc, f.builder_fee_usdc
+                )),
+                error.unwrap_or_else(|| "none".into())
+            ),
+            Event::Order { order } => {
+                println!(
+                    "{} order {:?}: {}",
+                    order.order_id, order.state, order.detail
+                )
+            }
+        }
+    }
+    Ok(())
 }
