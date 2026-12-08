@@ -94,23 +94,31 @@ pub struct FillLots {
     pub base_lots: u64,
     pub quote_lots: u64,
     pub phoenix_fee_quote_lots: u64,
-    /// What the trader's account sent to another trader account in the same transaction:
-    /// Flight's builder fee.
+    /// What the trader's account sent to the builder's trader account: Flight's builder fee.
     pub builder_fee_quote_lots: u64,
 }
 
 impl FillLots {
-    /// `trader_account`'s fills in `sim` summed, or `None` if the simulation failed or
-    /// nothing filled.
-    pub fn from_simulation(sim: &Simulation, trader_account: Pubkey) -> Option<Self> {
+    /// `trader_account`'s fills in `sim` summed, with what it paid `builder`, or `None` if
+    /// the simulation failed or nothing filled.
+    pub fn from_simulation(
+        sim: &Simulation,
+        trader_account: Pubkey,
+        builder: Pubkey,
+    ) -> Option<Self> {
         if sim.err.is_some() {
             return None;
         }
-        Self::from_events(&sim.events, trader_account)
+        Self::from_events(&sim.events, trader_account, builder)
     }
 
-    pub fn from_events(events: &[MarketEvent], trader_account: Pubkey) -> Option<Self> {
+    pub fn from_events(
+        events: &[MarketEvent],
+        trader_account: Pubkey,
+        builder: Pubkey,
+    ) -> Option<Self> {
         let me = trader_account.to_bytes();
+        let builder_account = pinned_trader_account(builder).to_bytes();
         let mut f = Self::default();
         for e in events {
             match e {
@@ -119,7 +127,9 @@ impl FillLots {
                     f.quote_lots += t.quote_lots_filled.as_inner();
                     f.phoenix_fee_quote_lots += t.fee_in_quote_lots.as_inner();
                 }
-                MarketEvent::TraderCollateralTransferred(t) if t.src_trader == me => {
+                MarketEvent::TraderCollateralTransferred(t)
+                    if t.src_trader == me && t.dst_trader == builder_account =>
+                {
                     f.builder_fee_quote_lots += t.amount.as_inner();
                 }
                 _ => {}
@@ -221,6 +231,8 @@ pub struct BuilderStatus {
     /// The builder's trader account allows deposits (`CAN_DEPOSIT`): Flight pays the builder
     /// fee into it, and Phoenix refuses the deposit without it.
     pub can_deposit: Option<bool>,
+    /// Why the trader account couldn't be read, if it exists but didn't parse.
+    pub trader_account_error: Option<String>,
     /// Registered, at our fee, and able to take the fee: a fill can pay this builder.
     pub onboarded: bool,
 }
@@ -237,7 +249,9 @@ impl BuilderStatus {
         let fee = builder_state
             .filter(|_| registered)
             .and_then(|(_, d)| fee_bps(d));
-        let can_deposit = trader_account.and_then(|d| crate::chain::can_receive_fees(d).ok());
+        let read = trader_account.map(crate::chain::can_receive_fees);
+        let can_deposit = read.as_ref().and_then(|r| r.as_ref().ok().copied());
+        let trader_account_error = read.and_then(|r| r.err().map(|e| e.to_string()));
         Self {
             builder: builder.to_string(),
             builder_state: pinned_builder_state(builder).to_string(),
@@ -246,6 +260,7 @@ impl BuilderStatus {
             trader_account: pinned_trader_account(builder).to_string(),
             trader_account_exists: trader_account.is_some(),
             can_deposit,
+            trader_account_error,
             onboarded: registered && fee == Some(FEE_BPS) && can_deposit == Some(true),
         }
     }
@@ -529,6 +544,9 @@ mod tests {
         );
         assert!(!not_flight.registered && !not_flight.onboarded);
         assert_eq!(not_flight.fee_bps, None);
+        let garbage = BuilderStatus::from_accounts(stand_in, Some((FLIGHT, &state)), Some(&[1, 2]));
+        assert_eq!(garbage.can_deposit, None);
+        assert!(garbage.trader_account_error.is_some() && !garbage.onboarded);
         let missing = BuilderStatus::from_accounts(stand_in, None, None);
         assert!(!missing.registered && !missing.trader_account_exists && !missing.onboarded);
         assert_eq!(missing.can_deposit, None);
@@ -576,14 +594,17 @@ mod tests {
     fn a_fill_sums_our_trades_and_our_transfers_only() {
         let me = Pubkey::new_from_array([1; 32]);
         let other = [2u8; 32];
+        let builder = crate::executor::stand_in_builder();
+        let builder_account = pinned_trader_account(builder).to_bytes();
         let events = [
             trade(me.to_bytes(), 1_000, 600_000_000, 189_000),
             trade(other, 5_000, 999, 9),
             trade(me.to_bytes(), 811, 442_411_600, 139_360),
-            transfer(me.to_bytes(), other, 521_041),
-            transfer(other, me.to_bytes(), 7),
+            transfer(me.to_bytes(), builder_account, 521_041),
+            transfer(me.to_bytes(), other, 1_000),
+            transfer(other, builder_account, 7),
         ];
-        let f = FillLots::from_events(&events, me).unwrap();
+        let f = FillLots::from_events(&events, me, builder).unwrap();
         assert_eq!(
             f,
             FillLots {
@@ -597,7 +618,7 @@ mod tests {
             builder_fee_quote_lots(f.quote_lots, f.phoenix_fee_quote_lots),
             f.builder_fee_quote_lots
         );
-        assert_eq!(FillLots::from_events(&events[1..2], me), None);
+        assert_eq!(FillLots::from_events(&events[1..2], me, builder), None);
 
         let meta = crate::executor::metadata_from_json(
             &std::fs::read(concat!(
