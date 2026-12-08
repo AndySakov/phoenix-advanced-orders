@@ -17,7 +17,7 @@ Until `pao app` serves the UI: `python3 -m http.server 8411 --bind 127.0.0.1 -d 
 - Wordmark top left reads "Ratchet, Advanced orders for Phoenix"; the tab has a red staircase favicon.
 - Open `/?mock=1&api=https://example.com`: the footer says the `?api` was ignored. (failure case)
 
-## [guard] drawdown guard
+## [guard] Ratchet drawdown guard
 
 Not in the app yet (needs the app server's `/api/orders`). From the repo root:
 

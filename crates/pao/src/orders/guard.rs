@@ -5,8 +5,10 @@
 //! Unrealized PnL per position is Phoenix's own formula, `base_lots * mark + virtual_quote_lots`
 //! in quote lots (`phoenix_rise::math::trader_position::calculate_unrealized_pnl`), where the
 //! trader account's `virtual_quote_lot_position` carries the entry cost. A position read
-//! without it (a source that doesn't carry it) is priced from the first mark seen after it
-//! was read, the arming snapshot, and [`GuardView`] says which basis each position used.
+//! without it (a source that doesn't carry it) is priced from the arming snapshot: the mark
+//! the guard holds for that market when the position is first read, or the first mark after
+//! if it holds none. The snapshot stays while the market has a position, so lots added or
+//! flipped later are priced from it too. [`GuardView`] says which basis each position used.
 //! Funding isn't counted.
 //!
 //! After the guard trips, each position is closed from a fresh read, one close in flight per
@@ -43,7 +45,7 @@ pub struct Position {
 pub enum Basis {
     /// The entry cost in the trader account (`virtual_quote_lot_position`).
     Entry,
-    /// The first mark seen after the position was read.
+    /// The mark held when the position was first read (or the first mark after).
     ArmingSnapshot,
 }
 
@@ -414,10 +416,12 @@ mod tests {
     }
 
     #[test]
-    fn pnl_matches_phoenix_api_for_a_real_trader() {
+    fn the_formula_and_account_fields_match_phoenix_api_for_a_real_trader() {
         // Phoenix's /v1/view/trader/jEvUqWNyqSvCMP1Tj6EEDwUurwdur2Vti4GkqBP155j on 2026-12-08:
         // SOL positionSize 26326 lots, virtualQuotePosition -29429208500, positionValue
         // 15558666000 (a mark of 591,000 quote lots per base lot), unrealizedPnl -13870542500.
+        // The mark is taken from the API, so this checks the formula and the account fields,
+        // not our price-to-quote-lots conversion.
         let mut g = guard(u64::MAX);
         g.on_positions(
             1,
