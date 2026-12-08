@@ -136,7 +136,9 @@ pub(crate) fn build(
                 .ok_or_else(|| format!("unknown market {ref_symbol}"))?
                 .asset_id;
             let action = match *action {
-                CrossAction::Close { close_pct } => Action::Close { percent: close_pct },
+                CrossAction::Close { close_pct } => Action::Close {
+                    percent: whole_pct(close_pct)?,
+                },
                 CrossAction::Stop { stop_price } => Action::Stop {
                     trigger: metadata
                         .get_market_calculator(symbol)
@@ -208,6 +210,17 @@ pub(crate) fn build(
         OrderSpec::DrawdownGuard { .. } => {
             Err(format!("{} orders aren't in the runtime yet", spec.kind()))
         }
+    }
+}
+
+/// A percentage the state machines can take: a whole number from 1 to 100.
+pub(crate) fn whole_pct(p: f64) -> Result<u8, String> {
+    if p.fract() == 0.0 && (1.0..=100.0).contains(&p) {
+        Ok(p as u8)
+    } else {
+        Err(format!(
+            "close_pct must be a whole number from 1 to 100, got {p}"
+        ))
     }
 }
 
@@ -583,7 +596,7 @@ impl Machine for CrossMachine {
                 } else {
                     self.state = OrderState::Error;
                     self.detail = format!(
-                        "the stop placement failed in simulation: {}",
+                        "the stop placement failed: {}",
                         sim.error.as_deref().unwrap_or("unknown error")
                     );
                     vec![step("error", self.detail.clone())]
