@@ -69,7 +69,7 @@ pub enum OrderSpec {
     TimeExit {
         at_unix_ms: i64,
         #[serde(default = "default_close_pct")]
-        close_pct: u8,
+        close_pct: f64,
     },
     DrawdownGuard {
         max_loss_usdc: f64,
@@ -95,8 +95,8 @@ fn default_min_interval() -> u64 {
 fn default_backstop() -> u64 {
     crate::trailing::DEFAULT_BACKSTOP_SLOTS
 }
-fn default_close_pct() -> u8 {
-    100
+fn default_close_pct() -> f64 {
+    100.0
 }
 
 impl OrderSpec {
@@ -122,7 +122,7 @@ pub enum Direction {
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum CrossAction {
-    Close { close_pct: u8 },
+    Close { close_pct: f64 },
     Stop { stop_price: f64 },
 }
 
@@ -236,20 +236,40 @@ impl Filter {
 pub struct Subscription {
     rx: broadcast::Receiver<Published>,
     filter: Filter,
+    ended: bool,
 }
 
 impl Subscription {
     /// The next matching event; `None` once the runtime is gone. A subscriber that falls
     /// behind skips what it missed.
+    /// A demo session's subscription ends after its `end` step.
     pub async fn recv(&mut self) -> Option<Event> {
+        if self.ended {
+            return None;
+        }
         loop {
             match self.rx.recv().await {
-                Ok(p) if self.filter.matches(&p) => return Some(p.event),
+                Ok(p) if self.filter.matches(&p) => {
+                    self.ended = p.session.is_some() && is_demo_end(&p.event);
+                    return Some(p.event);
+                }
                 Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => continue,
                 Err(broadcast::error::RecvError::Closed) => return None,
             }
         }
     }
+}
+
+fn is_demo_end(e: &Event) -> bool {
+    matches!(e, Event::Step { kind, step, .. } if kind == "demo" && step == "end")
+}
+
+/// A demo that has started: subscribe to `session_id`; `ended` resolves when the replay is
+/// over (its last event is a `step` of kind `demo`, step `end`).
+#[derive(Debug)]
+pub struct DemoStarted {
+    pub session_id: String,
+    pub ended: oneshot::Receiver<()>,
 }
 
 /// What the runtime needs from a trader account: who signs, who pays, positions by symbol
@@ -284,12 +304,20 @@ pub enum Tx {
         mark: u64,
         client_order_id: u128,
     },
+    /// Native take-profit legs, one per (trigger ticks, base lots), in one transaction.
+    PlaceTakeProfits {
+        symbol: String,
+        side: PositionSide,
+        legs: Vec<(u64, u64)>,
+    },
 }
 
 impl Tx {
     pub fn symbol(&self) -> &str {
         match self {
-            Tx::PlaceStop { symbol, .. } | Tx::Close { symbol, .. } => symbol,
+            Tx::PlaceStop { symbol, .. }
+            | Tx::Close { symbol, .. }
+            | Tx::PlaceTakeProfits { symbol, .. } => symbol,
         }
     }
 }
@@ -343,7 +371,12 @@ pub struct DemoConfig {
 enum Cmd {
     Add(NewOrder, oneshot::Sender<Result<String, String>>),
     Cancel(String, oneshot::Sender<Result<(), String>>),
-    Demo(Option<String>, f64, oneshot::Sender<Result<String, String>>),
+    Demo(
+        Option<String>,
+        f64,
+        oneshot::Sender<Result<DemoStarted, String>>,
+    ),
+    Watch(Pubkey),
 }
 
 type Views = Arc<Mutex<BTreeMap<String, OrderView>>>;
@@ -438,6 +471,7 @@ impl Runtime {
         rx.await.map_err(|_| stopped())?
     }
 
+    /// Cancels a live order. Cancelling one that is already finished changes nothing.
     pub async fn cancel_order(&self, order_id: &str) -> Result<(), String> {
         let (reply, rx) = oneshot::channel();
         self.send(Cmd::Cancel(order_id.to_string(), reply))?;
@@ -460,13 +494,31 @@ impl Runtime {
         Subscription {
             rx: self.events.subscribe(),
             filter,
+            ended: false,
         }
+    }
+
+    /// Every event the runtime publishes, live and demo, with who it is about. For consumers
+    /// that need the trader or session, such as the fees ledger.
+    pub fn published(&self) -> broadcast::Receiver<Published> {
+        self.events.subscribe()
+    }
+
+    /// Streams live marks of every market `trader` has a position in, read from chain in the
+    /// background (a trader stream calls this so positions show live marks before any order
+    /// is armed). Errors are logged, not returned.
+    pub fn watch_trader(&self, trader: Pubkey) {
+        let _ = self.send(Cmd::Watch(trader));
     }
 
     /// Replays the demo recording against `trader` (the default demo trader if `None`) with
     /// a trailing stop and a cross-market order, `speed` times faster than recorded. Returns
     /// the session id to subscribe to; the first mark comes [`DEMO_LEAD_MS`] later.
-    pub async fn start_demo(&self, trader: Option<String>, speed: f64) -> Result<String, String> {
+    pub async fn start_demo(
+        &self,
+        trader: Option<String>,
+        speed: f64,
+    ) -> Result<DemoStarted, String> {
         let (reply, rx) = oneshot::channel();
         self.send(Cmd::Demo(trader, speed, reply))?;
         rx.await.map_err(|_| stopped())?
@@ -495,5 +547,7 @@ pub fn recorded_marks(file: &[u8]) -> anyhow::Result<Vec<(u64, MarkTick)>> {
         .collect())
 }
 
+#[cfg(test)]
+pub(crate) mod testing;
 #[cfg(test)]
 mod tests;

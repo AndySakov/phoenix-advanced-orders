@@ -15,7 +15,6 @@ use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderValue, Method, StatusCode, header};
@@ -27,12 +26,10 @@ use futures::Stream;
 use serde::Deserialize;
 use serde_json::json;
 use solana_pubkey::Pubkey;
-use tokio::sync::broadcast;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::services::ServeDir;
 
-use crate::mark::MarkTick;
 use types::*;
 
 pub const DEFAULT_PORT: u16 = 8400;
@@ -43,9 +40,7 @@ const MAX_DEMOS: usize = 4;
 const MAX_DEMOS_PER_CLIENT: usize = 1;
 const MAX_STREAMS: usize = 200;
 const MAX_STREAMS_PER_CLIENT: usize = 8;
-const MAX_ORDERS: usize = 2_000;
 const MAX_LIVE_ORDERS_PER_CLIENT: usize = 20;
-const TAPE: &str = "data/marks/sol-btc-fresh-600s.det";
 
 pub struct Config {
     pub bind: std::net::IpAddr,
@@ -66,24 +61,16 @@ impl Default for Config {
     }
 }
 
-/// Which events a stream subscriber sees.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Topic {
-    Trader(String),
-    Session(String),
-}
-
 #[derive(Clone)]
 pub struct AppState {
     inner: Arc<Mutex<Inner>>,
-    events: broadcast::Sender<(Topic, Event)>,
-    /// The recorded tape's new marks (repeats dropped), with arrival ms, for the replay demo.
-    tape: Arc<Vec<(u64, MarkTick)>>,
+    runtime: crate::runtime::Runtime,
     app_key: String,
     access: Arc<Access>,
     limiter: Arc<limit::Limiter>,
     demos: Arc<limit::Slots>,
     streams: Arc<limit::Slots>,
+    ledger: Arc<Mutex<crate::fees::Ledger>>,
     builder: Arc<crate::fees::StatusCache>,
     taker_fees: Arc<BTreeMap<String, f64>>,
 }
@@ -142,39 +129,29 @@ pub fn public_host(s: &str) -> anyhow::Result<String> {
 
 #[derive(Default)]
 struct Inner {
-    orders: BTreeMap<String, OrderView>,
     /// Who placed each order, for the per-client cap.
     placed_by: BTreeMap<String, String>,
-    next_id: u64,
-    next_session: u64,
-    ledger: crate::fees::Ledger,
 }
 
 impl AppState {
-    pub fn new(tape: Vec<(u64, MarkTick)>, app_key: Pubkey, access: Access) -> Self {
-        // The feed repeats each market's last mark about every 50 ms: keep only new ones.
-        let mut seen: BTreeMap<String, (u64, u32)> = BTreeMap::new();
-        let tape = tape
-            .into_iter()
-            .filter(|(_, t)| {
-                seen.insert(t.symbol.clone(), (t.slot, t.slot_index))
-                    != Some((t.slot, t.slot_index))
-            })
-            .collect();
+    /// `runtime` holds and runs the orders and demos.
+    pub fn new(app_key: Pubkey, access: Access, runtime: crate::runtime::Runtime) -> Self {
+        let ledger = Arc::new(Mutex::new(crate::fees::Ledger::default()));
+        tokio::spawn(record_fills(runtime.published(), ledger.clone()));
         Self {
             inner: Arc::default(),
-            events: broadcast::channel(1024).0,
-            tape: Arc::new(tape),
-            app_key: app_key.to_string(),
-            access: Arc::new(access),
-            limiter: Arc::default(),
-            demos: limit::Slots::new(MAX_DEMOS_PER_CLIENT, MAX_DEMOS),
-            streams: limit::Slots::new(MAX_STREAMS_PER_CLIENT, MAX_STREAMS),
+            ledger,
             builder: Arc::new(crate::fees::StatusCache::new(
                 None,
                 crate::executor::our_builder(),
             )),
             taker_fees: Arc::default(),
+            runtime,
+            app_key: app_key.to_string(),
+            access: Arc::new(access),
+            limiter: Arc::default(),
+            demos: limit::Slots::new(MAX_DEMOS_PER_CLIENT, MAX_DEMOS),
+            streams: limit::Slots::new(MAX_STREAMS_PER_CLIENT, MAX_STREAMS),
         }
     }
 
@@ -192,56 +169,6 @@ impl AppState {
         self.taker_fees = Arc::new(crate::fees::taker_fee_rates(snapshot)?);
         Ok(self)
     }
-
-    fn publish(&self, topic: Topic, event: Event) {
-        if let Event::Sim {
-            order_id,
-            fill: Some(fill),
-            ..
-        } = &event
-        {
-            let mut inner = self.inner.lock().expect("lock");
-            let symbol = inner
-                .orders
-                .get(order_id)
-                .map(|o| o.symbol.clone())
-                .unwrap_or_default();
-            let (trader, session) = match (inner.orders.get(order_id), &topic) {
-                (Some(o), _) => (o.trader.clone(), None),
-                (None, Topic::Trader(t)) => (t.clone(), None),
-                (None, Topic::Session(s)) => (String::new(), Some(s.clone())),
-            };
-            inner.ledger.record(crate::fees::LedgerEntry {
-                order_id: order_id.clone(),
-                trader,
-                session,
-                symbol,
-                ts_ms: now_ms(),
-                fill: crate::fees::Fill {
-                    lots: fill.lots,
-                    avg_price: fill.avg_price,
-                    quote_usdc: fill.quote_usdc,
-                    phoenix_fee_usdc: fill.phoenix_fee_usdc,
-                    builder_fee_usdc: fill.builder_fee_usdc,
-                },
-            });
-        }
-        let _ = self.events.send((topic, event));
-    }
-}
-
-/// The marks in a det recording, with the ms each arrived.
-pub fn tape_marks(file: &[u8]) -> anyhow::Result<Vec<(u64, MarkTick)>> {
-    use det::Recordable as _;
-    Ok(det::file::decode_log_file(file)?
-        .into_iter()
-        .filter(|r| r.source == det::Source::Event)
-        .filter_map(|r| {
-            let (&live, bytes) = r.payload.split_first()?;
-            let tick = (live == 1).then(|| MarkTick::decode(bytes)).flatten()?;
-            Some((r.arrived.unix_nanos / 1_000_000, tick))
-        })
-        .collect())
 }
 
 pub fn router(state: AppState, web_dir: &std::path::Path) -> Router {
@@ -258,7 +185,10 @@ pub fn router(state: AppState, web_dir: &std::path::Path) -> Router {
         .route("/api/demo", post(demo))
         .route("/api/stream", get(stream))
         .route("/api/fees", get(fees))
-        .merge(alerts::router(&state.events, alerts::Policy::from_env()))
+        .merge(alerts::router(
+            state.runtime.published(),
+            alerts::Policy::from_env(),
+        ))
         .layer(RequestBodyLimitLayer::new(MAX_BODY))
         .layer(cors(state.access.clone()));
     let app = if web_dir.join("index.html").is_file() {
@@ -377,10 +307,10 @@ pub async fn run_cli(mut args: Vec<String>) -> anyhow::Result<()> {
 }
 
 pub async fn serve(config: Config) -> anyhow::Result<()> {
-    let tape = tape_marks(&std::fs::read(TAPE)?)?;
     let app_key = crate::delegate::delegate_pubkey(std::path::Path::new("keys"))?;
     let access = Access::new(config.bind, config.port, &config.public_hosts);
-    let state = AppState::new(tape, app_key, access).with_fees(
+    let runtime = crate::runtime::Runtime::mainnet(crate::executor::our_builder())?;
+    let state = AppState::new(app_key, access, runtime).with_fees(
         crate::rpc::SolanaRpc::from_env(),
         &std::fs::read("data/exchange/snapshot.json")?,
     )?;
@@ -423,12 +353,6 @@ fn bad(msg: impl Into<String>) -> ApiError {
 fn pubkey(s: &str, what: &str) -> Result<Pubkey, ApiError> {
     s.parse()
         .map_err(|_| bad(format!("{what} is not a Solana address: {s}")))
-}
-
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64)
 }
 
 async fn no_ui() -> Html<&'static str> {
@@ -582,62 +506,46 @@ fn rpc_failed(e: anyhow::Error) -> ApiError {
 async fn create_order(
     State(state): State<AppState>,
     Extension(client): Extension<limit::Client>,
-    Json(req): Json<NewOrder>,
+    Json(mut req): Json<NewOrder>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let trader = pubkey(&req.trader, "trader")?.to_string();
-    req.spec.validate().map_err(bad)?;
-    let symbol = req.symbol.trim().to_ascii_uppercase();
-    if symbol.is_empty() {
+    req.trader = pubkey(&req.trader, "trader")?.to_string();
+    validate(&req.spec).map_err(bad)?;
+    req.symbol = req.symbol.trim().to_ascii_uppercase();
+    if req.symbol.is_empty() {
         return Err(bad("symbol is empty"));
     }
-    let order = {
-        let mut inner = state.inner.lock().expect("unpoisoned");
-        let live = |o: &OrderView| matches!(o.state, OrderState::Armed | OrderState::Fired);
-        let mine = inner
-            .placed_by
+    let live = |o: &OrderView| matches!(o.state, OrderState::Armed | OrderState::Fired);
+    let mine = {
+        let inner = state.inner.lock().expect("unpoisoned");
+        state
+            .runtime
+            .list_orders(None)
             .iter()
-            .filter(|(id, c)| **c == client.0 && inner.orders.get(*id).is_some_and(live))
-            .count();
-        if mine >= MAX_LIVE_ORDERS_PER_CLIENT {
-            return Err(ApiError(
-                StatusCode::TOO_MANY_REQUESTS,
-                format!(
-                    "you have {MAX_LIVE_ORDERS_PER_CLIENT} live orders: cancel one to arm another"
-                ),
-            ));
-        }
-        if inner.orders.len() >= MAX_ORDERS {
-            // Forget the oldest finished order to make room; refuse if every one is live.
-            let oldest = inner
-                .orders
-                .values()
-                .filter(|o| !live(o))
-                .min_by_key(|o| o.created_ms)
-                .map(|o| o.order_id.clone())
-                .ok_or_else(|| {
-                    ApiError(StatusCode::SERVICE_UNAVAILABLE, "order book is full".into())
-                })?;
-            inner.orders.remove(&oldest);
-            inner.placed_by.remove(&oldest);
-        }
-        inner.next_id += 1;
-        let order = OrderView {
-            order_id: format!("o{}", inner.next_id),
-            trader: trader.clone(),
-            symbol,
-            spec: req.spec,
-            state: OrderState::Armed,
-            detail: "stub: recorded, not running yet (the runtime isn't wired in)".into(),
-            created_ms: now_ms(),
-        };
-        inner.orders.insert(order.order_id.clone(), order.clone());
-        inner
-            .placed_by
-            .insert(order.order_id.clone(), client.0.clone());
-        order
+            .filter(|o| live(o) && inner.placed_by.get(&o.order_id) == Some(&client.0))
+            .count()
     };
-    let id = order.order_id.clone();
-    state.publish(Topic::Trader(trader), Event::Order { order });
+    if mine >= MAX_LIVE_ORDERS_PER_CLIENT {
+        return Err(ApiError(
+            StatusCode::TOO_MANY_REQUESTS,
+            format!("you have {MAX_LIVE_ORDERS_PER_CLIENT} live orders: cancel one to arm another"),
+        ));
+    }
+    // The runtime reads the trader account: a refusal (no such account, no position on the
+    // symbol, a kind it doesn't run yet) is about this order, not the request's shape.
+    let id = state
+        .runtime
+        .add_order(req)
+        .await
+        .map_err(|e| ApiError(StatusCode::UNPROCESSABLE_ENTITY, e))?;
+    let known: std::collections::BTreeSet<String> = state
+        .runtime
+        .list_orders(None)
+        .into_iter()
+        .map(|o| o.order_id)
+        .collect();
+    let mut inner = state.inner.lock().expect("unpoisoned");
+    inner.placed_by.retain(|id, _| known.contains(id));
+    inner.placed_by.insert(id.clone(), client.0.clone());
     Ok(Json(json!({ "order_id": id })))
 }
 
@@ -650,15 +558,7 @@ async fn list_orders(
     State(state): State<AppState>,
     Query(q): Query<TraderQuery>,
 ) -> Json<Vec<OrderView>> {
-    let inner = state.inner.lock().expect("unpoisoned");
-    Json(
-        inner
-            .orders
-            .values()
-            .filter(|o| q.trader.as_ref().is_none_or(|t| &o.trader == t))
-            .cloned()
-            .collect(),
-    )
+    Json(state.runtime.list_orders(q.trader.as_deref()))
 }
 
 async fn cancel_order(
@@ -666,33 +566,33 @@ async fn cancel_order(
     Extension(client): Extension<limit::Client>,
     Path(id): Path<String>,
 ) -> Result<Json<OrderView>, ApiError> {
-    let order = {
-        let mut inner = state.inner.lock().expect("unpoisoned");
-        // Only whoever placed an order may cancel it (until wallet sign-in exists, "whoever"
-        // is the client: the visitor's IP behind the tunnel).
-        if inner.placed_by.get(&id).is_some_and(|c| *c != client.0) {
-            return Err(ApiError(
-                StatusCode::FORBIDDEN,
-                format!("order {id} was placed by someone else"),
-            ));
-        }
-        let o = inner
-            .orders
-            .get_mut(&id)
-            .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("no order {id}")))?;
-        if o.state == OrderState::Armed || o.state == OrderState::Fired {
-            o.state = OrderState::Cancelled;
-            o.detail = "cancelled".into();
-        }
-        o.clone()
-    };
-    state.publish(
-        Topic::Trader(order.trader.clone()),
-        Event::Order {
-            order: order.clone(),
-        },
-    );
-    Ok(Json(order))
+    // Only whoever placed an order may cancel it (until wallet sign-in exists, "whoever"
+    // is the client: the visitor's IP behind the tunnel).
+    if state
+        .inner
+        .lock()
+        .expect("unpoisoned")
+        .placed_by
+        .get(&id)
+        .is_some_and(|c| *c != client.0)
+    {
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            format!("order {id} was placed by someone else"),
+        ));
+    }
+    state
+        .runtime
+        .cancel_order(&id)
+        .await
+        .map_err(|e| ApiError(StatusCode::NOT_FOUND, e))?;
+    state
+        .runtime
+        .list_orders(None)
+        .into_iter()
+        .find(|o| o.order_id == id)
+        .map(Json)
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("no order {id}")))
 }
 
 async fn demo(
@@ -720,17 +620,17 @@ async fn demo(
             },
         )
     })?;
-    let session_id = {
-        let mut inner = state.inner.lock().expect("unpoisoned");
-        inner.next_session += 1;
-        format!("s{}", inner.next_session)
-    };
-    let (s, id) = (state.clone(), session_id.clone());
+    let started = state
+        .runtime
+        .start_demo(req.trader, speed)
+        .await
+        .map_err(|e| ApiError(StatusCode::UNPROCESSABLE_ENTITY, e))?;
+    let ended = started.ended;
     tokio::spawn(async move {
-        stub::replay_marks(s, id, speed).await;
+        let _ = ended.await;
         drop(slot);
     });
-    Ok(Json(json!({ "session_id": session_id })))
+    Ok(Json(json!({ "session_id": started.session_id })))
 }
 
 #[derive(Deserialize)]
@@ -744,9 +644,9 @@ async fn stream(
     Extension(client): Extension<limit::Client>,
     Query(q): Query<StreamQuery>,
 ) -> Result<Sse<impl Stream<Item = Result<SseEvent, Infallible>>>, ApiError> {
-    let topic = match (q.trader, q.session) {
-        (Some(t), None) => Topic::Trader(pubkey(&t, "trader")?.to_string()),
-        (None, Some(s)) => Topic::Session(s),
+    let filter = match (q.trader, q.session) {
+        (Some(t), None) => crate::runtime::Filter::Trader(pubkey(&t, "trader")?.to_string()),
+        (None, Some(s)) => crate::runtime::Filter::Session(s),
         _ => return Err(bad("give one of trader= or session=")),
     };
     let slot = state.streams.take(&client).map_err(|r| match r {
@@ -759,35 +659,69 @@ async fn stream(
             format!("{MAX_STREAMS} streams are open: try again shortly"),
         ),
     })?;
-    let rx = state.events.subscribe();
-    let ticker = matches!(topic, Topic::Trader(_)).then(|| {
-        let mut i = tokio::time::interval(Duration::from_secs(1));
-        i.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        i
+    if let crate::runtime::Filter::Trader(t) = &filter {
+        state
+            .runtime
+            .watch_trader(t.parse().expect("checked above"));
+    }
+    let sub = state.runtime.subscribe(filter);
+    let s = futures::stream::unfold((sub, slot), |(mut sub, slot)| async move {
+        let e = sub.recv().await?;
+        let sse = SseEvent::default().data(serde_json::to_string(&e).expect("json"));
+        Some((Ok(sse), (sub, slot)))
     });
-    let s = futures::stream::unfold(
-        (rx, ticker, 0usize, state, topic, slot),
-        |(mut rx, mut ticker, mut n, state, topic, slot)| async move {
-            loop {
-                let next = tokio::select! {
-                    r = rx.recv() => match r {
-                        Ok((t, e)) if t == topic => Some(e),
-                        Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => None,
-                        Err(broadcast::error::RecvError::Closed) => return None,
-                    },
-                    _ = async { ticker.as_mut().expect("some").tick().await }, if ticker.is_some() => {
-                        n += 1;
-                        stub::tape_mark(&state.tape, n)
-                    }
-                };
-                if let Some(e) = next {
-                    let sse = SseEvent::default().data(serde_json::to_string(&e).expect("json"));
-                    return Some((Ok(sse), (rx, ticker, n, state, topic, slot)));
-                }
-            }
-        },
-    );
     Ok(Sse::new(s).keep_alive(KeepAlive::default()))
+}
+
+/// Records every simulated fill the runtime publishes, live and demo, into `ledger`.
+async fn record_fills(
+    mut published: tokio::sync::broadcast::Receiver<crate::runtime::Published>,
+    ledger: Arc<Mutex<crate::fees::Ledger>>,
+) {
+    use tokio::sync::broadcast::error::RecvError;
+    let mut symbols = BTreeMap::new();
+    loop {
+        match published.recv().await {
+            Ok(p) => record_fill(&mut ledger.lock().expect("lock"), &mut symbols, p),
+            Err(RecvError::Lagged(_)) => {}
+            Err(RecvError::Closed) => return,
+        }
+    }
+}
+
+/// One published event: an order's symbol is remembered from its `order` events, and a
+/// `sim` with a fill becomes a ledger entry, marked with its demo session if it has one.
+fn record_fill(
+    ledger: &mut crate::fees::Ledger,
+    symbols: &mut BTreeMap<String, String>,
+    p: crate::runtime::Published,
+) {
+    match p.event {
+        Event::Order { order } => {
+            symbols.insert(order.order_id, order.symbol);
+        }
+        Event::Sim {
+            order_id,
+            fill: Some(f),
+            ..
+        } => ledger.record(crate::fees::LedgerEntry {
+            symbol: symbols.get(&order_id).cloned().unwrap_or_default(),
+            trader: p.trader.unwrap_or_default(),
+            session: p.session,
+            order_id,
+            ts_ms: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
+            fill: crate::fees::Fill {
+                lots: f.lots,
+                avg_price: f.avg_price,
+                quote_usdc: f.quote_usdc,
+                phoenix_fee_usdc: f.phoenix_fee_usdc,
+                builder_fee_usdc: f.builder_fee_usdc,
+            },
+        }),
+        _ => {}
+    }
 }
 
 #[derive(Deserialize)]
@@ -814,9 +748,11 @@ async fn fees(
         }
     };
     let status = state.builder.get().await;
-    let inner = state.inner.lock().expect("lock");
-    let mut view =
-        crate::fees::FeesView::new(crate::executor::our_builder(), status, &inner.ledger);
+    let mut view = crate::fees::FeesView::new(
+        crate::executor::our_builder(),
+        status,
+        &state.ledger.lock().expect("lock"),
+    );
     view.estimate = estimate;
     Ok(Json(view))
 }

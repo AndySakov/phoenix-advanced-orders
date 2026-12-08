@@ -5,31 +5,17 @@ use tower::ServiceExt as _;
 
 use super::*;
 
-const TRADER: &str = "EqnDH7VgPmY4bbtgUkCirb4cy3DzfuX41W5r3dBdTurU";
+/// The fake runtime's trader: a SOL long (`runtime::testing`).
+const TRADER: &str = crate::runtime::DEMO_TRADER;
 const PUBLIC: &str = "ratchet-app.teminife.com";
 const APP_KEY: &str = "FcweyJuwZBfkPfvvwu7gGi2LzvebgJZKvCAKnDEWaUA8";
 
-fn tick(symbol: &str, slot: u64, price: f64) -> MarkTick {
-    MarkTick {
-        symbol: symbol.into(),
-        slot,
-        slot_index: 0,
-        mark_price: price,
-    }
-}
-
 fn app() -> Router {
-    let tape = vec![
-        (1_000, tick("SOL", 10, 61.87)),
-        (1_050, tick("SOL", 10, 61.87)),
-        (1_100, tick("BTC", 10, 46_179.0)),
-        (1_400, tick("SOL", 11, 61.80)),
-    ];
     router(
         AppState::new(
-            tape,
             APP_KEY.parse().unwrap(),
             Access::new([127, 0, 0, 1].into(), 8400, &[PUBLIC.into()]),
+            crate::runtime::testing::spawn_runtime().0,
         ),
         std::path::Path::new("/nonexistent"),
     )
@@ -83,7 +69,7 @@ async fn health_says_shadow_mode_and_lists_stubs() {
         "FcweyJuwZBfkPfvvwu7gGi2LzvebgJZKvCAKnDEWaUA8"
     );
     assert_eq!(body["builder_onboarded"], false);
-    assert!(!body["stubs"].as_array().unwrap().contains(&json!("fees")));
+    assert_eq!(body["stubs"], json!([]));
 }
 
 #[tokio::test]
@@ -126,11 +112,11 @@ async fn an_order_is_created_listed_and_cancelled() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["order_id"], "o1");
+    assert_eq!(body["order_id"], "ord-1");
 
     let (_, list) = call(&app, "GET", &format!("/api/orders?trader={TRADER}"), None).await;
     let o = &list[0];
-    assert_eq!(o["order_id"], "o1");
+    assert_eq!(o["order_id"], "ord-1");
     assert_eq!(o["symbol"], "SOL");
     assert_eq!(o["kind"], "trailing");
     assert_eq!(
@@ -139,11 +125,44 @@ async fn an_order_is_created_listed_and_cancelled() {
     );
     assert_eq!(o["state"], "armed");
 
-    let (status, o) = call(&app, "DELETE", "/api/orders/o1", None).await;
+    let (status, o) = call(&app, "DELETE", "/api/orders/ord-1", None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(o["state"], "cancelled");
-    let (status, _) = call(&app, "DELETE", "/api/orders/o9", None).await;
+    // Cancelling twice changes nothing.
+    let (status, o) = call(&app, "DELETE", "/api/orders/ord-1", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(o["state"], "cancelled");
+    let (status, _) = call(&app, "DELETE", "/api/orders/ord-9", None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn an_order_the_runtime_cant_run_is_a_422_with_the_reason() {
+    let app = app();
+    let (status, body) = call(
+        &app,
+        "POST",
+        "/api/orders",
+        Some(json!({ "trader": TRADER, "symbol": "BTC", "kind": "trailing", "params": { "trail_bps": 80 } })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(body["error"], format!("{TRADER} has no BTC position"));
+    let (status, body) = call(
+        &app,
+        "POST",
+        "/api/orders",
+        Some(json!({ "trader": "EqnDH7VgPmY4bbtgUkCirb4cy3DzfuX41W5r3dBdTurU", "symbol": "SOL", "kind": "trailing", "params": { "trail_bps": 80 } })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("couldn't read trader EqnDH7"),
+        "{body}"
+    );
 }
 
 #[tokio::test]
@@ -159,21 +178,6 @@ async fn every_order_kind_parses_with_its_defaults() {
             "cross",
             json!({ "ref_symbol": "BTC", "direction": "above", "level": 46200.0, "action": { "stop_price": 61.5 } }),
             json!({ "ref_symbol": "BTC", "direction": "above", "level": 46200.0, "action": { "stop_price": 61.5 } }),
-        ),
-        (
-            "bracket",
-            json!({ "trail_bps": 50, "take_profit_price": 63.0 }),
-            json!({ "trail_bps": 50, "take_profit_price": 63.0 }),
-        ),
-        (
-            "time_exit",
-            json!({ "at_unix_ms": 1_765_000_000_000u64 }),
-            json!({ "at_unix_ms": 1_765_000_000_000u64, "close_pct": 100.0 }),
-        ),
-        (
-            "drawdown_guard",
-            json!({ "max_loss_usdc": 25.0 }),
-            json!({ "max_loss_usdc": 25.0 }),
         ),
     ] {
         let (status, body) = call(
@@ -194,6 +198,28 @@ async fn every_order_kind_parses_with_its_defaults() {
             .unwrap();
         assert_eq!(o["kind"], kind);
         assert_eq!(o["params"], echoed);
+    }
+    // These parse, but the runtime doesn't run them yet.
+    for (kind, params) in [
+        (
+            "bracket",
+            json!({ "trail_bps": 50, "take_profit_price": 63.0 }),
+        ),
+        ("time_exit", json!({ "at_unix_ms": 1_765_000_000_000u64 })),
+        ("drawdown_guard", json!({ "max_loss_usdc": 25.0 })),
+    ] {
+        let (status, body) = call(
+            &app,
+            "POST",
+            "/api/orders",
+            Some(json!({ "trader": TRADER, "symbol": "SOL", "kind": kind, "params": params })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            body["error"],
+            format!("{kind} orders aren't in the runtime yet")
+        );
     }
 }
 
@@ -262,27 +288,6 @@ async fn cors_allows_the_sites_and_localhost_only() {
         res.headers()["access-control-allow-origin"],
         "https://andysakov.github.io"
     );
-}
-
-#[tokio::test]
-async fn the_tape_drops_repeated_marks_per_market() {
-    let state = AppState::new(
-        vec![
-            (1_000, tick("SOL", 10, 61.87)),
-            (1_010, tick("BTC", 10, 46_179.0)),
-            (1_050, tick("SOL", 10, 61.87)),
-            (1_060, tick("BTC", 10, 46_179.0)),
-            (1_400, tick("SOL", 11, 61.80)),
-        ],
-        APP_KEY.parse().unwrap(),
-        Access::new([127, 0, 0, 1].into(), 8400, &[]),
-    );
-    let kept: Vec<(u64, &str)> = state
-        .tape
-        .iter()
-        .map(|(ms, t)| (*ms, t.symbol.as_str()))
-        .collect();
-    assert_eq!(kept, vec![(1_000, "SOL"), (1_010, "BTC"), (1_400, "SOL")]);
 }
 
 #[tokio::test]
@@ -370,7 +375,7 @@ async fn a_demo_needs_a_json_body_and_runs_one_per_client_four_in_all() {
         )
         .await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(body["session_id"], format!("s{i}"));
+        assert_eq!(body["session_id"], format!("demo-{i}"));
     }
     let (status, body) = call_with(
         &app,
@@ -470,22 +475,22 @@ async fn a_public_client_over_its_rate_is_told_when_to_retry() {
 #[tokio::test]
 async fn a_client_holds_at_most_twenty_live_orders() {
     let app = app();
-    let order = json!({ "trader": TRADER, "symbol": "SOL", "kind": "drawdown_guard", "params": { "max_loss_usdc": 10.0 } });
+    let order = json!({ "trader": TRADER, "symbol": "SOL", "kind": "trailing", "params": { "trail_bps": 80 } });
     let me = [("cf-connecting-ip", "198.51.100.1")];
     for _ in 0..20 {
         let (status, _) = call_with(&app, "POST", "/api/orders", Some(order.clone()), &me).await;
         assert_eq!(status, StatusCode::OK);
     }
     // The rate limit's burst is spent too: wait for a token so the cap is what refuses.
-    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
     let (status, body) = call_with(&app, "POST", "/api/orders", Some(order.clone()), &me).await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(
         body["error"],
         "you have 20 live orders: cancel one to arm another"
     );
-    tokio::time::sleep(Duration::from_millis(1_100)).await;
-    let (status, _) = call_with(&app, "DELETE", "/api/orders/o1", None, &me).await;
+    tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
+    let (status, _) = call_with(&app, "DELETE", "/api/orders/ord-1", None, &me).await;
     assert_eq!(status, StatusCode::OK);
     // Someone else can still arm on the same trader.
     let (status, _) = call_with(
@@ -506,22 +511,21 @@ async fn only_whoever_placed_an_order_can_cancel_it() {
     let alice = [("cf-connecting-ip", "198.51.100.1")];
     let mallory = [("cf-connecting-ip", "198.51.100.66")];
     let (_, body) = call_with(&app, "POST", "/api/orders", Some(order), &alice).await;
-    assert_eq!(body["order_id"], "o1");
-    let (status, body) = call_with(&app, "DELETE", "/api/orders/o1", None, &mallory).await;
+    assert_eq!(body["order_id"], "ord-1");
+    let (status, body) = call_with(&app, "DELETE", "/api/orders/ord-1", None, &mallory).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
-    assert_eq!(body["error"], "order o1 was placed by someone else");
+    assert_eq!(body["error"], "order ord-1 was placed by someone else");
     let (_, list) = call(&app, "GET", "/api/orders", None).await;
     assert_eq!(list[0]["state"], "armed");
-    let (status, body) = call_with(&app, "DELETE", "/api/orders/o1", None, &alice).await;
+    let (status, body) = call_with(&app, "DELETE", "/api/orders/ord-1", None, &alice).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["state"], "cancelled");
 }
-
 fn fees_state() -> AppState {
     let state = AppState::new(
-        Vec::new(),
         APP_KEY.parse().unwrap(),
         Access::new([127, 0, 0, 1].into(), 8400, &[PUBLIC.into()]),
+        crate::runtime::testing::spawn_runtime().0,
     );
     let snapshot = std::fs::read(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -534,23 +538,21 @@ fn fees_state() -> AppState {
     }
 }
 
-#[tokio::test]
-async fn a_published_fill_lands_in_the_fees_ledger() {
-    let state = fees_state();
-    let app = router(state.clone(), std::path::Path::new("/nonexistent"));
-    let (_, empty) = call(&app, "GET", "/api/fees", None).await;
-    assert_eq!(empty["fills"], 0);
-    assert_eq!(empty["simulated_builder_fees_usdc"], 0.0);
-    assert_eq!(empty["onboarded"], false);
-    assert!(empty.get("estimate").is_none());
-
-    let fill = Fill {
-        lots: 1_811,
-        avg_price: 57.56,
-        quote_usdc: 1042.4116,
-        phoenix_fee_usdc: 0.32836,
-        builder_fee_usdc: 0.521041,
-    };
+#[test]
+fn a_published_fill_is_recorded_with_its_order_s_symbol() {
+    let mut ledger = crate::fees::Ledger::default();
+    let mut symbols = BTreeMap::new();
+    let order: OrderView = serde_json::from_value(json!({
+        "order_id": "o1", "trader": TRADER, "symbol": "SOL", "kind": "trailing",
+        "params": { "trail_bps": 50 }, "state": "armed", "detail": "", "created_ms": 1
+    }))
+    .unwrap();
+    let published =
+        |trader: Option<&str>, session: Option<&str>, event| crate::runtime::Published {
+            trader: trader.map(str::to_string),
+            session: session.map(str::to_string),
+            event,
+        };
     let sim = |order: &str, fill: Option<Fill>| Event::Sim {
         order_id: order.into(),
         ok: true,
@@ -559,24 +561,59 @@ async fn a_published_fill_lands_in_the_fees_ledger() {
         fill,
         stop_after: None,
     };
-    state.publish(Topic::Trader(TRADER.into()), sim("o1", Some(fill.clone())));
-    state.publish(Topic::Trader(TRADER.into()), sim("o1", None));
-    state.publish(Topic::Session("s1".into()), sim("o2", Some(fill)));
+    let fill = Fill {
+        lots: 1_811,
+        avg_price: 57.56,
+        quote_usdc: 1042.4116,
+        phoenix_fee_usdc: 0.32836,
+        builder_fee_usdc: 0.521041,
+    };
+    record_fill(
+        &mut ledger,
+        &mut symbols,
+        published(Some(TRADER), None, Event::Order { order }),
+    );
+    record_fill(
+        &mut ledger,
+        &mut symbols,
+        published(Some(TRADER), None, sim("o1", Some(fill.clone()))),
+    );
+    record_fill(
+        &mut ledger,
+        &mut symbols,
+        published(Some(TRADER), None, sim("o1", None)),
+    );
+    record_fill(
+        &mut ledger,
+        &mut symbols,
+        published(None, Some("demo-0"), sim("d1", Some(fill))),
+    );
 
-    let (status, body) = call(&app, "GET", "/api/fees", None).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["fills"], 2);
-    assert_eq!(body["simulated_builder_fees_usdc"], 1.042082);
-    assert_eq!(body["by_order"]["o1"]["fills"], 1);
-    assert_eq!(body["entries"][0]["trader"], TRADER);
-    assert_eq!(body["entries"][0]["session"], Value::Null);
-    assert_eq!(body["entries"][1]["session"], "s1");
-    assert_eq!(body["entries"][1]["fill"]["lots"], 1_811);
+    assert_eq!(ledger.fills(), 2);
+    assert_eq!(ledger.simulated_builder_fees_usdc(), 1.042082);
+    let e: Vec<_> = ledger.entries().collect();
+    assert_eq!(
+        (e[0].symbol.as_str(), e[0].trader.as_str()),
+        ("SOL", TRADER)
+    );
+    assert_eq!(e[0].session, None);
+    assert_eq!(
+        (e[1].symbol.as_str(), e[1].session.as_deref()),
+        ("", Some("demo-0"))
+    );
+    assert_eq!(e[1].fill.lots, 1_811);
 }
 
 #[tokio::test]
-async fn fees_estimate_at_the_listed_taker_fee() {
+async fn fees_serve_the_ledger_and_an_estimate_at_the_listed_taker_fee() {
     let app = router(fees_state(), std::path::Path::new("/nonexistent"));
+    let (status, body) = call(&app, "GET", "/api/fees", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["fills"], 0);
+    assert_eq!(body["onboarded"], false);
+    assert_eq!(body["builder"], APP_KEY);
+    assert!(body.get("estimate").is_none());
+
     let (status, body) = call(&app, "GET", "/api/fees?volume=1000000", None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["estimate"]["phoenix_fee_usdc"], 350.0);
@@ -590,4 +627,24 @@ async fn fees_estimate_at_the_listed_taker_fee() {
     assert_eq!(body["error"], "no listed taker fee for NOPE");
     let (status, _) = call(&app, "GET", "/api/fees?volume=-1", None).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn a_demo_s_simulated_closes_land_in_the_fees_ledger() {
+    let app = router(fees_state(), std::path::Path::new("/nonexistent"));
+    let (status, _) = call(&app, "POST", "/api/demo", Some(json!({ "speed": 64 }))).await;
+    assert_eq!(status, StatusCode::OK);
+    for _ in 0..200 {
+        let (_, body) = call(&app, "GET", "/api/fees", None).await;
+        if body["fills"].as_u64().unwrap_or(0) > 0 {
+            let entry = &body["entries"][0];
+            assert_eq!(entry["trader"], TRADER);
+            assert!(entry["session"].is_string());
+            assert_eq!(entry["symbol"], "SOL");
+            assert!(entry["fill"]["lots"].as_u64().unwrap() > 0);
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("no fill reached the ledger within 10 s");
 }
