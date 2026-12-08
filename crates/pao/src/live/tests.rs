@@ -784,3 +784,20 @@ async fn a_send_an_earlier_run_left_pending_holds_the_trader_until_it_settles() 
     assert!(gate.send(&wire, &close_check(), &build, 0).await.is_ok());
     assert_eq!(wire.landed.borrow().len(), 1);
 }
+
+#[tokio::test]
+async fn a_trader_with_a_send_in_flight_is_not_released() {
+    let wire = FakeWire::ok(382);
+    let mut gate = Gate::new(config());
+    let _ticket = gate.reserve(&wire, &close_check(), 0).await.unwrap();
+    assert!(!gate.release(&wire, temi()).await);
+    gate.settle(
+        temi(),
+        &Ok(Landed {
+            signature: "5ig".into(),
+            slot: 1,
+            status: Status::Confirmed,
+        }),
+    );
+    assert!(gate.release(&wire, temi()).await);
+}

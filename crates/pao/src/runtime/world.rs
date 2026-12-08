@@ -193,9 +193,9 @@ impl<S: Shadow> World<S> {
 
     /// Takes back what an earlier run kept. Finished orders are listed as they were. Each
     /// live one waits, doing nothing, until [`World::resume_ready`] arms it again from a fresh
-    /// read of its trader. A scale-out isn't resumed: its take-profits may already be on
-    /// Phoenix, and placing them again could double them. Call [`Shadow::hold`] for each
-    /// pending send first.
+    /// read of its trader. An order that had fired isn't resumed: it could act twice. Nor is
+    /// a scale-out: its take-profits may already be on Phoenix, and placing them again could
+    /// double them. Call [`Shadow::hold`] for each pending send first.
     pub fn restore(&mut self, saved: crate::persist::RuntimeState) {
         let mut orders: Vec<OrderView> = saved.orders.into_values().collect();
         orders.sort_by_key(|o| (o.created_ms, o.order_id.clone()));
@@ -221,7 +221,18 @@ impl<S: Shadow> World<S> {
                 continue;
             };
             let waiting = !view.state.is_terminal();
-            if waiting && matches!(view.spec, OrderSpec::ScaleOut { .. }) {
+            if view.state == OrderState::Fired {
+                view.state = OrderState::Error;
+                view.detail = "not resumed after the server restarted: it had already fired, and \
+                               arming it again could act twice. Check the position and arm it again."
+                    .into();
+                self.out.send(
+                    Some(&trader),
+                    Event::Order {
+                        order: view.clone(),
+                    },
+                );
+            } else if waiting && matches!(view.spec, OrderSpec::ScaleOut { .. }) {
                 view.state = OrderState::Error;
                 view.detail = "not resumed after the server restarted: its take-profits may \
                                already be on Phoenix, and placing them again could double them. \
@@ -279,10 +290,10 @@ impl<S: Shadow> World<S> {
             if !self.shadow.release(trader).await {
                 continue;
             }
-            if self.held.remove(&trader).is_some()
+            if let Some(p) = self.held.remove(&trader)
                 && let Some(store) = &self.out.store
             {
-                store.remove_pending(&trader.to_string());
+                store.remove_pending_if(&trader.to_string(), &p.signature);
             }
             self.resume(trader).await;
         }

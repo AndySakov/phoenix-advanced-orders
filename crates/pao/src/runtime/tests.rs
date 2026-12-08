@@ -2145,6 +2145,35 @@ mod restart {
     }
 
     #[tokio::test]
+    async fn an_order_that_had_fired_is_not_armed_again_after_a_restart() {
+        let dir = crate::persist::test_dir("fired");
+        {
+            let s = Store::open(&dir).unwrap();
+            s.put_order(&OrderView {
+                order_id: "ord-1".into(),
+                trader: DEMO_TRADER.into(),
+                symbol: "SOL".into(),
+                spec: OrderSpec::TimeExit {
+                    at_unix_ms: 5,
+                    close_pct: 50.0,
+                },
+                state: OrderState::Fired,
+                detail: "closing 50%".into(),
+                created_ms: 5,
+            });
+        }
+        let (rt, _feeds) = spawn_stored(Arc::new(Store::open(&dir).unwrap()), Restart::default());
+        let o = &resumed(&rt).await[0];
+        assert_eq!(o.state, OrderState::Error);
+        assert!(
+            o.detail
+                .starts_with("not resumed after the server restarted: it had already fired"),
+            "{}",
+            o.detail
+        );
+    }
+
+    #[tokio::test]
     async fn a_scale_out_is_not_armed_again_after_a_restart() {
         let dir = crate::persist::test_dir("scale-out");
         {

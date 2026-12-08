@@ -139,7 +139,8 @@ On startup:
 
 1. Each send that may still land holds its trader: nothing is sent for it until the chain shows the signature or its blockhash expires (checked every 2 s). That send is never sent again.
 2. Each armed order waits (`resuming after a restart: …`) until its trader has no send pending, then is armed again from a fresh read of the trader from chain, as if just placed, with its order id and creation time. A `resumed` step marks it. A trailing stop keeps Phoenix's stop if it is tighter than the trail. An order that can't be armed again (the position is gone) ends in error, `couldn't resume after a restart: …`.
-3. A scale-out isn't armed again: its take-profits may already be on Phoenix, and placing them again could double them. It ends in error with that reason: check Phoenix and arm it again.
+3. An order that had already fired when the server stopped isn't armed again: it could act twice (a 50% time exit would close half of what is left). It ends in error with that reason.
+4. A scale-out isn't armed again: its take-profits may already be on Phoenix, and placing them again could double them. It ends in error with that reason: check Phoenix and arm it again.
 
 A file that doesn't parse is moved aside as `<file>.corrupt-<unix ms>`, printed, and listed in `/api/health` under `persist_problems`; the server starts without it (a corrupt `runtime.json`: nothing armed).
 

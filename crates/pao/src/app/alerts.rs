@@ -343,7 +343,7 @@ impl Alerts {
     fn restore(&self) {
         let Some(store) = &self.store else { return };
         let mut regs = self.regs.lock().expect("unpoisoned");
-        for saved in store.alerts() {
+        for saved in store.alerts().into_iter().take(MAX_REGISTRATIONS) {
             let Ok(topic) = topic(Some(&saved.trader), None) else {
                 continue;
             };

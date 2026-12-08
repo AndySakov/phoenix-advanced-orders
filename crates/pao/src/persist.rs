@@ -119,6 +119,19 @@ impl Store {
         });
     }
 
+    /// Removes `trader`'s pending send only if it is still `signature`: a newer send keeps its
+    /// entry.
+    pub fn remove_pending_if(&self, trader: &str, signature: &str) {
+        self.change(|s| {
+            if s.pending
+                .get(trader)
+                .is_some_and(|p| p.signature == signature)
+            {
+                s.pending.remove(trader);
+            }
+        });
+    }
+
     fn change(&self, f: impl FnOnce(&mut RuntimeState)) {
         let mut s = self.runtime.lock().expect("lock");
         f(&mut s);
@@ -219,8 +232,22 @@ pub fn write_json<T: Serialize + ?Sized>(path: &Path, value: &T) -> anyhow::Resu
         f.sync_all()?;
     }
     std::fs::rename(&tmp, path)?;
+    sync_dir(path);
     Ok(())
 }
+
+/// Syncs the directory holding `path`, so the rename itself survives a host crash.
+#[cfg(unix)]
+fn sync_dir(path: &Path) {
+    if let Some(dir) = path.parent()
+        && let Ok(d) = std::fs::File::open(dir)
+    {
+        let _ = d.sync_all();
+    }
+}
+
+#[cfg(not(unix))]
+fn sync_dir(_: &Path) {}
 
 #[cfg(unix)]
 fn open_private(path: &Path) -> std::io::Result<std::fs::File> {
@@ -344,6 +371,20 @@ mod tests {
             std::fs::read(aside[0].path()).unwrap(),
             b"{\"orders\": {\"ord-1\": tru"
         );
+    }
+
+    #[test]
+    fn a_settled_send_never_removes_a_newer_one() {
+        let s = Store::open(test_dir("newer")).unwrap();
+        let pending = |sig: &str| PendingSend {
+            signature: sig.into(),
+            last_valid_block_height: 9,
+        };
+        s.put_pending("T", pending("new")).unwrap();
+        s.remove_pending_if("T", "old");
+        assert_eq!(s.runtime().pending["T"], pending("new"));
+        s.remove_pending_if("T", "new");
+        assert_eq!(s.runtime().pending, BTreeMap::new());
     }
 
     #[test]

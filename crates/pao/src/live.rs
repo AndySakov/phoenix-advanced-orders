@@ -402,8 +402,11 @@ impl Gate {
     }
 
     /// Whether `trader` has no send that may still land, settling the one it has if the chain
-    /// says it is settled. Errors count as not settled.
+    /// says it is settled. A send in flight counts as not settled; so do errors.
     pub async fn release<W: Wire>(&mut self, wire: &W, trader: Pubkey) -> bool {
+        if self.in_flight.contains(&trader) {
+            return false;
+        }
         let Some(u) = self.unresolved.get(&trader) else {
             return true;
         };
