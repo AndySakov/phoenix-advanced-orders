@@ -34,4 +34,4 @@
   `data/shadow/liqguard-runtime-*`.
 
 ## Next
-- Visible in the app once #46 runs `POST /api/orders` on the runtime.
+- Armed from the app: `POST /api/orders` runs both kinds on the runtime (#71, #64). With our builder every close fails `TraderCapabilityDenied` until Phoenix onboards it, so in the app they end in Error after 3 tries.
