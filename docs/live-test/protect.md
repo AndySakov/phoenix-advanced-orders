@@ -17,3 +17,5 @@
   3 stops simulated `err none`, ZEC `KeptLive`.
   `cargo run -q --bin shadow -- breakeven 4jFc9mvciEyVPYmtRMkvt9x935i7K75uj55GwngHvMAF SOL 2 61.10` -> `Moved`,
   stop after `[(1, 5984)]`. With `live` instead of 61.10: "hasn't reached the trigger".
+- Positions opened later: with auto_protect armed on your own trader, open a position on another market in
+  Phoenix's app; within about 30 s the stream shows `guarding` for it, then `armed` with a native stop.
