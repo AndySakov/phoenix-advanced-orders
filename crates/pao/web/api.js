@@ -49,6 +49,7 @@ export const api = {
   health: () => request("GET", "/api/health"),
   traders: (owner) => request("GET", `/api/wallet/${enc(owner)}/traders`),
   trader: (trader) => request("GET", `/api/trader/${enc(trader)}`),
+  traderHealth: (trader) => request("GET", `/api/trader/${enc(trader)}/health`),
   samples: (symbol) => request("GET", `/api/sample-traders${symbol ? `?symbol=${enc(symbol)}` : ""}`),
   delegate: (owner, trader) => request("POST", "/api/delegate", { owner, trader }),
   revoke: (owner, trader) => request("POST", "/api/revoke", { owner, trader }),

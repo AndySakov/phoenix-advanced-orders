@@ -228,7 +228,7 @@ async function startDemo(ev) {
 function traderView(traderAddr, sessionId) {
   const V = {
     trader: null, sessionId, orders: new Map(), marks: {}, series: {}, stops: {}, events: [], sims: [],
-    symbol: null, kind: "trailing",
+    symbol: null, kind: "trailing", health: null, healthError: null,
   };
   const els = {
     head: h("div.thead"), review: h("div"), positions: h("div"), orders: h("div"), ticket: h("div"),
@@ -303,6 +303,7 @@ function traderView(traderAddr, sessionId) {
         h("thead", h("tr", h("th", "Native stop"), h("th", "Market"), h("th.r", "Trigger"), h("th", "Kind"))),
         h("tbody", t.stops.map((s) => h("tr", h("td.mono", `#${s.conditional_id}`), h("td", s.symbol), h("td.r.mono", fmt.price(s.trigger_price)), h("td", STOP_KIND[s.kind] || s.kind)))),
       ) : h("p.muted.mt", "No native stops on this account."),
+      healthBlock(V),
     );
   }
 
@@ -478,9 +479,20 @@ function traderView(traderAddr, sessionId) {
       V.trader = await api.trader(traderAddr);
       for (const p of V.trader.positions) if (p.mark != null && V.marks[p.symbol] == null) V.marks[p.symbol] = p.mark;
       renderHead(); renderPositions(); renderTabs(); renderTicket(); drawChart();
+      loadHealth();
     } catch (e) {
       els.head.replaceChildren(errorBox(`Couldn't read trader ${traderAddr}: ${e.message}`, loadTrader));
     }
+  }
+  async function loadHealth() {
+    if (!traderAddr || sessionId) return;
+    try {
+      V.health = await api.traderHealth(traderAddr);
+      V.healthError = null;
+    } catch (e) {
+      V.healthError = e.message;
+    }
+    renderPositions();
   }
   async function loadOrders() {
     if (!traderAddr) return;
@@ -541,7 +553,31 @@ function traderView(traderAddr, sessionId) {
 
 // ---------- order ticket ----------
 const STOP_KIND = { stop_loss: "stop loss", take_profit: "take profit", trigger_below: "trigger below (no position)", trigger_above: "trigger above (no position)" };
-const KIND_LABEL = { trailing: "Trailing stop", cross: "Cross-market", bracket: "Bracket", time_exit: "Time exit", drawdown_guard: "Drawdown guard" };
+const KIND_LABEL = { trailing: "Trailing stop", cross: "Cross-market", bracket: "Bracket", time_exit: "Time exit", drawdown_guard: "Drawdown guard", liquidation_buffer: "Liquidation buffer", funding_guard: "Funding guard" };
+
+// Margin health and funding as Phoenix computes them (Hawkeye, read by simulation).
+function healthBlock(V) {
+  if (V.sessionId) return null;
+  if (V.healthError) return h("p.small.muted.mt", `Margin health unavailable: ${V.healthError}`);
+  const x = V.health;
+  if (!x) return h("p.small.muted.mt", "Reading margin health from Phoenix...");
+  const ratio = x.margin_ratio;
+  return h("div.mt",
+    h("dl.facts",
+      h("div", h("dt", "Margin ratio"), h("dd.mono", { class: `mono ${ratio != null && ratio < 1.5 ? "neg" : ""}` }, ratio == null ? "no margin used" : `${ratio.toFixed(2)}×`)),
+      h("div", h("dt", "Effective collateral"), h("dd.mono", `${fmt.usd(x.effective_collateral_usdc)} USDC`)),
+      h("div", h("dt", "Maintenance margin"), h("dd.mono", `${fmt.usd(x.maintenance_margin_usdc)} USDC`)),
+      h("div", h("dt", "Liquidatable"), h("dd", x.is_liquidatable ? h("strong.neg", "yes") : "no")),
+    ),
+    x.positions.length ? tw("table.grid.mt",
+      h("thead", h("tr", h("th", "Funding"), h("th.r", "Rate next hour (bps)"), h("th.r", "This position pays (bps/h)"), h("th.r", "Unsettled USDC"))),
+      h("tbody", x.positions.map((p) => h("tr",
+        h("td", p.symbol), h("td.r.mono", p.funding_bps_per_hour.toFixed(4)),
+        h("td.r.mono", { class: `r mono ${p.cost_bps_per_hour > 0 ? "neg" : ""}` }, p.cost_bps_per_hour.toFixed(4)),
+        h("td.r.mono", fmt.usd6(p.unsettled_funding_usdc)))))) : null,
+    h("p.small.muted", "Ratio = effective collateral / maintenance margin; Phoenix can liquidate under 1.00×. Funding is Phoenix's projected rate for the next hour; positive means longs pay. Read from Phoenix's Hawkeye view program by simulation, slot ", x.slot, "."),
+  );
+}
 const TICK = 0.01;
 
 function describeParams(o) {
@@ -552,6 +588,8 @@ function describeParams(o) {
     case "bracket": return `trail ${fmt.pct(p.trail_bps)}, take profit ${fmt.price(p.take_profit_price)}`;
     case "time_exit": return `close ${p.close_pct ?? 100}% at ${new Date(p.at_unix_ms).toLocaleString([], { weekday: "short", hour: "2-digit", minute: "2-digit" })}`;
     case "drawdown_guard": return `close all at a ${fmt.usd(p.max_loss_usdc)} USDC loss`;
+    case "liquidation_buffer": return `trim ${p.trim_pct}% while margin ratio < ${p.min_margin_ratio}×`;
+    case "funding_guard": return `close ${p.close_pct}% after ${p.sustain_minutes} min paying > ${p.max_funding_bps_per_hour} bps/h`;
     default: return "";
   }
 }
@@ -639,6 +677,15 @@ function ticket(V, { onArmed, isReplay }) {
       case "drawdown_guard":
         f = [num("max_loss_usdc", "Max loss (USDC)", 100, { min: 0.01 })];
         break;
+      case "liquidation_buffer":
+        f = [num("min_margin_ratio", "Keep margin ratio above (×)", 1.5, { min: 1.01, max: 100 }),
+          num("trim_pct", "Trim each step (%)", 25, { min: 1, max: 100, step: 1 })];
+        break;
+      case "funding_guard":
+        f = [num("max_funding_bps_per_hour", "Max funding paid (bps/h)", 1, { min: 0.0001 }),
+          num("sustain_minutes", "For at least (min)", 30, { min: 0, max: 10080, step: 1 }),
+          num("close_pct", "Then close (%)", 50, { min: 1, max: 100, step: 1 })];
+        break;
     }
     fields.replaceChildren(...f);
     // keep the kind radio and position select in sync after a rebuild
@@ -685,6 +732,19 @@ function ticket(V, { onArmed, isReplay }) {
         if (!(max > 0)) return { error: "Set a loss above zero." };
         return { symbol: s || positions[0]?.symbol || "", params: { max_loss_usdc: max } };
       }
+      case "liquidation_buffer": {
+        const p = { min_margin_ratio: n("min_margin_ratio"), trim_pct: Math.round(n("trim_pct")) };
+        if (!(p.min_margin_ratio > 1 && p.min_margin_ratio <= 100)) return { error: "The floor must be above 1.00×: Phoenix can liquidate under 1.00×." };
+        if (!(p.trim_pct >= 1 && p.trim_pct <= 100)) return { error: "Trim 1 to 100%." };
+        return { symbol: s, params: p };
+      }
+      case "funding_guard": {
+        const p = { max_funding_bps_per_hour: n("max_funding_bps_per_hour"), sustain_minutes: Math.round(n("sustain_minutes")), close_pct: Math.round(n("close_pct")) };
+        if (!(p.max_funding_bps_per_hour > 0)) return { error: "Set a funding threshold above zero." };
+        if (!(p.sustain_minutes >= 0 && p.sustain_minutes <= 10080)) return { error: "Sustain 0 to 10,080 minutes (a week)." };
+        if (!(p.close_pct >= 1 && p.close_pct <= 100)) return { error: "Close 1 to 100%." };
+        return { symbol: s, params: p };
+      }
     }
     return { error: "unknown kind" };
   }
@@ -721,6 +781,14 @@ function ticket(V, { onArmed, isReplay }) {
         const pnl = (V.trader?.positions || []).reduce((a, x) => a + (x.unrealized_pnl_usdc ?? 0), 0);
         const known = (V.trader?.positions || []).some((x) => x.unrealized_pnl_usdc != null);
         return `If this trader's unrealized loss reaches ${fmt.usd(n("max_loss_usdc"))} USDC, close every position, reduce-only. ${known ? `Unrealized now ${fmt.usd(pnl)} USDC.` : "Unrealized PnL isn't known yet."}`;
+      }
+      case "liquidation_buffer": {
+        const r = V.health?.margin_ratio;
+        return `While this account's margin ratio (effective collateral / maintenance margin) is under ${n("min_margin_ratio")}×, trim ${v("trim_pct") || "?"}% of the ${side} with a reduce-only market order, one step at a time, each sized from a fresh read. ${r != null ? `Ratio now ${r.toFixed(2)}×.` : "Ratio not read yet."}`;
+      }
+      case "funding_guard": {
+        const f = V.health?.positions.find((x) => x.symbol === s);
+        return `If the ${side} pays more than ${n("max_funding_bps_per_hour")} bps/h in funding for ${v("sustain_minutes") || 0} min straight, close ${v("close_pct") || "?"}% of it once, reduce-only. ${f ? `It pays ${f.cost_bps_per_hour.toFixed(4)} bps/h now (Phoenix's projected rate).` : "Funding not read yet."}`;
       }
     }
     return "";

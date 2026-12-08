@@ -40,3 +40,10 @@ Until the app shows margin health, from `~/Code/rust/pao-live`:
 - `curl -XPOST -H 'content-type: application/json' -d '{"speed":16}' http://127.0.0.1:8400/api/demo`
   returns a `session_id`; open `/api/stream?session=<id>` to see the tape's SOL and BTC marks.
 - http://127.0.0.1:8400/api/trader/not-a-key: 400 `trader is not a Solana address`.
+- In the app: open http://127.0.0.1:8400/#/trader/4jFc9mvciEyVPYmtRMkvt9x935i7K75uj55GwngHvMAF ->
+  under "Positions and native stops": Margin ratio about 25×, effective collateral and maintenance
+  margin in USDC, Liquidatable no, and a SOL funding row (rate next hour about 0.15 bps, paid in red).
+- Ticket -> "Liquidation buffer" -> the sentence shows the ratio now; Arm -> Events shows it armed.
+  Set the floor to 1 -> "The floor must be above 1.00×" and Arm disabled.
+- Ticket -> "Funding guard" -> the sentence shows what the position pays now.
+- Failure: `curl http://127.0.0.1:8400/api/trader/notakey/health` -> 400 "trader is not a Solana address".
