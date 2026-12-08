@@ -229,6 +229,8 @@ pub struct Wallet {
     pub address: String,
     #[serde(default)]
     pub policy_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_id: Option<String>,
 }
 
 impl Wallet {
@@ -344,6 +346,7 @@ impl Client {
     pub async fn create_policy(&self, body: &Value) -> anyhow::Result<String> {
         let r = Self::send(
             self.request(reqwest::Method::POST, "/v1/policies")
+                .header("privy-idempotency-key", idempotency_key("policy", body))
                 .json(body),
             "create policy",
         )
@@ -355,17 +358,19 @@ impl Client {
             .ok_or_else(|| anyhow::anyhow!("Privy create policy: no id in {v}"))
     }
 
-    /// A new Solana wallet with `policy_id` attached. `idempotency_key` makes a retry return
-    /// the same wallet.
+    /// A new Solana wallet with `policy_id` attached, labelled `external_id`. Retrying the
+    /// same request returns the same wallet.
     pub async fn create_wallet(
         &self,
         policy_id: &str,
-        idempotency_key: &str,
+        external_id: &str,
     ) -> anyhow::Result<Wallet> {
+        let body =
+            json!({"chain_type": "solana", "policy_ids": [policy_id], "external_id": external_id});
         let r = Self::send(
             self.request(reqwest::Method::POST, "/v1/wallets")
-                .header("privy-idempotency-key", idempotency_key)
-                .json(&json!({"chain_type": "solana", "policy_ids": [policy_id]})),
+                .header("privy-idempotency-key", idempotency_key("wallet", &body))
+                .json(&body),
             "create wallet",
         )
         .await?;
@@ -377,6 +382,40 @@ impl Client {
             wallet.id
         );
         Ok(wallet)
+    }
+
+    /// The wallet labelled `external_id`, if there is one.
+    pub async fn find_wallet(&self, external_id: &str) -> anyhow::Result<Option<Wallet>> {
+        let (status, body) = Self::send(
+            self.request(
+                reqwest::Method::GET,
+                &format!("/v1/wallets/ext_wal_{external_id}"),
+            ),
+            "find wallet",
+        )
+        .await?;
+        if status == 404 {
+            return Ok(None);
+        }
+        Ok(Some(serde_json::from_value(Self::ok(
+            "find wallet",
+            (status, body),
+        )?)?))
+    }
+
+    /// Labels an existing wallet with `external_id` (write-once on Privy).
+    pub async fn set_external_id(
+        &self,
+        wallet_id: &str,
+        external_id: &str,
+    ) -> anyhow::Result<Wallet> {
+        let r = Self::send(
+            self.request(reqwest::Method::PATCH, &format!("/v1/wallets/{wallet_id}"))
+                .json(&json!({"external_id": external_id})),
+            "update wallet",
+        )
+        .await?;
+        Ok(serde_json::from_value(Self::ok("update wallet", r)?)?)
     }
 
     pub async fn get_wallet(&self, id: &str) -> anyhow::Result<Wallet> {
@@ -433,6 +472,21 @@ impl Client {
             .ok_or_else(|| anyhow::anyhow!("Privy sign: no signed_transaction"))?;
         Ok(Signed::Signed(B64.decode(signed)?))
     }
+}
+
+/// An idempotency key that changes whenever `body` does: Privy refuses a reused key with a
+/// different body, and keeps keys for 24 hours.
+fn idempotency_key(what: &str, body: &Value) -> String {
+    use sha2::Digest as _;
+    let digest = sha2::Sha256::digest(body.to_string().as_bytes());
+    let hex: String = digest[..16].iter().map(|b| format!("{b:02x}")).collect();
+    format!("ratchet-{what}-{hex}")
+}
+
+/// The external id a trader's wallet carries, so any server with this app's credentials
+/// finds it (`GET /v1/wallets/ext_wal_<id>`) instead of creating another.
+pub fn external_id(trader: Pubkey) -> String {
+    format!("ratchet-delegate-{trader}")
 }
 
 fn message(body: &Value) -> String {
@@ -528,14 +582,14 @@ impl Privy {
         let mut store = self.store.lock().await;
         let policy_id = self.policy_id(&mut store).await?;
         let key = trader.to_string();
-        let wallet = match store.wallets.get(&key) {
-            Some(w) if w.policy_ids == [policy_id.clone()] => w.clone(),
-            Some(w) => {
-                let w = self.client.set_policy(&w.id, &policy_id).await?;
-                store.wallets.insert(key, w.clone());
-                self.save(&store)?;
-                w
-            }
+        let found = match store.wallets.get(&key) {
+            Some(w) => Some(w.clone()),
+            // Another server (or an earlier store) may have created it.
+            None => self.client.find_wallet(&external_id(trader)).await?,
+        };
+        let wallet = match found {
+            Some(w) if w.policy_ids == [policy_id.clone()] => w,
+            Some(w) => self.client.set_policy(&w.id, &policy_id).await?,
             None => {
                 let left = self
                     .new_wallets_left
@@ -546,16 +600,33 @@ impl Privy {
                 );
                 self.new_wallets_left
                     .store(left - 1, std::sync::atomic::Ordering::SeqCst);
-                let w = self
-                    .client
-                    .create_wallet(&policy_id, &format!("ratchet-delegate-{key}"))
-                    .await?;
-                store.wallets.insert(key, w.clone());
-                self.save(&store)?;
-                w
+                self.client
+                    .create_wallet(&policy_id, &external_id(trader))
+                    .await?
             }
         };
+        if store.wallets.get(&key) != Some(&wallet) {
+            store.wallets.insert(key, wallet.clone());
+            self.save(&store)?;
+        }
         Ok(view(wallet, &policy_id))
+    }
+
+    /// Labels `wallet_id`, a wallet created before wallets carried an external id, as
+    /// `trader`'s, so every server reuses it. Changes nothing else; refuses a wallet already
+    /// labelled for someone else.
+    pub async fn adopt(&self, trader: Pubkey, wallet_id: &str) -> anyhow::Result<Wallet> {
+        let mut store = self.store.lock().await;
+        let ext = external_id(trader);
+        let w = self.client.get_wallet(wallet_id).await?;
+        let w = match w.external_id.as_deref() {
+            Some(e) if e == ext => w,
+            Some(e) => anyhow::bail!("wallet {wallet_id} is already labelled {e}"),
+            None => self.client.set_external_id(wallet_id, &ext).await?,
+        };
+        store.wallets.insert(trader.to_string(), w.clone());
+        self.save(&store)?;
+        Ok(w)
     }
 
     /// `trader`'s wallet if one was created; never calls Privy.
@@ -613,7 +684,16 @@ pub mod proof;
 pub async fn cli(args: Vec<String>) -> anyhow::Result<()> {
     match args.first().map(String::as_str) {
         Some("proof") => proof::run(args[1..].to_vec()).await,
-        _ => anyhow::bail!("usage: pao privy proof [trader_account]"),
+        Some("adopt") if args.len() == 3 => {
+            let privy = Privy::from_env(std::path::Path::new("keys"))?
+                .ok_or_else(|| anyhow::anyhow!("PRIVY_APP_ID and PRIVY_APP_SECRET must be set"))?;
+            let w = privy.adopt(args[1].parse()?, &args[2]).await?;
+            println!("{} ({}) is now {:?}", w.address, w.id, w.external_id);
+            Ok(())
+        }
+        _ => anyhow::bail!(
+            "usage: pao privy proof [trader_account] | pao privy adopt <trader_account> <wallet_id>"
+        ),
     }
 }
 

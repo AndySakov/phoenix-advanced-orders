@@ -23,9 +23,55 @@ use crate::register::decode;
 #[derive(Default)]
 struct Inner {
     policies: BTreeMap<String, Value>,
-    wallets: BTreeMap<String, (Keypair, Vec<String>)>,
-    idempotency: BTreeMap<String, String>,
+    wallets: BTreeMap<String, FakeWallet>,
+    /// Idempotency key -> (request body, id created). Privy refuses a reused key with a
+    /// different body.
+    idempotency: BTreeMap<String, (Value, String)>,
     next: u64,
+}
+
+struct FakeWallet {
+    kp: Keypair,
+    policy_ids: Vec<String>,
+    external_id: Option<String>,
+}
+
+impl Inner {
+    /// `id`, or `ext_wal_<external id>`, as Privy accepts either.
+    fn wallet_id(&self, id: &str) -> Option<String> {
+        match id.strip_prefix("ext_wal_") {
+            Some(ext) => self
+                .wallets
+                .iter()
+                .find(|(_, w)| w.external_id.as_deref() == Some(ext))
+                .map(|(id, _)| id.clone()),
+            None => self.wallets.contains_key(id).then(|| id.to_string()),
+        }
+    }
+
+    /// The id an earlier request with idempotency `key` created, or a 400 if that request had
+    /// another body.
+    fn replay(
+        &self,
+        key: Option<&str>,
+        body: &Value,
+    ) -> Result<Option<String>, (StatusCode, Json<Value>)> {
+        match key.and_then(|k| self.idempotency.get(k)) {
+            Some((b, id)) if b == body => Ok(Some(id.clone())),
+            Some(_) => Err(err(
+                StatusCode::BAD_REQUEST,
+                "Idempotency key was reused for a request with a new body. Please create a new idempotency key for the request.",
+            )),
+            None => Ok(None),
+        }
+    }
+}
+
+fn idempotency(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get("privy-idempotency-key")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string)
 }
 
 #[derive(Clone)]
@@ -64,6 +110,22 @@ impl Fake {
         Ok(url)
     }
 
+    /// A wallet as created before wallets carried an external id; returns its id.
+    pub fn wallet_without_external_id(&self) -> String {
+        let mut inner = self.inner.lock().unwrap();
+        inner.next += 1;
+        let id = format!("fake-wallet-{}", inner.next);
+        inner.wallets.insert(
+            id.clone(),
+            FakeWallet {
+                kp: Keypair::new(),
+                policy_ids: Vec::new(),
+                external_id: None,
+            },
+        );
+        id
+    }
+
     pub fn wallet_count(&self) -> usize {
         self.inner.lock().unwrap().wallets.len()
     }
@@ -92,12 +154,13 @@ fn err(status: StatusCode, message: &str) -> (StatusCode, Json<Value>) {
     (status, Json(json!({"error": message})))
 }
 
-fn wallet_json(id: &str, kp: &Keypair, policy_ids: &[String]) -> Value {
+fn wallet_json(id: &str, w: &FakeWallet) -> Value {
     json!({
         "id": id,
-        "address": kp.pubkey().to_string(),
+        "address": w.kp.pubkey().to_string(),
         "chain_type": "solana",
-        "policy_ids": policy_ids,
+        "policy_ids": w.policy_ids,
+        "external_id": w.external_id,
         "owner_id": null,
         "additional_signers": [],
     })
@@ -113,11 +176,18 @@ async fn create_policy(
         return Err(err(StatusCode::BAD_REQUEST, "invalid policy"));
     }
     let mut inner = f.inner.lock().unwrap();
+    let key = idempotency(&headers);
+    if let Some(id) = inner.replay(key.as_deref(), &body)? {
+        return Ok(Json(inner.policies[&id].clone()));
+    }
     inner.next += 1;
     let id = format!("fake-policy-{}", inner.next);
     let mut stored = body.clone();
     stored["id"] = json!(id);
     inner.policies.insert(id.clone(), stored.clone());
+    if let Some(k) = key {
+        inner.idempotency.insert(k, (body, id));
+    }
     Ok(Json(stored))
 }
 
@@ -135,25 +205,31 @@ async fn create_wallet(
     }
     let policy_ids: Vec<String> = serde_json::from_value(body["policy_ids"].clone())
         .map_err(|_| err(StatusCode::BAD_REQUEST, "invalid policy_ids"))?;
+    let external_id = body["external_id"].as_str().map(str::to_string);
     let mut inner = f.inner.lock().unwrap();
+    let key = idempotency(&headers);
+    if let Some(id) = inner.replay(key.as_deref(), &body)? {
+        return Ok(Json(wallet_json(&id, &inner.wallets[&id])));
+    }
     if let Some(p) = policy_ids.iter().find(|p| !inner.policies.contains_key(*p)) {
         return Err(err(StatusCode::NOT_FOUND, &format!("policy {p} not found")));
     }
-    let key = headers
-        .get("privy-idempotency-key")
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
-    if let Some(id) = key.as_ref().and_then(|k| inner.idempotency.get(k)) {
-        let (kp, p) = &inner.wallets[id];
-        return Ok(Json(wallet_json(id, kp, p)));
+    if let Some(ext) = &external_id
+        && inner.wallet_id(&format!("ext_wal_{ext}")).is_some()
+    {
+        return Err(err(StatusCode::CONFLICT, "external_id already in use"));
     }
     inner.next += 1;
     let id = format!("fake-wallet-{}", inner.next);
-    let kp = Keypair::new();
-    let out = wallet_json(&id, &kp, &policy_ids);
-    inner.wallets.insert(id.clone(), (kp, policy_ids));
+    let w = FakeWallet {
+        kp: Keypair::new(),
+        policy_ids,
+        external_id,
+    };
+    let out = wallet_json(&id, &w);
+    inner.wallets.insert(id.clone(), w);
     if let Some(k) = key {
-        inner.idempotency.insert(k, id);
+        inner.idempotency.insert(k, (body, id));
     }
     Ok(Json(out))
 }
@@ -161,11 +237,10 @@ async fn create_wallet(
 async fn get_wallet(State(f): State<Fake>, headers: HeaderMap, Path(id): Path<String>) -> Reply {
     f.authorized(&headers)?;
     let inner = f.inner.lock().unwrap();
-    let (kp, p) = inner
-        .wallets
-        .get(&id)
+    let id = inner
+        .wallet_id(&id)
         .ok_or_else(|| err(StatusCode::NOT_FOUND, "wallet not found"))?;
-    Ok(Json(wallet_json(&id, kp, p)))
+    Ok(Json(wallet_json(&id, &inner.wallets[&id])))
 }
 
 async fn update_wallet(
@@ -175,18 +250,26 @@ async fn update_wallet(
     Json(body): Json<Value>,
 ) -> Reply {
     f.authorized(&headers)?;
-    let policy_ids: Vec<String> = serde_json::from_value(body["policy_ids"].clone())
-        .map_err(|_| err(StatusCode::BAD_REQUEST, "invalid policy_ids"))?;
     let mut inner = f.inner.lock().unwrap();
-    if let Some(p) = policy_ids.iter().find(|p| !inner.policies.contains_key(*p)) {
-        return Err(err(StatusCode::NOT_FOUND, &format!("policy {p} not found")));
-    }
-    let (kp, p) = inner
-        .wallets
-        .get_mut(&id)
+    let id = inner
+        .wallet_id(&id)
         .ok_or_else(|| err(StatusCode::NOT_FOUND, "wallet not found"))?;
-    *p = policy_ids;
-    Ok(Json(wallet_json(&id, kp, p)))
+    if let Some(ids) = body.get("policy_ids") {
+        let policy_ids: Vec<String> = serde_json::from_value(ids.clone())
+            .map_err(|_| err(StatusCode::BAD_REQUEST, "invalid policy_ids"))?;
+        if let Some(p) = policy_ids.iter().find(|p| !inner.policies.contains_key(*p)) {
+            return Err(err(StatusCode::NOT_FOUND, &format!("policy {p} not found")));
+        }
+        inner.wallets.get_mut(&id).unwrap().policy_ids = policy_ids;
+    }
+    if let Some(ext) = body["external_id"].as_str() {
+        let w = &inner.wallets[&id];
+        if w.external_id.as_deref().is_some_and(|e| e != ext) {
+            return Err(err(StatusCode::BAD_REQUEST, "external_id is write-once"));
+        }
+        inner.wallets.get_mut(&id).unwrap().external_id = Some(ext.to_string());
+    }
+    Ok(Json(wallet_json(&id, &inner.wallets[&id])))
 }
 
 async fn rpc(
@@ -207,7 +290,7 @@ async fn rpc(
         .and_then(|t| B64.decode(t).ok())
         .ok_or_else(|| err(StatusCode::BAD_REQUEST, "params.transaction: base64"))?;
     let inner = f.inner.lock().unwrap();
-    let (kp, policy_ids) = inner
+    let FakeWallet { kp, policy_ids, .. } = inner
         .wallets
         .get(&id)
         .ok_or_else(|| err(StatusCode::NOT_FOUND, "wallet not found"))?;

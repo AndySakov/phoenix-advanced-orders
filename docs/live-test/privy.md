@@ -20,3 +20,10 @@ The live instance must run with Privy on: wrap `pao app` in `2password run` with
 3. Every server check and the page's own byte check pass. Rebuild: the same wallet address comes back.
 
 Failure case: with the env vars unset, health says `"local"` and the review has no "Delegate key" row (the local key, as before).
+
+## Enable trading works on every click (idempotency fix)
+1. On https://ratchet-app.teminife.com connect the owner wallet, open a trader account and click Enable trading. The review shows "Delegate key" with a Privy wallet address. There is no "Couldn't build it: Privy failed ... Idempotency key was reused" error.
+2. Click Rebuild, and Enable trading again after a reload. The same wallet address comes back every time.
+3. For a trader that already had a wallet (yours, `27M9AcPRL…BpUh`, is `DfpXHB…huHP`), the review shows that address, not a new one.
+
+Failure case: a trader not owned by the connected wallet gets no Privy wallet, and the review's owner check fails.
