@@ -76,6 +76,10 @@ At https://ratchet-app.teminife.com, Watch trader PFaQCgKcY7Zq46Svam4GPveopudgUU
 6. Transactions tab: chips All / Fills / Orders / System with counts. System lists "Connected to live prices" (and "Lost live prices, reconnecting" / "Reconnected…" if the server restarts). Fills with none: "No fills yet."
 7. Failure cases: a price of 0 says "Enter a price above zero."; a webhook that isn't https:// says "The webhook must be an https:// address."; with notifications blocked, browser order alerts say so and price alerts show on the page instead.
 
+## Fresh UI after a deploy
+1. `curl -sI https://ratchet-app.teminife.com/app.js | grep -i cache-control` prints `cache-control: no-cache`; same for `/app.css` and `/`.
+2. After a UI PR merges and `pao app` restarts, a normal reload of https://ratchet-app.teminife.com shows the new page, with no old styles next to new markup.
+3. Failure case (before this change): no Cache-Control header, `cf-cache-status: HIT` with a four-hour max-age, and the page could load a new app.js with an old app.css.
 ## No internal terms on screen
 1. Start page, Play the demo: the note under the header reads "Demo: ten minutes of real Phoenix prices from 6 Dec, shifted to today's prices." No file path, no rebasing numbers.
 2. Transactions and Open orders read "stop on Phoenix at 60.38", "Phoenix fills the stop", "shortly after"; never slot numbers, keeper, backstop, engine, native, "not simulated" or file names.
