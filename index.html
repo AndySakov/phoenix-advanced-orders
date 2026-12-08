@@ -45,7 +45,7 @@
   <figure class="panel board" id="hero-board">
     <canvas role="img" aria-label="Phoenix's recorded SOL price over ten minutes, with Ratchet's stop climbing behind it in green, and BTC below"></canvas>
     <figcaption class="board-foot">
-      <button class="play" type="button" aria-pressed="false"><svg viewBox="0 0 16 16" aria-hidden="true"><path class="i-play" d="M4 2.5v11L13 8z"/><path class="i-pause" d="M4 2.5h3v11H4zM9 2.5h3v11H9z"/></svg><span class="play-label">Play the tape</span></button>
+      <button class="play" type="button" aria-pressed="false"><svg viewBox="0 0 16 16" aria-hidden="true"><path class="i-play" d="M4 2.5v11L13 8z"/><path class="i-pause" d="M4 2.5h3v11H4zM9 2.5h3v11H9z"/></svg><span class="play-label">Play the demo</span></button>
       <p class="outcome">Stop <span class="num">55.80</span> → <span class="num g">56.36</span>, <span class="num g">+$10.14</span> on 18.11 SOL</p>
     </figcaption>
     <p class="board-fail" hidden>The recording didn't load. Reload the page.</p>
@@ -75,13 +75,13 @@
 <section class="sec" id="try" aria-labelledby="try-title">
   <p class="kicker">Try it</p>
   <h2 id="try-title">Set your own stop and play it back</h2>
-  <p class="sub">Change the trail or add a BTC trigger. The tape replays with the engine's exact rules.</p>
+  <p class="sub">Change the trail or add a BTC trigger. The demo replays with the engine's exact rules.</p>
   <div class="panel try">
     <div class="board" id="try-board">
       <canvas role="img" aria-label="SOL price with your trailing stop in green and BTC below with your trigger level"></canvas>
       <div class="board-foot">
-        <button class="play" type="button" aria-pressed="false"><svg viewBox="0 0 16 16" aria-hidden="true"><path class="i-play" d="M4 2.5v11L13 8z"/><path class="i-pause" d="M4 2.5h3v11H4zM9 2.5h3v11H9z"/></svg><span class="play-label">Play the tape</span></button>
-        <label class="scrub"><span class="sr">Position in the tape</span><input type="range" min="0" max="2662" step="1" value="2662"></label>
+        <button class="play" type="button" aria-pressed="false"><svg viewBox="0 0 16 16" aria-hidden="true"><path class="i-play" d="M4 2.5v11L13 8z"/><path class="i-pause" d="M4 2.5h3v11H4zM9 2.5h3v11H9z"/></svg><span class="play-label">Play the demo</span></button>
+        <label class="scrub"><span class="sr">Position in the demo</span><input type="range" min="0" max="2662" step="1" value="2662"></label>
         <span class="clock num" aria-hidden="true">9:58 / 9:58</span>
       </div>
       <p class="board-fail" hidden>The recording didn't load. Reload the page.</p>
@@ -179,6 +179,6 @@
 </footer>
 
 <script src="assets/engine.js?v=a5fc738dd1"></script>
-<script src="assets/app.js?v=40f1b9e9b7"></script>
+<script src="assets/app.js?v=fd75655f7d"></script>
 </body>
 </html>

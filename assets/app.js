@@ -151,7 +151,7 @@
     function setPlaying(on) {
       playing = on;
       play.setAttribute("aria-pressed", String(on));
-      playLabel.textContent = on ? "Pause" : (cursor >= tape.length - 1 ? "Replay the tape" : "Resume");
+      playLabel.textContent = on ? "Pause" : (cursor >= tape.length - 1 ? "Replay the demo" : "Resume");
       cancelAnimationFrame(raf);
       if (on) {
         if (cursor >= tape.length - 1) cursor = 0;
