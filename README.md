@@ -301,6 +301,21 @@ its trader account. Two saved runs over `data/marks/sol-btc-fresh-600s.det` (rec
 - `data/shadow/demo-replay-4jFc9m-ours.txt`: the Flight-wrapped ratchet succeeds, and every
   fee-paying close fails with `TraderCapabilityDenied`.
 
+### App server
+
+`pao app` serves the app's JSON API and its UI (`crates/pao/web/`) on this machine, in
+shadow mode: every transaction is simulated against mainnet and nothing is sent from it.
+Delegate and revoke return an unsigned transaction for the user's own wallet to sign.
+
+```
+pao app [--port 8400] [--bind 127.0.0.1] [--web DIR]
+```
+
+Run it from the repo root (it reads `data/`). Routes are listed in
+`crates/pao/src/app/types.rs` and `docs/progress/app-server.md`. Routes still answering with
+stub data are listed in `GET /api/health` under `stubs`, and stubbed objects carry
+`"stub": true`.
+
 ## Architecture
 
 ```
