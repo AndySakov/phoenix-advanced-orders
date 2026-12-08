@@ -180,6 +180,17 @@ export function createMock() {
         if (hit) fire(o, pos, m, `${o.view.params.ref_symbol} ${r.toFixed(2)} went ${o.view.params.direction} ${o.view.params.level}`);
       } else if (o.view.kind === "time_exit") {
         if (now >= o.view.params.at_unix_ms) fire(o, pos, m, "exit time reached");
+      } else if (o.view.kind === "scale_out") {
+        o.hit ||= new Set();
+        for (const l of o.view.params.levels) {
+          if (o.hit.has(l.price) || !(long ? m >= l.price : m <= l.price)) continue;
+          o.hit.add(l.price);
+          const lots = Math.floor((pos.base_lots * l.pct) / 100), quote = lots * (pos.size / pos.base_lots) * m, pfee = quote * 0.0004;
+          fees += (quote - pfee) * 0.0005; fills += 1;
+          emit({ type: "step", order_id: o.view.order_id, kind: "scale_out", step: "level", slot, detail: `mark ${m.toFixed(2)} reached ${l.price}: close ${l.pct}%` });
+          emit({ type: "sim", order_id: o.view.order_id, ok: true, units: 61200, error: null, fill: { lots, avg_price: m, quote_usdc: quote, phoenix_fee_usdc: pfee, builder_fee_usdc: (quote - pfee) * 0.0005 }, stop_after: null });
+        }
+        if (o.hit.size === o.view.params.levels.length) { o.view.state = "done"; o.view.detail = "every level fired"; emit({ type: "order", order: orderView(o) }); }
       } else if (o.view.kind === "drawdown_guard") {
         if ((pos.unrealized_pnl_usdc ?? 0) <= -o.view.params.max_loss_usdc) fire(o, pos, m, `loss ${(-pos.unrealized_pnl_usdc).toFixed(2)} USDC reached the limit`);
       }
