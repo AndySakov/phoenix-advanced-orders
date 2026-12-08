@@ -637,6 +637,24 @@ struct ChainWire {
     builder_account: Pubkey,
 }
 
+impl crate::live::SimulateExact for ChainWire {
+    fn simulate_exact<'a>(
+        &'a self,
+        tx: &'a [u8],
+        trader: Pubkey,
+        symbol: &'a str,
+    ) -> futures::future::BoxFuture<'a, anyhow::Result<LiveSim>> {
+        Box::pin(simulate_live(
+            &self.rpc,
+            self.metadata,
+            self.builder_account,
+            tx,
+            trader,
+            symbol,
+        ))
+    }
+}
+
 impl Wire for ChainWire {
     async fn latest_blockhash(&self) -> anyhow::Result<solana_message::Hash> {
         let r = self
@@ -667,13 +685,18 @@ impl Wire for ChainWire {
 
     async fn land(
         &self,
-        _ticket: Ticket,
+        ticket: Ticket,
         trader: Pubkey,
         build: Build<'_>,
     ) -> anyhow::Result<Landed> {
-        let signer = crate::live::PrivySigner {
+        let privy = crate::live::PrivySigner {
             privy: &self.privy,
             trader,
+        };
+        let signer = crate::live::SimulateFirst {
+            ticket: &ticket,
+            sim: self,
+            signer: &privy,
         };
         crate::landing::land(&crate::landing::Rpc::new(self.rpc.url()), &signer, build).await
     }

@@ -604,3 +604,154 @@ async fn a_send_that_may_still_land_blocks_the_trader_until_the_chain_settles_it
     assert!(gate.send(&wire, &close_check(), &build, 0).await.is_ok());
     assert_eq!(wire.landed.borrow().len(), 2);
 }
+
+/// Landing's RPC: a 10,000 micro-lamport fee market, every send confirmed at once.
+#[derive(Default)]
+struct FakeLandingRpc {
+    sent: RefCell<Vec<Vec<u8>>>,
+}
+
+impl crate::landing::LandingRpc for FakeLandingRpc {
+    async fn recent_fees(&self, _: &[Pubkey]) -> anyhow::Result<Vec<u64>> {
+        Ok(vec![10_000])
+    }
+    async fn latest_blockhash(&self) -> anyhow::Result<(Hash, u64)> {
+        Ok((Hash::new_from_array([3; 32]), 1_000))
+    }
+    async fn block_height(&self) -> anyhow::Result<u64> {
+        Ok(0)
+    }
+    async fn signature_status(
+        &self,
+        _: &Signature,
+        _: bool,
+    ) -> anyhow::Result<Option<crate::landing::SigStatus>> {
+        Ok(Some(crate::landing::SigStatus {
+            slot: 1,
+            confirmation: crate::landing::Confirmation::Confirmed,
+            err: None,
+        }))
+    }
+    async fn send(&self, tx: &[u8]) -> Result<(), crate::landing::SendError> {
+        self.sent.borrow_mut().push(tx.to_vec());
+        Ok(())
+    }
+}
+
+/// Records every transaction it simulates and answers with `sim`.
+struct RecordingSim {
+    sim: LiveSim,
+    seen: std::sync::Mutex<Vec<Vec<u8>>>,
+}
+
+impl SimulateExact for RecordingSim {
+    fn simulate_exact<'a>(
+        &'a self,
+        tx: &'a [u8],
+        _: Pubkey,
+        _: &'a str,
+    ) -> futures::future::BoxFuture<'a, anyhow::Result<LiveSim>> {
+        self.seen.lock().unwrap().push(tx.to_vec());
+        let sim = self.sim.clone();
+        Box::pin(async move { Ok(sim) })
+    }
+}
+
+/// Signs anything with a fixed signature, recording what it signed.
+#[derive(Default)]
+struct RecordingSigner {
+    signed: std::sync::Mutex<Vec<Vec<u8>>>,
+}
+
+impl LiveSigner for RecordingSigner {
+    fn sign(
+        &self,
+        mut tx: VersionedTransaction,
+    ) -> futures::future::BoxFuture<'_, anyhow::Result<VersionedTransaction>> {
+        Box::pin(async move {
+            self.signed.lock().unwrap().push(wire(&tx));
+            tx.signatures = vec![Signature::from([1; 64])];
+            Ok(tx)
+        })
+    }
+}
+
+/// Lands a real 100-lot close through `landing::land_with`, which adds the priority fee
+/// between building the transaction and signing it. Returns what was simulated, signed and
+/// sent, the unsigned transaction as built, and the result.
+async fn land_a_close(
+    position_after: Option<i64>,
+) -> (
+    Vec<Vec<u8>>,
+    Vec<Vec<u8>>,
+    Vec<Vec<u8>>,
+    Vec<u8>,
+    anyhow::Result<Landed>,
+) {
+    let ixs = close_attempt_ixs(100).await;
+    let mut gate = Gate::new(config());
+    let ticket = gate
+        .reserve(&FakeWire::ok(382), &close_check(), 0)
+        .await
+        .unwrap();
+    let sim = RecordingSim {
+        sim: LiveSim {
+            position_after,
+            fill_usdc: 10.0,
+            ..LiveSim::default()
+        },
+        seen: Default::default(),
+    };
+    let privy = RecordingSigner::default();
+    let rpc = FakeLandingRpc::default();
+    let build = |h: Hash| live_transaction(&ixs, wallet(), h);
+    let landed = crate::landing::land_with(
+        &rpc,
+        &SimulateFirst {
+            ticket: &ticket,
+            sim: &sim,
+            signer: &privy,
+        },
+        build,
+        crate::landing::Timing {
+            poll: std::time::Duration::from_millis(1),
+            attempt_deadline: std::time::Duration::from_secs(1),
+        },
+    )
+    .await;
+    let built = wire(&build(Hash::new_from_array([3; 32])));
+    (
+        sim.seen.into_inner().unwrap(),
+        privy.signed.into_inner().unwrap(),
+        rpc.sent.into_inner(),
+        built,
+        landed,
+    )
+}
+
+#[tokio::test]
+async fn the_transaction_simulated_is_the_one_signed_and_sent_priority_fee_included() {
+    let (simulated, signed, sent, built, landed) = land_a_close(Some(382)).await;
+    assert_eq!(landed.unwrap().status, Status::Confirmed);
+    assert_eq!(simulated.len(), 1);
+    assert_eq!(sent.len(), 1);
+    // Byte for byte: the simulated transaction is the one Privy signed, and the sent one is
+    // it with the signature filled in.
+    assert_eq!(signed, simulated);
+    assert_eq!(sent[0][65..], simulated[0][65..]);
+    assert_eq!(sent[0][1..65], [1; 64]);
+    // And it isn't the transaction as built: landing added the priority fee first.
+    assert_ne!(simulated[0], built);
+    assert!(simulated[0].len() > built.len());
+}
+
+#[tokio::test]
+async fn nothing_is_signed_or_sent_when_the_final_transaction_breaks_a_limit() {
+    // With the fee in, the close would leave the position bigger than before.
+    let (simulated, signed, sent, _, landed) = land_a_close(Some(582)).await;
+    let e = format!("{:#}", landed.unwrap_err());
+    assert!(e.contains("refused to sign the final transaction"), "{e}");
+    assert_eq!(simulated.len(), 1);
+    assert!(signed.is_empty());
+    assert!(sent.is_empty());
+}
