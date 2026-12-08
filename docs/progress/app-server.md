@@ -23,6 +23,12 @@ with `tower::ServiceExt::oneshot`). Dispatch in `bin/pao.rs` is one line.
   orders per client, 2,000 stored orders (oldest finished evicted). The bucket table is
   capped at 10,000 clients; past that, new clients share one bucket. Body limit 16 KiB. Nothing in the server signs or sends.
 
+## Live instance and tunnel
+BLOCKED (Temi): once #32 merges, `live.sh` must start the server with
+`pao app --port 8400 --public-host ratchet-app.teminife.com`, or the Cloudflare Tunnel
+(which forwards `Host: ratchet-app.teminife.com` to 127.0.0.1:8400) gets 403. Without the
+flag the server answers only to 127.0.0.1 / localhost.
+
 ## Contract notes for app-ui
 - `Review.tx_base64` is `null` when nothing was built (stub, or a check refused).
 - Errors are `{ "error": "..." }` with 400 (bad input), 404 (no such order), 413 (body too
