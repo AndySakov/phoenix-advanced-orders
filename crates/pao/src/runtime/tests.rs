@@ -136,6 +136,10 @@ fn render(events: &[Published]) -> Vec<String> {
 }
 
 async fn run_demo_world(fake: Fake) -> (Vec<Published>, Vec<Tx>) {
+    run_world(fake, None).await
+}
+
+async fn run_world(fake: Fake, backstop_tries: Option<u32>) -> (Vec<Published>, Vec<Tx>) {
     let (tx, mut rx) = broadcast::channel(1 << 16);
     let shadow = Rc::new(fake);
     let mut world = World::new(
@@ -148,7 +152,10 @@ async fn run_demo_world(fake: Fake) -> (Vec<Published>, Vec<Tx>) {
         },
         "o",
     );
-    for order in demo_orders(DEMO_TRADER) {
+    if let Some(n) = backstop_tries {
+        world.limit_backstop(n);
+    }
+    for order in demo_orders(DEMO_TRADER, 46_100.0) {
         world.add(order, 0).await.unwrap();
     }
     for (arrived, tick) in tape() {
@@ -343,6 +350,10 @@ impl MarkSource for TestMarks {
         self.0.send((symbols.to_vec(), out))?;
         Ok(())
     }
+
+    async fn latest(&mut self, _: &[String]) -> BTreeMap<String, f64> {
+        BTreeMap::new()
+    }
 }
 
 fn spawn_runtime() -> (Runtime, std::sync::mpsc::Receiver<Feed>) {
@@ -387,7 +398,7 @@ async fn live_orders_are_listed_driven_by_the_feed_and_cancelled() {
         .await
         .unwrap_err();
     assert_eq!(err, "drawdown_guard orders aren't in the runtime yet");
-    let [trail, cross] = demo_orders(DEMO_TRADER).try_into().unwrap();
+    let [trail, cross] = demo_orders(DEMO_TRADER, 46_100.0).try_into().unwrap();
     assert_eq!(rt.add_order(trail).await.unwrap(), "ord-1");
     let (symbols, feed) = subscribed.recv().unwrap();
     assert_eq!(symbols, ["SOL"]);
@@ -475,6 +486,7 @@ async fn a_demo_session_streams_the_replay_to_its_subscribers_only() {
     assert_eq!(
         steps,
         [
+            "demo-2 source",
             "demo-2-ord-1 armed",
             "demo-2-ord-2 fired",
             "demo-2-ord-2 close",
@@ -517,7 +529,42 @@ async fn mainnet_demo_simulates_against_the_live_account() {
     }
 }
 
-async fn run_world(fake: Fake, orders: Vec<OrderSpec>) -> (Vec<Published>, Vec<Tx>) {
+#[tokio::test]
+async fn a_demo_stops_the_backstop_after_three_closes_that_leave_the_position_open() {
+    let (events, sims) = run_world(Fake::new(false), Some(world::DEMO_BACKSTOP_TRIES)).await;
+    // The ratchet, three cross closes, three backstop closes.
+    assert_eq!(sims.len(), 7);
+    let lines = render(&events);
+    assert_eq!(
+        lines.last().unwrap(),
+        "o1 order Error: the backstop closed 3 times and the position is still 482 lots: this demo stops retrying here (a live order keeps retrying every 20 slots)"
+    );
+}
+
+#[test]
+fn rebasing_moves_the_recorded_marks_onto_todays_prices() {
+    let today = BTreeMap::from([("SOL".to_string(), 59.02), ("BTC".to_string(), 46_382.0)]);
+    let (rebased, factors) = world::rebase(&tape(), &today, metadata());
+    assert_eq!(factors.keys().collect::<Vec<_>>(), ["BTC", "SOL"]);
+    let sol: Vec<f64> = rebased
+        .iter()
+        .filter(|(_, t)| t.symbol == "SOL")
+        .map(|(_, t)| t.mark_price)
+        .collect();
+    assert_eq!(sol[0], 59.02);
+    // The recorded low, 61.69: 61.69 * 59.02 / 61.87 = 58.848..., the nearest tick 58.85.
+    assert_eq!(sol.iter().copied().fold(f64::MAX, f64::min), 58.85);
+    assert_eq!(rebased.len(), tape().len());
+    assert_eq!(
+        world::source_note(&tape(), &factors, metadata()),
+        "replaying the marks recorded on 2026-12-06 (data/marks/sol-btc-fresh-600s.det), each market's moves rebased onto its mark now: BTC 46179 → 46382 (×1.0044), SOL 61.87 → 59.02 (×0.9539). Simulations run against today's accounts and book. Shadow mode: nothing is sent"
+    );
+    let (same, none) = world::rebase(&tape(), &BTreeMap::new(), metadata());
+    assert!(none.is_empty());
+    assert_eq!(same, tape());
+}
+
+async fn run_orders(fake: Fake, orders: Vec<OrderSpec>) -> (Vec<Published>, Vec<Tx>) {
     let (tx, mut rx) = broadcast::channel(1 << 16);
     let shadow = Rc::new(fake);
     let mut world = World::new(
@@ -558,7 +605,7 @@ async fn a_bracket_takes_profit_then_the_backstop_closes_and_its_legs_are_cancel
         trail_bps: 20,
         take_profit_price: 61.88,
     };
-    let (events, sims) = run_world(Fake::new(true), vec![bracket]).await;
+    let (events, sims) = run_orders(Fake::new(true), vec![bracket]).await;
     assert_eq!(
         render(&events),
         [
@@ -594,7 +641,7 @@ async fn a_bracket_whose_stop_crosses_first_never_takes_profit() {
         trail_bps: 20,
         take_profit_price: 62.5,
     };
-    let (events, _) = run_world(Fake::new(true), vec![bracket]).await;
+    let (events, _) = run_orders(Fake::new(true), vec![bracket]).await;
     let lines = render(&events);
     assert!(
         lines.contains(&"o1 step crossed @478301912: mark 61.73 reached the stop leg 61.74: Phoenix's keeper fires it and retires the take-profit leg (not simulated); backstop due at slot 478301932".to_string()),
@@ -610,7 +657,7 @@ async fn a_bracket_with_its_take_profit_below_a_longs_mark_is_an_error_at_the_fi
         trail_bps: 20,
         take_profit_price: 61.0,
     };
-    let (events, sims) = run_world(Fake::new(true), vec![bracket]).await;
+    let (events, sims) = run_orders(Fake::new(true), vec![bracket]).await;
     assert!(sims.is_empty());
     assert!(render(&events).contains(
         &"o1 order Error: couldn't arm at mark 61.87: the take-profit is at or through the mark"
@@ -624,7 +671,7 @@ async fn a_time_exit_closes_its_share_once_at_its_time() {
         at_unix_ms: TAPE_START_MS + 60_000,
         close_pct: 50,
     };
-    let (events, sims) = run_world(Fake::new(true), vec![exit]).await;
+    let (events, sims) = run_orders(Fake::new(true), vec![exit]).await;
     assert_eq!(
         render(&events),
         [
@@ -655,7 +702,7 @@ async fn a_time_exit_whose_closes_fail_gives_up_after_three() {
         at_unix_ms: TAPE_START_MS + 60_000,
         close_pct: 50,
     };
-    let (events, sims) = run_world(Fake::new(false), vec![exit]).await;
+    let (events, sims) = run_orders(Fake::new(false), vec![exit]).await;
     assert_eq!(sims.len(), 3);
     assert_eq!(
         render(&events).last().unwrap(),
@@ -669,7 +716,7 @@ async fn a_time_exit_after_the_tape_never_fires() {
         at_unix_ms: TAPE_START_MS + 3_600_000,
         close_pct: 100,
     };
-    let (events, sims) = run_world(Fake::new(true), vec![exit]).await;
+    let (events, sims) = run_orders(Fake::new(true), vec![exit]).await;
     assert!(sims.is_empty());
     assert_eq!(
         render(&events),

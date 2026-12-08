@@ -1,0 +1,8 @@
+# [ladder] scale-out
+
+Library only so far, nothing in the app yet. From `~/Code/rust/pao-live`:
+- `cargo test -p pao --lib orders::scale_out` -> 16 passed.
+- Failure case: `bad_ladders_are_refused` covers levels over 100%, a zero or negative price, and duplicate levels.
+- Shadow run against a real SOL long (simulated, nothing sent): `cargo run -q --bin shadow -- scale-out PFaQCgKcY7Zq46Svam4GPveopudgUUD8cTvTXjjpibG SOL data/marks/sol-btc-600s.det 56.50:30 56.75:30 57.00:40 --stand-in-builder`
+  -> three `fired` lines (56.5, 56.75, 57), closes of 90, 91 and 121 lots each `ok, 1 fill(s)`, three `taken` lines, last `position at the end 0 lots (started 302)`. Saved: `data/shadow/scale-out-long-PFaQCg-stand-in.txt`. The trader's position may have changed since; any SOL long from `scout traders SOL` works.
+- Failure case: the same without `--stand-in-builder` (our builder isn't onboarded) -> every close `FAILED ... TraderCapabilityDenied`, retries ask for what is owed and never more (90, then 181, then 302), end `302 lots (started 302)`. Saved: `data/shadow/scale-out-long-PFaQCg-ours.txt`.

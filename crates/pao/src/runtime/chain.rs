@@ -29,6 +29,8 @@ pub struct ChainShadow {
     rpc: SolanaRpc,
     metadata: &'static PhoenixMetadata,
     executor: Executor<'static>,
+    /// The builder's trader account (pda 0, sub 0): the only place a builder fee goes.
+    builder_account: Pubkey,
 }
 
 impl ChainShadow {
@@ -41,6 +43,7 @@ impl ChainShadow {
             rpc: SolanaRpc::from_env(),
             metadata,
             executor: Executor::new(metadata, store, builder),
+            builder_account: phoenix_rise::ix::prelude::get_trader_address(&builder, 0, 0),
         }
     }
 
@@ -204,25 +207,14 @@ impl ChainShadow {
             return Ok(SimResult {
                 ok: false,
                 units: sim.units_consumed,
-                error: Some(crate::report::fill_report(&sim, who.trader, asset_id)?),
+                error: Some(explain(crate::report::fill_report(
+                    &sim, who.trader, asset_id,
+                )?)),
                 fill: None,
                 stop_after: None,
             });
         }
-        let mut fill = FillLots::default();
-        for e in &sim.events {
-            match e {
-                MarketEvent::TradeSummary(t) if t.trader == who.trader.to_bytes() => {
-                    fill.base_lots += t.base_lots_filled.as_inner();
-                    fill.quote_lots += t.quote_lots_filled.as_inner();
-                    fill.phoenix_fee += t.fee_in_quote_lots.as_inner();
-                }
-                MarketEvent::TraderCollateralTransferred(t) => {
-                    fill.builder_fee += t.amount.as_inner();
-                }
-                _ => {}
-            }
-        }
+        let fill = fill_from_events(&sim.events, who.trader, self.builder_account);
         Ok(SimResult {
             ok: true,
             units: sim.units_consumed,
@@ -232,6 +224,40 @@ impl ChainShadow {
             fill: Some(fill),
             stop_after: None,
         })
+    }
+}
+
+/// What `trader` filled in a simulation's events. Only a collateral transfer from the
+/// trader into the builder's trader account counts as the builder fee.
+fn fill_from_events(events: &[MarketEvent], trader: Pubkey, builder_account: Pubkey) -> FillLots {
+    let mut fill = FillLots::default();
+    for e in events {
+        match e {
+            MarketEvent::TradeSummary(t) if t.trader == trader.to_bytes() => {
+                fill.base_lots += t.base_lots_filled.as_inner();
+                fill.quote_lots += t.quote_lots_filled.as_inner();
+                fill.phoenix_fee += t.fee_in_quote_lots.as_inner();
+            }
+            MarketEvent::TraderCollateralTransferred(t)
+                if t.src_trader == trader.to_bytes()
+                    && t.dst_trader == builder_account.to_bytes() =>
+            {
+                fill.builder_fee += t.amount.as_inner();
+            }
+            _ => {}
+        }
+    }
+    fill
+}
+
+/// Adds what a known failure means.
+fn explain(error: String) -> String {
+    if error.contains("CapabilityDenied") {
+        format!(
+            "{error}: Phoenix hasn't onboarded our Flight builder's trader account, so it can't take the builder fee a fill pays it, and Phoenix refuses the fill"
+        )
+    } else {
+        error
     }
 }
 
@@ -315,5 +341,64 @@ impl MarkSource for LiveMarks {
             }
         });
         Ok(())
+    }
+
+    async fn latest(&mut self, symbols: &[String]) -> BTreeMap<String, f64> {
+        let until = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut out = BTreeMap::new();
+        let Ok((_feed, mut rx)) = crate::feed::subscribe(symbols, until) else {
+            return out;
+        };
+        while out.len() < symbols.len() {
+            match rx.recv().await {
+                Some(t) if t.mark_price > 0.0 => {
+                    out.insert(t.symbol, t.mark_price);
+                }
+                Some(_) => {}
+                None => break,
+            }
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use phoenix_rise::events::market_events::TraderCollateralTransferredEvent;
+    use phoenix_rise::math::quantities::{QuoteLots, SignedQuoteLots};
+
+    use super::*;
+
+    fn transfer(src: Pubkey, dst: Pubkey, amount: u64) -> MarketEvent {
+        MarketEvent::TraderCollateralTransferred(TraderCollateralTransferredEvent {
+            authority: src.to_bytes(),
+            amount: QuoteLots::new(amount),
+            src_trader: src.to_bytes(),
+            src_trader_sequence_number: 0,
+            src_trader_prev_sequence_number_slot: 0,
+            src_trader_new_collateral_balance: SignedQuoteLots::new(0),
+            dst_trader: dst.to_bytes(),
+            dst_trader_sequence_number: 0,
+            dst_trader_prev_sequence_number_slot: 0,
+            dst_trader_new_collateral_balance: SignedQuoteLots::new(0),
+        })
+    }
+
+    #[test]
+    fn only_a_transfer_from_the_trader_to_our_builder_is_a_builder_fee() {
+        let (trader, builder, other) = (
+            Pubkey::new_from_array([1; 32]),
+            Pubkey::new_from_array([2; 32]),
+            Pubkey::new_from_array([3; 32]),
+        );
+        let events = [
+            transfer(trader, builder, 37_212),
+            transfer(trader, other, 1_000),
+            transfer(other, builder, 500),
+        ];
+        assert_eq!(
+            fill_from_events(&events, trader, builder).builder_fee,
+            37_212
+        );
     }
 }

@@ -32,6 +32,9 @@ use crate::trailing::PositionSide;
 /// The recording the demo replays.
 pub const DEMO_TAPE: &str = "data/marks/sol-btc-fresh-600s.det";
 
+/// When [`DEMO_TAPE`] was recorded.
+pub const DEMO_TAPE_RECORDED: &str = "2026-12-06";
+
 /// The demo's default trader: a public SOL long with a delegated position authority and a
 /// live native stop, used by the saved `pao demo` runs over the same recording.
 pub const DEMO_TRADER: &str = "4jFc9mvciEyVPYmtRMkvt9x935i7K75uj55GwngHvMAF";
@@ -320,9 +323,14 @@ pub trait Shadow {
     async fn simulate(&self, who: &TraderInfo, tx: &Tx) -> SimResult;
 }
 
-/// Starts mark subscriptions: each mark of `symbols` goes to `out`.
+/// Mark subscriptions.
+#[allow(async_fn_in_trait)]
 pub trait MarkSource {
+    /// Starts sending each mark of `symbols` to `out`.
     fn subscribe(&mut self, symbols: &[String], out: mpsc::Sender<MarkTick>) -> anyhow::Result<()>;
+    /// Each of `symbols`' mark now, as far as it can tell within a few seconds (missing ones
+    /// are left out).
+    async fn latest(&mut self, symbols: &[String]) -> BTreeMap<String, f64>;
 }
 
 /// The demo's recording and default trader.
