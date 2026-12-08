@@ -146,19 +146,12 @@ function startView() {
   const samples = h("div.stack", h("p.muted", "Loading delegated traders with open positions..."));
   const pasteInput = h("input#paste", { type: "text", placeholder: "Trader account address", autocomplete: "off", spellcheck: "false", "aria-label": "Trader account address" });
   const pasteErr = h("p.bad.small", { hidden: true });
-  const replayCopy = h("p", "Ten minutes of Phoenix's SOL and BTC marks, recorded on mainnet, replayed against a sample trader with an 80 bps trailing stop and a BTC cross order.");
-  Promise.resolve(healthReady).then(() => {
-    const stubbed = (S.health?.stubs || []).includes("demo_engine");
-    replayCopy.append(stubbed
-      ? " For now the server streams the recorded marks only; the orders' steps and transactions join once the engine is wired in."
-      : " You see the same marks, steps and transactions as a live run.");
-  });
 
   main.replaceChildren(h("div.start",
     panel("Your accounts", mine, ".s-accounts"),
-    panel("Replay the recorded tape",
-      replayCopy,
-      h("button.plate.plate-primary", { type: "button", onclick: startDemo }, "Play the replay"),
+    panel("Play the demo",
+      h("p", "Ten minutes of Phoenix mainnet marks, played against a sample trader with a trailing stop and a BTC cross order."),
+      h("button.plate.plate-primary.demo-go", { type: "button", onclick: startDemo }, "Play the demo"),
       ".s-replay"),
     panel("Watch a public trader",
       h("p.muted", "Read-only: see any trader's positions and native stops, and arm orders against them. Nothing can be signed for an account you don't own."),
@@ -227,7 +220,7 @@ async function startDemo(ev) {
     location.hash = `#/demo/${encodeURIComponent(r.session_id)}${shown ? `?trader=${encodeURIComponent(shown)}` : ""}`;
   } catch (e) {
     b.disabled = false;
-    toast(`Couldn't start the replay: ${e.message}`);
+    toast(`Couldn't start the demo: ${e.message}`);
   }
 }
 
@@ -244,20 +237,22 @@ function traderView(traderAddr, sessionId) {
     tabs: h("div.tabs", { role: "tablist", "aria-label": "Market" }),
     acctTabs: h("div.acct-tabs", { role: "tablist", "aria-label": "Account" }),
   };
-  const alerts = h("div", alertsPanel(sessionId ? { session: sessionId } : { trader: traderAddr }));
+  const alerts = h("div.alerts-wrap", alertsPanel(sessionId ? { session: sessionId } : { trader: traderAddr }));
   const bodies = { positions: els.positions, orders: els.orders, alerts, tx: els.tx };
   for (const [k, b] of Object.entries(bodies)) { b.id = `acct-${k}`; b.setAttribute("role", "tabpanel"); }
   main.replaceChildren(h("div.trader",
     els.head, els.summary, els.note, els.review,
     h("div.cols",
+      h("div.colmain",
       h("section.panel.live.p-live",
         h("div.panelhead", h("h2", "Live"), els.tabs, els.streamState),
         els.chart,
         h("p.legend.small", h("span", h("span.key.k-mark"), "mark"), h("span", h("span.key.k-stop"), "our stop"), h("span", h("span.key.k-native"), "native stop on the account")),
       ),
+      h("section.panel.acct.p-acct", els.acctTabs, ...Object.values(bodies)),
+      ),
       panel("Arm an order", els.ticket, ".p-ticket"),
     ),
-    h("section.panel.acct.p-acct", els.acctTabs, ...Object.values(bodies)),
   ));
 
   const isOwner = () => S.session && V.trader && S.session.account.address === V.trader.owner;
@@ -590,9 +585,6 @@ function traderView(traderAddr, sessionId) {
       }
       pushFeed({ kind: "orders", text: `${KIND_LABEL[e.kind] || e.kind} ${e.order_id}: ${e.step}${e.detail ? `, ${e.detail}` : ""}`, symbol: V.orders.get(e.order_id)?.symbol });
     } else if (e.type === "sim") {
-      e._t = Date.now();
-      V.sims.unshift(e);
-      if (V.sims.length > 300) V.sims.length = 300;
       const o = V.orders.get(e.order_id);
       const sym = o?.symbol || V.symbol;
       if (e.stop_after != null && sym) {
