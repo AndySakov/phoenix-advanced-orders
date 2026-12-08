@@ -231,12 +231,12 @@ function traderView(traderAddr, sessionId) {
     symbol: null, kind: "trailing",
   };
   const els = {
-    head: h("div.thead"), review: h("div"), positions: h("div"), orders: h("div"), ticket: h("div"),
+    head: h("div.thead"), note: h("div"), review: h("div"), positions: h("div"), orders: h("div"), ticket: h("div"),
     chart: h("div.chartwrap"), events: h("ol.events"), sims: h("div"), fees: h("div"), streamState: h("span.small.muted", "connecting..."),
     tabs: h("div.tabs", { role: "tablist", "aria-label": "Market" }),
   };
   main.replaceChildren(h("div.trader",
-    els.head, els.review,
+    els.head, els.note, els.review,
     h("div.cols",
       h("div.colmain",
         h("section.panel.live.p-live",
@@ -329,7 +329,7 @@ function traderView(traderAddr, sessionId) {
       h("thead", h("tr", h("th", "Time"), h("th", "Order"), h("th", "Result"), h("th.r", "Units"), h("th.r", "Filled lots"), h("th.r", "Avg price"), h("th.r", "Quote USDC"), h("th.r", "Phoenix fee"), h("th.r", "Builder fee"), h("th.r", "Stop after"))),
       h("tbody", V.sims.slice(0, 100).map((s) => h("tr",
         h("td.mono.small", fmt.time(s._t)), h("td.mono.small", s.order_id),
-        h("td", s.ok ? h("span.ok", "succeeded") : h("span.bad", { title: s.error || "" }, `failed: ${s.error || "unknown"}`)),
+        h("td.result", s.ok ? h("span.ok", "succeeded") : h("span.bad", `failed: ${s.error || "unknown"}`)),
         h("td.r.mono", fmt.num(s.units)),
         h("td.r.mono", s.fill ? fmt.num(s.fill.lots) : "–"), h("td.r.mono", s.fill ? fmt.price(s.fill.avg_price) : "–"),
         h("td.r.mono", s.fill ? fmt.usd(s.fill.quote_usdc) : "–"), h("td.r.mono", s.fill ? fmt.usd6(s.fill.phoenix_fee_usdc) : "–"),
@@ -504,6 +504,11 @@ function traderView(traderAddr, sessionId) {
       throttle("pos", renderPositions, 1000);
       throttle("ticketPreview", () => els.ticket.firstChild && els.ticket.firstChild.dispatchEvent(new Event("marks")), 500);
     } else if (e.type === "step") {
+      if (e.kind === "demo") {
+        els.note.replaceChildren(h("p.note", { role: "status" }, h("strong", "About this replay: "), e.detail || e.step));
+        pushEvent("step", `replay ${e.step}${e.detail ? `: ${e.detail}` : ""}`, e.slot);
+        return;
+      }
       pushEvent("step", `${KIND_LABEL[e.kind] || e.kind} ${e.order_id}: ${e.step}${e.detail ? `, ${e.detail}` : ""}`, e.slot);
     } else if (e.type === "sim") {
       e._t = Date.now();
