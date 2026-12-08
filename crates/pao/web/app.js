@@ -34,7 +34,7 @@ const fmt = {
 
 // Server-written details (order and step text) carry runtime terms; say them the way a trader would.
 const PLAIN = [
-  [/^not sent: ([\s\S]+)$/, (m, why) => `not sent. ${refusedText(why)}`],
+  [/(?:Live: )?not sent: ([\s\S]+)$/, (m, why) => `not sent. ${refusedText(why)}`],
   [/Phoenix's keeper fires the native stop/g, "Phoenix would fill the stop"],
   [/Phoenix's keeper fires it and retires/g, "Phoenix would fill it and retire"],
   [/Phoenix's keeper fires it/g, "Phoenix would fill it"],
@@ -75,26 +75,34 @@ function setModeFlag(live) {
   f.title = live ? LIVE_TIP : SIM_TIP;
 }
 const liveTag = (cls = "") => h(`span.livetag${cls}`, { title: LIVE_TIP }, "Live");
-// The server sends either flat fields (live, signature, status, refused) or one `live` object.
+// A live trader's sim event: `live`, then `signature` and `status` once sent, or `refused` when a guard stopped it.
+// A refused or failed send also comes with ok: false and an `error` that starts "Live: ".
 function liveOf(e) {
-  const n = e.live && typeof e.live === "object" ? e.live : null;
-  if (!n && e.live !== true && !e.signature && !e.refused) return null;
-  const status = (n ? n.status : e.status) || (e.refused ? "refused" : null);
-  const why = n ? (status === "refused" ? n.error : null) : e.refused;
-  return { sig: (n ? n.signature : e.signature) || null, status, why: why || null, err: n && status !== "refused" ? n.error : null };
+  if (e.live !== true) return null;
+  const why = e.refused || null;
+  const err = !why && e.ok === false ? String(e.error || "").replace(/^Live:\s*/, "") || null : null;
+  return { sig: e.signature || null, status: why ? "refused" : e.status || null, why, err };
 }
-const SEND_STATUS = { sent: "Sent, waiting for the network", unconfirmed: "Sent, not confirmed yet", confirmed: "Confirmed", finalized: "Final", failed: "Failed on the network", refused: "Not sent" };
+const SEND_STATUS = { confirmed: "Confirmed", finalized: "Final", failed: "Failed", refused: "Not sent" };
 const REFUSED = [
-  [/notional cap: .*?([\d.]+) USDC, the cap is ([\d.]+)/, (m) => `It could have been worth ${m[1]} USDC, over the ${+m[2]} USDC limit for one live order.`],
+  [/notional cap: could fill ([\d.]+) USDC, the cap is ([\d.]+)/, (m) => `It could have been worth ${m[1]} USDC, over the ${+m[2]} USDC limit for one live order.`],
+  [/notional cap: .*?([\d.]+) USDC, the cap is ([\d.]+)/, (m) => `The test run filled ${m[1]} USDC, over the ${+m[2]} USDC limit for one live order.`],
   [/reduce-only/, () => "It could have opened or grown a position. Live orders may only shrink or close one."],
   [/(\w+) is not a live market \(only ([^)]+)\)/, (m) => `${m[1]} can't be traded live. Live mode trades ${m[2]} only.`],
   [/already in flight/, () => "Another live order on this account was still going through. Ratchet sends one at a time."],
-  [/per hour|rate limit|too many/i, () => "Too many live sends in the last hour. Ratchet waits before sending more."],
-  [/is not a live trader|live mode is off|kill switch/i, () => "Live mode is off for this account."],
-  [/no \w+ position to reduce|holds 0 lots/, () => "There was no position left to close."],
+  [/rate limit: (\d+) sends/, (m) => `${m[1]} live sends in the last hour already. Ratchet waits before sending more.`],
+  [/is not a live trader/, () => "Live mode is off for this account."],
+  [/no \w+ position to reduce/, () => "There was no position left to close."],
+  [/the order is for a \w+ position but the account holds/, () => "The position on the account no longer matches the order."],
+  [/didn't return the position after/, () => "The test run didn't show the position afterwards, so Ratchet didn't send it."],
   [/simulation failed/, () => "The test run failed, so Ratchet didn't send it."],
+  [/exactly one signer|order packet|option tag|bad side|trailing bytes/, () => "Ratchet couldn't verify the transaction it built, so it didn't send it."],
+  [/no Privy wallet/, () => "This account has no Ratchet signing wallet yet."],
+  [/position authority .* isn't the trader's Privy wallet/, () => "Ratchet's signing wallet can't trade this account right now. Turn trading on again."],
   [/Privy/, () => "The signing service wouldn't sign it."],
   [/blockhash|couldn't simulate/, () => "Ratchet couldn't reach the network to check it first."],
+  [/landed and failed/, () => "It reached the network but failed there."],
+  [/not confirmed/, () => "The network hasn't confirmed it. Check Solscan before trying again."],
 ];
 function refusedText(raw) {
   for (const [re, say] of REFUSED) { const m = re.exec(raw || ""); if (m) return say(m); }
@@ -545,19 +553,16 @@ function traderView(traderAddr, sessionId) {
     renderAcctTabs();
   }
   function sendLine(l) {
-    if (!l.status && !l.sig) return null;
+    if (!l.status && !l.sig && !l.err) return null;
     const ok = l.status === "confirmed" || l.status === "finalized";
     const bad = l.status === "failed" || l.status === "refused";
     return h("div.sendline",
-      h(`span.st${ok ? ".ok" : bad ? ".bad" : ""}`, SEND_STATUS[l.status] || l.status || "Sent"),
+      h(`span.st${ok ? ".ok" : bad ? ".bad" : ""}`, SEND_STATUS[l.status] || "Sent, not confirmed yet"),
       l.why ? h("span.why", { title: l.why }, refusedText(l.why)) : null,
       !l.why && l.err ? h("span.why", { title: l.err }, refusedText(l.err)) : null,
       l.sig ? h("a", { href: `https://solscan.io/tx/${l.sig}`, target: "_blank", rel: "noopener noreferrer", title: l.sig }, "View on Solscan") : null);
   }
   function pushFeed(e) {
-    // A live send reports again as it confirms: update its row rather than adding one.
-    const same = e.live?.sig && V.feed.find((x) => x.live?.sig === e.live.sig);
-    if (same) { Object.assign(same, e, { t: same.t }); throttle("tx", renderTx, 250); return; }
     V.feed.unshift({ t: Date.now(), ...e });
     if (V.feed.length > 300) V.feed.length = 300;
     throttle("tx", renderTx, 250);
@@ -700,8 +705,6 @@ function traderView(traderAddr, sessionId) {
         if (e.step === "source") pushFeed({ kind: "system", text: line });
         return;
       }
-      const live = liveOf(e);
-      if (live?.why) { pushFeed({ kind: "orders", bad: true, live, text: `${KIND_LABEL[e.kind] || e.kind} ${e.order_id}`, symbol: V.orders.get(e.order_id)?.symbol }); return; }
       pushFeed({ kind: "orders", text: `${KIND_LABEL[e.kind] || e.kind} ${e.order_id}: ${plain(e.step)}${e.detail ? `, ${plain(e.detail)}` : ""}`, symbol: V.orders.get(e.order_id)?.symbol });
     } else if (e.type === "sim") {
       const o = V.orders.get(e.order_id);
@@ -713,12 +716,12 @@ function traderView(traderAddr, sessionId) {
       }
       const label = KIND_LABEL[o?.kind] || "Order";
       const live = liveOf(e);
-      if (live?.status === "refused") { pushFeed({ kind: "orders", bad: true, live, text: `${label} ${e.order_id}`, symbol: sym }); return; }
+      if (live && !e.ok) { pushFeed({ kind: "orders", bad: true, live, text: `${label} ${e.order_id}`, symbol: sym }); return; }
       const row = e.fill
         ? { kind: "fills", text: `${label} ${e.order_id} filled`, symbol: sym, size: lotsToSize(sym, e.fill.lots), price: e.fill.avg_price, fee: e.fill.phoenix_fee_usdc, bfee: e.fill.builder_fee_usdc }
         : e.ok ? { kind: "orders", text: e.stop_after != null ? `${label} ${e.order_id}: stop now ${fmt.price(e.stop_after)}` : `${label} ${e.order_id}: transaction succeeded`, symbol: sym, price: e.stop_after }
         : { kind: "orders", bad: true, text: `${label} ${e.order_id}: transaction failed, ${plain(e.error) || "unknown"}`, symbol: sym };
-      pushFeed(live ? { ...row, live, bad: row.bad || live.status === "failed" } : row);
+      pushFeed(live ? { ...row, live } : row);
     } else if (e.type === "order") {
       V.orders.set(e.order.order_id, e.order);
       pushFeed({ kind: "orders", bad: e.order.state === "error", text: `${KIND_LABEL[e.order.kind] || e.order.kind} ${e.order.order_id} ${e.order.state}${e.order.detail ? `: ${plain(e.order.detail)}` : ""}`, symbol: e.order.symbol });

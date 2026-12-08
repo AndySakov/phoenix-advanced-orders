@@ -131,7 +131,7 @@ export function createMock() {
       const o = { view: { order_id: id, trader: b.trader, symbol: b.symbol, kind: b.kind, params: b.params, state: "armed", detail: "armed", created_ms: Date.now() }, high: null, stop: null, last: 0 };
       orders.set(id, o);
       emit({ type: "order", order: orderView(o) });
-      return { order_id: id };
+      return { order_id: id, live: !!t.live };
     }],
     ["GET", /^\/api\/templates$/, () => [
       { id: "protect-my-gains", name: "Protect my gains", description: "A 1.5% trailing stop on every position, and on any position you open later. Each stop only ever moves in your favour.", kind: "auto_protect", scope: "account", params: { trail_bps: 150 } },
@@ -183,11 +183,15 @@ export function createMock() {
     for (let i = 0; i < 88; i++) out += a[Math.floor(Math.random() * 58)];
     return out;
   }
-  // A live send reports twice, as the server does: sent, then confirmed (one in five fails on the network).
+  // As the server reports a live send: one sim event, confirmed or (one in five here) failed on the network.
   function sendLive(sim) {
     const signature = fakeSig();
-    emit({ ...sim, live: true, signature, status: "sent" });
-    setTimeout(() => emit({ ...sim, live: true, signature, status: Math.random() < 0.2 ? "failed" : "confirmed" }), 1800);
+    if (Math.random() < 0.2) {
+      emit({ ...sim, ok: false, fill: null, stop_after: null, error: `Live: ${signature} landed and failed`, live: true, signature, status: "failed" });
+      return false;
+    }
+    emit({ ...sim, live: true, signature, status: "confirmed" });
+    return true;
   }
   function step() {
     slot += 3;
@@ -254,12 +258,16 @@ export function createMock() {
     if (traders.get(o.view.trader)?.live) {
       if (quote > LIVE_MAX_USDC) {
         const why = `notional cap: could fill ${quote.toFixed(2)} USDC, the cap is ${LIVE_MAX_USDC.toFixed(2)}`;
-        emit({ ...sim, fill: null, live: true, status: "refused", refused: why });
+        emit({ ...sim, ok: false, fill: null, error: `Live: not sent: ${why}`, live: true, refused: why });
         o.view.state = "error"; o.view.detail = `not sent: ${why}`;
         emit({ type: "order", order: orderView(o) });
         return;
       }
-      sendLive(sim);
+      if (!sendLive(sim)) {
+        o.view.state = "error"; o.view.detail = "the close landed and failed";
+        emit({ type: "order", order: orderView(o) });
+        return;
+      }
     } else emit(sim);
     fees += bfee; fills += 1;
     o.view.state = "done"; o.view.detail = `${why}; closed ${pct}%`;
