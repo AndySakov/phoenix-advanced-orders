@@ -30,11 +30,18 @@
   ladder can use at most the free ones. Phoenix accepted a leg already through the mark (a
   long's take profit below the mark); it would fire at once, so the caller must refuse levels
   already reached before placing.
-- Tonight the runtime and `shadow scale-out` still use IOCs at the level: the keeper's native
-  fills can't be simulated, so IOCs are what shadow mode can show filling. Native placement in
-  the runtime (a `Tx` variant for sized take-profit legs) is the next step.
+- The runtime places native legs (`Tx::PlaceTakeProfits`, one transaction) on the first
+  mark for every level not yet reached. A crossing of a level with a leg waits
+  `DEFAULT_BACKSTOP_SLOTS` (20) for Phoenix's keeper, counting its fill like a settled close
+  (`ScaleOut::keeper_fills`), then closes only what is left with a reduce-only IOC. In shadow
+  mode the keeper isn't simulated, so every backstop closes the whole chunk. Levels already
+  reached at the first mark, and every level if the placement fails, are taken with IOCs at
+  once. `shadow scale-out` keeps IOCs over recordings.
 
 ## Not verified
+- GAP for live use: legs left on chain when the ladder ends (flat, done, error) or is cancelled
+  are not cancelled yet. In shadow mode nothing is placed; before anything live, cancel the
+  remaining legs (`Executor::cancel_stop` by index) on each of those.
 - Whether a keeper fill of a native leg pays a Flight builder fee (keeper fills don't go
   through Flight, so probably not).
 - How Phoenix sizes a leg once the position is smaller than `max_size`.

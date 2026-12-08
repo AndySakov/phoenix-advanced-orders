@@ -1243,10 +1243,7 @@ async fn scale_out_native(
     use pao::orders::scale_out::{Level, ScaleOut, ScaleOutOrder};
     use pao::trailing::PositionSide;
     use phoenix_rise::accounts::conditional_orders::ConditionalOrders;
-    use phoenix_rise::ix::prelude::{
-        Direction, PlacePositionConditionalOrderParams, StopLossOrderKind, TriggerOrderParams,
-        create_place_position_conditional_order_ix, get_conditional_orders_address,
-    };
+    use phoenix_rise::ix::prelude::get_conditional_orders_address;
     use phoenix_rise::math::quantities::Ticks;
 
     let levels = levels
@@ -1305,8 +1302,6 @@ async fn scale_out_native(
         .map_err(|e| anyhow::anyhow!("{e:?}"))?;
     let armed = engine.order(&id).expect("armed").levels.clone();
     let co_address = get_conditional_orders_address(&trader_account)?;
-    let keys = metadata.keys();
-    let parse = |s: &str| -> anyhow::Result<Pubkey> { Ok(s.parse()?) };
     let who = Delegation {
         trader_account,
         signer: t.position_authority,
@@ -1353,54 +1348,13 @@ async fn scale_out_native(
     let mut ixs = Vec::new();
     for (l, chunk) in armed.iter().zip(&chunks) {
         let trigger = calc.price_to_ticks(l.price_usd)?.as_inner();
-        let (direction, trade_side, execution) = match side {
-            PositionSide::Long => (
-                Direction::GreaterThan,
-                Side::Ask,
-                calc.price_to_ticks(l.price_usd * (1.0 - SLIPPAGE))?
-                    .as_inner(),
-            ),
-            PositionSide::Short => (
-                Direction::LessThan,
-                Side::Bid,
-                calc.price_to_ticks(l.price_usd * (1.0 + SLIPPAGE))?
-                    .as_inner(),
-            ),
-        };
-        let leg = TriggerOrderParams::new(
-            direction,
-            trade_side,
-            StopLossOrderKind::IOC,
-            trigger,
-            execution,
-        );
-        let params = PlacePositionConditionalOrderParams::builder()
-            .payer(who.signer)
-            .position_authority(who.signer)
-            .trader_account(trader_account)
-            .perp_asset_map(parse(&keys.perp_asset_map)?)
-            .orderbook(parse(&market.market_pubkey)?)
-            .spline_collection(parse(&market.spline_pubkey)?)
-            .global_trader_index(
-                keys.global_trader_index
-                    .iter()
-                    .map(|k| parse(k))
-                    .collect::<anyhow::Result<_>>()?,
-            )
-            .active_trader_buffer(
-                keys.active_trader_buffer
-                    .iter()
-                    .map(|k| parse(k))
-                    .collect::<anyhow::Result<_>>()?,
-            )
-            .trader_conditional_orders(co_address)
-            .asset_id(market.asset_id)
-            .size_base_lots(*chunk);
-        let params = match side {
-            PositionSide::Long => params.greater_trigger_order(leg),
-            PositionSide::Short => params.less_trigger_order(leg),
-        };
-        let ix = create_place_position_conditional_order_ix(params.build()?)?.into();
+        let execution = match side {
+            PositionSide::Long => calc.price_to_ticks(l.price_usd * (1.0 - SLIPPAGE))?,
+            PositionSide::Short => calc.price_to_ticks(l.price_usd * (1.0 + SLIPPAGE))?,
+        }
+        .as_inner();
+        let ix =
+            executor.place_take_profit(who, &metadata, symbol, side, trigger, execution, *chunk)?;
         ixs.push(executor.wrap(ix, who)?);
         println!(
             "  leg {}%: take profit {chunk} lots when the mark is {} {}, IOC at {}",
