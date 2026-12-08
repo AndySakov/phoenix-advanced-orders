@@ -83,3 +83,18 @@ test("a transaction another wallet pays for fails", () => {
 test("bytes that don't decode fail", () => {
   assert.deepEqual(failed(check("AAAA", want("delegate"))), ["decodes"]);
 });
+
+// Built by `pao delegation delegate|revoke 4oHE…zYMZ PFaQ…pibG --app-key 1111…1112` on 2026-12-08.
+import fs from "node:fs";
+const fixture = (n) => fs.readFileSync(new URL(`./fixtures/${n}.b64`, import.meta.url), "utf8").trim();
+const real = { payer: "4oHE2SqJ4udbdGFWodYpBPFbb9GKa9icqT92h4f3zYMZ", trader: "PFaQCgKcY7Zq46Svam4GPveopudgUUD8cTvTXjjpibG", appKey: "11111111111111111111111111111112" };
+
+test("the server's real delegate transaction passes", () => {
+  assert.deepEqual(failed(check(fixture("delegate"), { ...real, which: "delegate" })), []);
+});
+test("the server's real revoke transaction passes", () => {
+  assert.deepEqual(failed(check(fixture("revoke"), { ...real, which: "revoke" })), []);
+});
+test("the real delegate fails against a different app key", () => {
+  assert.deepEqual(failed(check(fixture("delegate"), { ...real, appKey, which: "delegate" })), ["Phoenix delegate_trader"]);
+});

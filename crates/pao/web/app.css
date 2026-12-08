@@ -282,3 +282,5 @@ summary { cursor: pointer; }
 .calc { display: grid; gap: 6px; margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--rule-soft); }
 .calc input { width: 7.5rem; }
 .calc select { width: auto; }
+.note { background: var(--spare); border: 2px solid var(--ink); border-radius: var(--r); padding: 10px 14px; font-size: 0.875rem; max-width: 100%; }
+.grid td.result { min-width: 9rem; max-width: 28rem; font-size: 0.8125rem; overflow-wrap: anywhere; }
