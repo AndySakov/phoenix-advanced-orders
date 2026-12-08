@@ -39,5 +39,5 @@ Revert-to-confirm passed for #79, #81, #84, #85, #91 and #102 (#102 reproduces t
 
 ## Follow-ups
 - Runtime detail strings still say keeper, native, backstop and slot. The UI rewrites them in `plain()`. Changing them at the source would let that table shrink.
-- Each policy lookup by content would stop Privy policies piling up.
+- Look up the Privy policy by content before creating one, so policies stop piling up.
 - Not browser-tested by this watchdog: every check was cargo, `node --check` and code reading.
