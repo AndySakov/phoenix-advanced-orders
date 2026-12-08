@@ -3,6 +3,9 @@
 const TICK = 0.01;
 const BUILDER = "FcweyJuwZBfkPfvvwu7gGi2LzvebgJZKvCAKnDEWaUA8";
 const APP_KEY = "MockAppKey1111111111111111111111111111111111";
+// Live mode in the mock: this one trader is live (as on the real server), unless `?live=0`.
+const LIVE_TRADER = "27M9AcPRL32UngegXPuCDvW72m3dx43xRK42X4S9BpUh";
+const LIVE_MAX_USDC = 15;
 
 function fakeAddress(seed) {
   const a = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
@@ -16,6 +19,7 @@ function fakeAddress(seed) {
 export function createMock() {
   const params = new URLSearchParams(location.search);
   const empty = params.get("empty") === "1";
+  const liveTraders = params.get("live") === "0" ? [] : [LIVE_TRADER];
   const marks = { SOL: 131.42, BTC: 91250.5, ETH: 3120.1 };
   let slot = 380_000_000;
   const traders = new Map();
@@ -34,12 +38,19 @@ export function createMock() {
       delegated_to_app: delegated, swap_disabled: false, collateral_usdc: 2412.37,
       positions: [{ symbol, side, base_lots: 1811, size: 18.11, mark: marks[symbol], entry_price: marks[symbol] * (side === "long" ? 0.97 : 1.03), unrealized_pnl_usdc: null }],
       stops: [{ symbol, conditional_id: 7, trigger_price: round(marks[symbol] * (side === "long" ? 0.9 : 1.1)), kind: side === "long" ? "stop_loss" : "stop_loss" }],
+      live: liveTraders.includes(addr),
     };
     traders.set(addr, t);
     return t;
   }
-  const samples = ["SOL", "SOL", "BTC", "SOL", "ETH", "SOL"].map((s, i) =>
-    makeTrader(fakeAddress(`sample${i}`), fakeAddress(`owner${i}`), s, i % 3 === 1 ? "short" : "long"));
+  // A small live account: closing the SOL position fits under the cap, closing the BTC one does not.
+  const liveT = makeTrader(LIVE_TRADER, fakeAddress("temi"), "SOL", "long");
+  Object.assign(liveT, { collateral_usdc: 41.8, stops: [], positions: [
+    { symbol: "SOL", side: "long", base_lots: 7, size: 0.07, mark: marks.SOL, entry_price: marks.SOL * 0.99, unrealized_pnl_usdc: null },
+    { symbol: "BTC", side: "long", base_lots: 3, size: 0.0003, mark: marks.BTC, entry_price: marks.BTC * 0.995, unrealized_pnl_usdc: null },
+  ] });
+  const samples = [liveT, ...["SOL", "SOL", "BTC", "SOL", "ETH", "SOL"].map((s, i) =>
+    makeTrader(fakeAddress(`sample${i}`), fakeAddress(`owner${i}`), s, i % 3 === 1 ? "short" : "long"))];
 
   function round(p) { return Math.round(p / TICK) * TICK; }
   function refresh(t) {
@@ -83,7 +94,7 @@ export function createMock() {
   }
 
   const routes = [
-    ["GET", /^\/api\/health$/, () => ({ ok: true, mode: "shadow", app_key: APP_KEY, builder: BUILDER, builder_onboarded: false })],
+    ["GET", /^\/api\/health$/, () => ({ ok: true, mode: liveTraders.length ? "live" : "shadow", live_traders: liveTraders, app_key: APP_KEY, builder: BUILDER, builder_onboarded: false })],
     ["GET", /^\/api\/wallet\/([^/]+)\/traders$/, ([owner]) => {
       if (empty) return [];
       const addr = fakeAddress(`mine${owner}`);
@@ -151,7 +162,7 @@ export function createMock() {
       return {};
     }],
     ["POST", /^\/api\/demo$/, () => {
-      const t = samples[0];
+      const t = samples[1];
       const sid = `demo-${++seq}`;
       routes.find((r) => r[0] === "POST" && String(r[1]).includes("orders"))[2]([], { trader: t.trader, symbol: "SOL", kind: "trailing", params: { trail_bps: 80 } });
       routes.find((r) => r[0] === "POST" && String(r[1]).includes("orders"))[2]([], { trader: t.trader, symbol: "SOL", kind: "cross", params: { ref_symbol: "BTC", direction: "below", level: round(marks.BTC * 0.995), action: { close_pct: 50 } } });
@@ -166,6 +177,18 @@ export function createMock() {
     }],
   ];
 
+  function fakeSig() {
+    const a = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+    let out = "";
+    for (let i = 0; i < 88; i++) out += a[Math.floor(Math.random() * 58)];
+    return out;
+  }
+  // A live send reports twice, as the server does: sent, then confirmed (one in five fails on the network).
+  function sendLive(sim) {
+    const signature = fakeSig();
+    emit({ ...sim, live: true, signature, status: "sent" });
+    setTimeout(() => emit({ ...sim, live: true, signature, status: Math.random() < 0.2 ? "failed" : "confirmed" }), 1800);
+  }
   function step() {
     slot += 3;
     const now = Date.now();
@@ -193,7 +216,8 @@ export function createMock() {
           const first = o.stop == null;
           o.stop = round(want); o.last = slot;
           emit({ type: "step", order_id: o.view.order_id, kind: o.view.kind, step: first ? "armed" : "ratchet", slot, detail: `stop ${first ? "placed" : "moved"} to ${o.stop.toFixed(2)}, ${(bps / 100).toFixed(2)}% behind the best mark ${o.high.toFixed(2)}` });
-          emit({ type: "sim", order_id: o.view.order_id, ok: true, units: 41230 + Math.floor(Math.random() * 900), error: null, fill: null, stop_after: o.stop });
+          const sim = { type: "sim", order_id: o.view.order_id, ok: true, units: 41230 + Math.floor(Math.random() * 900), error: null, fill: null, stop_after: o.stop };
+          t.live ? sendLive(sim) : emit(sim);
         }
         if (o.view.kind === "bracket" && (long ? m >= o.view.params.take_profit_price : m <= o.view.params.take_profit_price)) fire(o, pos, m, `mark reached the take-profit ${o.view.params.take_profit_price}`);
       } else if (o.view.kind === "cross") {
@@ -224,10 +248,20 @@ export function createMock() {
     const quote = lots * (pos.size / pos.base_lots) * m;
     const pfee = quote * 0.0004;
     const bfee = Math.floor((quote - pfee) * 0.0005 * 1e6) / 1e6;
-    fees += bfee; fills += 1;
     o.view.state = "fired"; o.view.detail = why;
     emit({ type: "step", order_id: o.view.order_id, kind: o.view.kind, step: "fired", slot, detail: why });
-    emit({ type: "sim", order_id: o.view.order_id, ok: true, units: 88120, error: null, fill: { lots, avg_price: m, quote_usdc: quote, phoenix_fee_usdc: pfee, builder_fee_usdc: bfee }, stop_after: null });
+    const sim = { type: "sim", order_id: o.view.order_id, ok: true, units: 88120, error: null, fill: { lots, avg_price: m, quote_usdc: quote, phoenix_fee_usdc: pfee, builder_fee_usdc: bfee }, stop_after: null };
+    if (traders.get(o.view.trader)?.live) {
+      if (quote > LIVE_MAX_USDC) {
+        const why = `notional cap: could fill ${quote.toFixed(2)} USDC, the cap is ${LIVE_MAX_USDC.toFixed(2)}`;
+        emit({ ...sim, fill: null, live: true, status: "refused", refused: why });
+        o.view.state = "error"; o.view.detail = `not sent: ${why}`;
+        emit({ type: "order", order: orderView(o) });
+        return;
+      }
+      sendLive(sim);
+    } else emit(sim);
+    fees += bfee; fills += 1;
     o.view.state = "done"; o.view.detail = `${why}; closed ${pct}%`;
     emit({ type: "order", order: orderView(o) });
   }

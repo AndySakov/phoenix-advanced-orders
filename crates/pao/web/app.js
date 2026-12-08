@@ -34,6 +34,7 @@ const fmt = {
 
 // Server-written details (order and step text) carry runtime terms; say them the way a trader would.
 const PLAIN = [
+  [/^not sent: ([\s\S]+)$/, (m, why) => `not sent. ${refusedText(why)}`],
   [/Phoenix's keeper fires the native stop/g, "Phoenix would fill the stop"],
   [/Phoenix's keeper fires it and retires/g, "Phoenix would fill it and retire"],
   [/Phoenix's keeper fires it/g, "Phoenix would fill it"],
@@ -63,6 +64,43 @@ const PLAIN = [
   [/\s+([,;:.])/g, "$1"],
 ];
 const plain = (t) => (t == null ? t : PLAIN.reduce((a, [re, to]) => a.replace(re, to), String(t)).trim());
+// Live mode: a live trader's orders are sent for real. Everything else stays a simulation.
+const SIM_TIP = "Ratchet follows live prices and shows what it would do. Nothing happens on Phoenix unless you sign it in your own wallet.";
+const LIVE_TIP = "Live: when an order on this account triggers, Ratchet sends it for real from this account. It can only shrink or close a position.";
+const isLive = (t) => !!t && (t.live === true || (S.health?.live_traders || []).includes(t.trader));
+function setModeFlag(live) {
+  const f = $("#modeflag");
+  f.classList.toggle("live", live);
+  f.textContent = live ? "Live" : "Simulation";
+  f.title = live ? LIVE_TIP : SIM_TIP;
+}
+const liveTag = (cls = "") => h(`span.livetag${cls}`, { title: LIVE_TIP }, "Live");
+// The server sends either flat fields (live, signature, status, refused) or one `live` object.
+function liveOf(e) {
+  const n = e.live && typeof e.live === "object" ? e.live : null;
+  if (!n && e.live !== true && !e.signature && !e.refused) return null;
+  const status = (n ? n.status : e.status) || (e.refused ? "refused" : null);
+  const why = n ? (status === "refused" ? n.error : null) : e.refused;
+  return { sig: (n ? n.signature : e.signature) || null, status, why: why || null, err: n && status !== "refused" ? n.error : null };
+}
+const SEND_STATUS = { sent: "Sent, waiting for the network", unconfirmed: "Sent, not confirmed yet", confirmed: "Confirmed", finalized: "Final", failed: "Failed on the network", refused: "Not sent" };
+const REFUSED = [
+  [/notional cap: .*?([\d.]+) USDC, the cap is ([\d.]+)/, (m) => `It could have been worth ${m[1]} USDC, over the ${+m[2]} USDC limit for one live order.`],
+  [/reduce-only/, () => "It could have opened or grown a position. Live orders may only shrink or close one."],
+  [/(\w+) is not a live market \(only ([^)]+)\)/, (m) => `${m[1]} can't be traded live. Live mode trades ${m[2]} only.`],
+  [/already in flight/, () => "Another live order on this account was still going through. Ratchet sends one at a time."],
+  [/per hour|rate limit|too many/i, () => "Too many live sends in the last hour. Ratchet waits before sending more."],
+  [/is not a live trader|live mode is off|kill switch/i, () => "Live mode is off for this account."],
+  [/no \w+ position to reduce|holds 0 lots/, () => "There was no position left to close."],
+  [/simulation failed/, () => "The test run failed, so Ratchet didn't send it."],
+  [/Privy/, () => "The signing service wouldn't sign it."],
+  [/blockhash|couldn't simulate/, () => "Ratchet couldn't reach the network to check it first."],
+];
+function refusedText(raw) {
+  for (const [re, say] of REFUSED) { const m = re.exec(raw || ""); if (m) return say(m); }
+  const t = plain(raw) || "a safety check stopped it";
+  return t[0].toUpperCase() + t.slice(1) + (/[.!?]$/.test(t) ? "" : ".");
+}
 const sol = (lamports) => (lamports == null ? "unknown" : `${(lamports / 1e9).toFixed(6)} SOL`);
 
 function addr(a, label) {
@@ -150,6 +188,7 @@ function toast(msg) {
 
 // ---------- routing ----------
 function route() {
+  setModeFlag(false);
   if (S.close) { S.close(); S.close = null; }
   if (S.closeAlerts) { S.closeAlerts(); S.closeAlerts = null; }
   const [, view, arg] = location.hash.split("/");
@@ -195,7 +234,7 @@ function startView() {
       samples.replaceChildren(tw("table.grid",
         h("thead", h("tr", h("th", "Trader"), h("th", "Market"), h("th", "Side"), h("th.r", "Size"), h("th", "Stop on Phoenix"), h("th", ""))),
         h("tbody", list.map((x) => h("tr",
-          h("td", addr(x.trader)), h("td", x.symbol), h("td", h(`span.side.${x.side}`, x.side)), h("td.r.mono", `${fmt.num(x.size)} ${x.symbol}`),
+          h("td", addr(x.trader), isLive(x) ? liveTag(".sm") : null), h("td", x.symbol), h("td", h(`span.side.${x.side}`, x.side)), h("td.r.mono", `${fmt.num(x.size)} ${x.symbol}`),
           h("td", x.has_stop ? "yes" : h("span.muted", "none"), x.stub ? h("span.stubflag", "placeholder") : null),
           h("td.r", h("a.plate.plate-sm.plate-line", { href: `#/trader/${encodeURIComponent(x.trader)}` }, "Watch")),
         ))),
@@ -253,7 +292,7 @@ function startView() {
         h("tbody", list.map((t) => h("tr",
           h("td", addr(t.trader)), h("td.mono", t.subaccount), h("td.r.mono", fmt.usd(t.collateral_usdc)),
           h("td", t.positions.length ? t.positions.map((p) => `${p.symbol} ${p.side}`).join(", ") : h("span.muted", "none")),
-          h("td", t.delegated_to_app ? h("span.chip.s-armed", "enabled") : h("span.muted", "off")),
+          h("td", t.delegated_to_app ? h("span.chip.s-armed", "enabled") : h("span.muted", "off"), isLive(t) ? liveTag(".sm") : null),
           h("td.r", h("a.plate.plate-sm", { href: `#/trader/${encodeURIComponent(t.trader)}` }, "Open")),
         ))),
       ));
@@ -302,7 +341,7 @@ function traderView(traderAddr, sessionId) {
     h("div.cols",
       h("div.colmain",
       h("section.panel.live.p-live",
-        h("div.panelhead", h("h2", "Live"), els.tabs, els.streamState),
+        h("div.panelhead", h("h2", "Prices"), els.tabs, els.streamState),
         els.chart,
         h("p.legend.small", h("span", h("span.key.k-mark"), "price"), h("span", h("span.key.k-stop"), "Ratchet's stop"), h("span", h("span.key.k-native"), "stop on Phoenix")),
       ),
@@ -332,10 +371,13 @@ function traderView(traderAddr, sessionId) {
         h("summary.hstate.on", "Trading enabled"),
         h("div.menu-pop", h("button.menu-item", { type: "button", onclick: (ev) => { ev.currentTarget.closest("details").open = false; doReview("revoke"); } }, "Revoke")));
     } else control = h("span.hstate", { title: "Connect the owner wallet to enable trading." }, "Viewing read-only");
+    const live = !sessionId && isLive(t);
+    setModeFlag(live);
     els.head.replaceChildren(
       h("div.ident",
         h("h1", sessionId ? "Demo" : "Trader"),
         sessionId ? null : addr(t.trader, fmt.short(t.trader)),
+        live ? liveTag() : null,
         sessionId ? null : h("span.small.muted", { title: `Owner ${t.owner}` }, "Owner ", addr(t.owner)),
         t.stub ? h("span.stubflag", "placeholder data") : null,
       ),
@@ -492,7 +534,7 @@ function traderView(traderAddr, sessionId) {
         th("Fee", "Phoenix's taker fee, USDC.", ".r"), th("Builder fee", "Ratchet's builder fee, USDC.", ".r"))),
       h("tbody", rows.slice(0, 150).map((e) => h("tr", { class: `k-${e.kind}` },
         td("Time", ".mono.muted", fmt.time(e.t)),
-        td("What", `.what${e.bad ? ".neg" : ""}`, e.text),
+        td("What", `.what${e.bad ? ".neg" : ""}`, e.live ? liveTag(".sm") : null, e.text, e.live ? sendLine(e.live) : null),
         td("Market", ".sym", e.symbol || h("span.muted", "–")),
         td("Size", ".r.mono", e.size || h("span.muted", "–")),
         td("Price", ".r.mono", e.price != null ? fmt.price(e.price) : h("span.muted", "–")),
@@ -502,7 +544,20 @@ function traderView(traderAddr, sessionId) {
     )));
     renderAcctTabs();
   }
+  function sendLine(l) {
+    if (!l.status && !l.sig) return null;
+    const ok = l.status === "confirmed" || l.status === "finalized";
+    const bad = l.status === "failed" || l.status === "refused";
+    return h("div.sendline",
+      h(`span.st${ok ? ".ok" : bad ? ".bad" : ""}`, SEND_STATUS[l.status] || l.status || "Sent"),
+      l.why ? h("span.why", { title: l.why }, refusedText(l.why)) : null,
+      !l.why && l.err ? h("span.why", { title: l.err }, refusedText(l.err)) : null,
+      l.sig ? h("a", { href: `https://solscan.io/tx/${l.sig}`, target: "_blank", rel: "noopener noreferrer", title: l.sig }, "View on Solscan") : null);
+  }
   function pushFeed(e) {
+    // A live send reports again as it confirms: update its row rather than adding one.
+    const same = e.live?.sig && V.feed.find((x) => x.live?.sig === e.live.sig);
+    if (same) { Object.assign(same, e, { t: same.t }); throttle("tx", renderTx, 250); return; }
     V.feed.unshift({ t: Date.now(), ...e });
     if (V.feed.length > 300) V.feed.length = 300;
     throttle("tx", renderTx, 250);
@@ -645,6 +700,8 @@ function traderView(traderAddr, sessionId) {
         if (e.step === "source") pushFeed({ kind: "system", text: line });
         return;
       }
+      const live = liveOf(e);
+      if (live?.why) { pushFeed({ kind: "orders", bad: true, live, text: `${KIND_LABEL[e.kind] || e.kind} ${e.order_id}`, symbol: V.orders.get(e.order_id)?.symbol }); return; }
       pushFeed({ kind: "orders", text: `${KIND_LABEL[e.kind] || e.kind} ${e.order_id}: ${plain(e.step)}${e.detail ? `, ${plain(e.detail)}` : ""}`, symbol: V.orders.get(e.order_id)?.symbol });
     } else if (e.type === "sim") {
       const o = V.orders.get(e.order_id);
@@ -655,10 +712,13 @@ function traderView(traderAddr, sessionId) {
         if (sym === V.symbol) drawChart();
       }
       const label = KIND_LABEL[o?.kind] || "Order";
-      pushFeed(e.fill
+      const live = liveOf(e);
+      if (live?.status === "refused") { pushFeed({ kind: "orders", bad: true, live, text: `${label} ${e.order_id}`, symbol: sym }); return; }
+      const row = e.fill
         ? { kind: "fills", text: `${label} ${e.order_id} filled`, symbol: sym, size: lotsToSize(sym, e.fill.lots), price: e.fill.avg_price, fee: e.fill.phoenix_fee_usdc, bfee: e.fill.builder_fee_usdc }
         : e.ok ? { kind: "orders", text: e.stop_after != null ? `${label} ${e.order_id}: stop now ${fmt.price(e.stop_after)}` : `${label} ${e.order_id}: transaction succeeded`, symbol: sym, price: e.stop_after }
-        : { kind: "orders", bad: true, text: `${label} ${e.order_id}: transaction failed, ${plain(e.error) || "unknown"}`, symbol: sym });
+        : { kind: "orders", bad: true, text: `${label} ${e.order_id}: transaction failed, ${plain(e.error) || "unknown"}`, symbol: sym };
+      pushFeed(live ? { ...row, live, bad: row.bad || live.status === "failed" } : row);
     } else if (e.type === "order") {
       V.orders.set(e.order.order_id, e.order);
       pushFeed({ kind: "orders", bad: e.order.state === "error", text: `${KIND_LABEL[e.order.kind] || e.order.kind} ${e.order.order_id} ${e.order.state}${e.order.detail ? `: ${plain(e.order.detail)}` : ""}`, symbol: e.order.symbol });
@@ -678,7 +738,7 @@ function traderView(traderAddr, sessionId) {
     if (st !== lastState) { pushFeed({ kind: "system", text: st === "open" ? (lastState ? "Reconnected to live prices" : "Connected to live prices") : st === "retrying" ? "Lost live prices, reconnecting" : "Disconnected" }); lastState = st; }
     // A reconnect usually means the server restarted and forgot its orders: show what it has now.
     if (st === "open") { if (opened) { loadOrders(); if (!sessionId) loadTrader(); } opened = true; }
-    els.streamState.textContent = st === "open" ? (sessionId ? "playing" : "live") : st === "retrying" ? "reconnecting..." : "disconnected";
+    els.streamState.textContent = st === "open" ? (sessionId ? "playing" : "updating") : st === "retrying" ? "reconnecting..." : "disconnected";
     els.streamState.className = `small ${st === "open" ? "ok" : "muted"}`;
   }).then((close) => { S.close = close; }).catch((e) => { els.streamState.textContent = `offline: ${e.message}`; });
 }
@@ -921,13 +981,16 @@ function ticket(V, { onArmed, isReplay }) {
   const fields = h("div.fields");
   const preview = h("p.preview", { "aria-live": "polite" });
   const err = h("p.bad.small", { hidden: true });
-  const submit = h("button.plate.plate-primary", { type: "submit" }, "Arm order");
+  const live = !isReplay && isLive(t);
+  const armLabel = live ? "Arm live order" : "Arm order";
+  const submit = h(`button.plate.plate-primary${live ? ".plate-live" : ""}`, { type: "submit" }, armLabel);
+  const liveWarn = live ? h("p.livewarn", h("strong", "This will send for real."), " When it triggers, Ratchet signs and sends it from this account. It can only shrink or close a position.") : null;
   const presets = (V.templates || []).filter((tp) => KIND_LABEL[tp.kind]);
   const presetRow = presets.length ? h("div.presets", h("span.small.muted", "Presets"), h("div.row", presets.map((tp) =>
     h("button.plate.plate-sm.plate-line", { type: "button", title: tp.description, onclick: () => { V.kind = tp.kind; V.preset = tp; rebuild(); } }, tp.name)))) : null;
   wrap.append(...[presetRow, seg,
     ACCOUNT_KINDS.has(V.kind) ? null : h("label.field", h("span", "Position"), positions.length ? symSel : h("span.muted", "no open positions")),
-    fields, preview, err, submit,
+    fields, preview, liveWarn, err, submit,
     isReplay ? h("p.small.muted", "In the demo, orders run against the recorded marks.") : null].filter(Boolean));
 
   const inputs = {};
@@ -1186,13 +1249,13 @@ function ticket(V, { onArmed, isReplay }) {
     submit.textContent = "Arming...";
     try {
       const r = await api.arm(t.trader, b.symbol, V.kind, b.params);
-      toast(`Armed ${KIND_LABEL[V.kind].toLowerCase()} ${r.order_id}.`);
+      toast(`Armed ${KIND_LABEL[V.kind].toLowerCase()} ${r.order_id}.${live || r.live ? " It will send for real when it triggers." : ""}`);
       onArmed();
     } catch (e) {
       err.textContent = `The server refused it: ${e.message}`;
       err.hidden = false;
     } finally {
-      submit.textContent = "Arm order";
+      submit.textContent = armLabel;
       submit.disabled = false;
     }
   });
