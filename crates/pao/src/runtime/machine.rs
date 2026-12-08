@@ -188,7 +188,7 @@ pub(crate) fn build(
             }))
         }
         OrderSpec::ScaleOut { levels } => {
-            super::scale_out::build(levels, symbol, market.asset_id, lots, order_id)
+            super::scale_out::build(levels, symbol, metadata, lots, order_id)
         }
         OrderSpec::Bracket { .. } | OrderSpec::TimeExit { .. } => {
             Err(format!("{} orders aren't in the runtime yet", spec.kind()))
@@ -535,6 +535,7 @@ impl Machine for CrossMachine {
 
     fn on_sim(&mut self, ctx: &Ctx<'_>, tx: &Tx, sim: &SimResult) -> Vec<Intent> {
         match tx {
+            Tx::PlaceTakeProfits { .. } => Vec::new(),
             Tx::Close { .. } => {
                 self.attempts += 1;
                 self.cross.close_settled(&self.id, self.read_slot + 1);

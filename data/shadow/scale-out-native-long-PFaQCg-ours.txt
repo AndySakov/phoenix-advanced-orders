@@ -1,0 +1,14 @@
+builder: ours FcweyJuwZBfkPfvvwu7gGi2LzvebgJZKvCAKnDEWaUA8 (registered, 5 bps)
+  its trader account isn't onboarded (no CAN_DEPOSIT): Flight-wrapped fills that pay the builder fail with Trader(CapabilityDenied)
+trader PFaQCgKcY7Zq46Svam4GPveopudgUUD8cTvTXjjpibG at slot 479076536: SOL Long 302 base lots
+  position authority 9MY9U5Vmoqo2Reb2PPBsAp1LP8piQURiS6K25ys4SthQ (signs; simulated, never sent)
+SOL conditional orders now: []
+  leg 30%: take profit 90 lots when the mark is at or above 60, IOC at 59.4
+  leg 30%: take profit 91 lots when the mark is at or above 61, IOC at 60.39
+  leg 40%: take profit 121 lots when the mark is at or above 62, IOC at 61.38
+first 1 leg(s) in one transaction
+    sim at slot 479076538: ok, Some(44416) CU; SOL conditional orders after: ["#1: above 60 below - max_size 90 lots"]
+first 2 leg(s) in one transaction
+    sim at slot 479076539: ok, Some(88982) CU; SOL conditional orders after: ["#1: above 60 below - max_size 90 lots", "#2: above 61 below - max_size 91 lots"]
+first 3 leg(s) in one transaction
+    sim at slot 479076541: ok, Some(133760) CU; SOL conditional orders after: ["#1: above 60 below - max_size 90 lots", "#2: above 61 below - max_size 91 lots", "#3: above 62 below - max_size 121 lots"]

@@ -88,6 +88,16 @@ impl Shadow for Fake {
                 }),
                 ..SimResult::default()
             },
+            Tx::PlaceTakeProfits { legs, .. } if self.fills => SimResult {
+                ok: true,
+                units: Some(40_000 * legs.len() as u64),
+                ..SimResult::default()
+            },
+            Tx::PlaceTakeProfits { .. } => SimResult {
+                ok: false,
+                error: Some("FAILED at instruction 0 (fake refusal)".into()),
+                ..SimResult::default()
+            },
             Tx::Close { .. } => SimResult {
                 ok: false,
                 units: Some(40_000),
@@ -564,9 +574,16 @@ async fn a_scale_out_ladder_takes_each_level_once_on_the_demo_tape() {
     for l in &lines {
         println!("{l}");
     }
-    let closes: Vec<u64> = shadow
-        .sims
-        .borrow()
+    let sims = shadow.sims.borrow().clone();
+    assert_eq!(
+        sims[0],
+        Tx::PlaceTakeProfits {
+            symbol: "SOL".into(),
+            side: PositionSide::Short,
+            legs: vec![(6180, 241), (6172, 120)],
+        }
+    );
+    let closes: Vec<u64> = sims[1..]
         .iter()
         .map(|t| match t {
             Tx::Close {
@@ -578,7 +595,9 @@ async fn a_scale_out_ladder_takes_each_level_once_on_the_demo_tape() {
             other => panic!("{other:?}"),
         })
         .collect();
+    // Phoenix's keeper isn't simulated, so each backstop closes the whole chunk.
     assert_eq!(closes, [241, 120]);
+    assert!(lines.contains(&"o1 step crossed @478301632: Phoenix's keeper fills the native leg for level 1 (not simulated); backstop due at slot 478301652".to_string()));
     assert_eq!(
         lines.first().unwrap(),
         "o1 order Armed: take profit on the SOL short of 482 lots: 241 lots at 61.8, 120 lots at 61.72"
@@ -646,6 +665,56 @@ fn rebasing_moves_the_recorded_marks_onto_todays_prices() {
     let (same, none) = world::rebase(&tape(), &BTreeMap::new(), metadata());
     assert!(none.is_empty());
     assert_eq!(same, tape());
+}
+
+/// When the legs can't be placed the ladder falls back to IOCs at each level, and after three
+/// closes that don't fill it stops with the simulation's error.
+#[tokio::test]
+async fn a_scale_out_whose_legs_are_refused_takes_profit_with_iocs() {
+    let mut fake = Fake::new(false);
+    fake.info.positions.insert("SOL".into(), -482);
+    let (tx, mut rx) = broadcast::channel(1 << 16);
+    let shadow = Rc::new(fake);
+    let mut world = World::new(
+        shadow.clone(),
+        metadata(),
+        Publisher {
+            tx,
+            session: Some("demo-1".into()),
+            views: None,
+        },
+        "o",
+    );
+    let order: NewOrder = serde_json::from_str(&format!(
+        r#"{{"trader":"{DEMO_TRADER}","symbol":"SOL","kind":"scale_out","params":{{"levels":[{{"price":61.80,"pct":50}}]}}}}"#
+    ))
+    .unwrap();
+    world.add(order, 0).await.unwrap();
+    for (arrived, tick) in tape() {
+        world.on_tick(&tick, arrived).await;
+    }
+    let mut events = Vec::new();
+    while let Ok(p) = rx.try_recv() {
+        events.push(p);
+    }
+    let lines = render(&events);
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("step legs_refused") && l.contains("taking profit with IOCs")),
+        "{lines:#?}"
+    );
+    assert!(
+        !lines.iter().any(|l| l.contains("step crossed")),
+        "{lines:#?}"
+    );
+    let sims = shadow.sims.borrow().clone();
+    assert!(matches!(sims[0], Tx::PlaceTakeProfits { .. }));
+    assert_eq!(sims.len(), 4, "the placement and three closes");
+    assert_eq!(
+        lines.last().unwrap(),
+        "o1 order Error: 3 closes didn't take the level's lots; last: FAILED at instruction 1 TraderCapabilityDenied"
+    );
 }
 
 /// The demo trader's 482-lot SOL long with an entry of 62.00 (virtual quote lots

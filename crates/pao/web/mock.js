@@ -21,6 +21,9 @@ export function createMock() {
   const traders = new Map();
   const orders = new Map();
   const listeners = new Set();
+  const alertListeners = new Set();
+  const alertRegs = new Map();
+  const lastState = new Map();
   let seq = 0;
   let fees = 0, fills = 0;
 
@@ -46,7 +49,22 @@ export function createMock() {
     }
     return structuredClone(t);
   }
-  function emit(e) { for (const l of listeners) l(e); }
+  function emit(e) {
+    for (const l of listeners) l(e);
+    if (e.type === "order" && lastState.get(e.order.order_id) !== e.order.state) {
+      lastState.set(e.order.order_id, e.order.state);
+      const ev = { armed: "armed", fired: "fired", done: "closed", cancelled: "cancelled", error: "error" }[e.order.state];
+      if (ev) alert(ev, e.order, `${e.order.kind} ${e.order.order_id} ${ev}`, e.order.detail);
+    }
+  }
+  const topicKey = (t) => (t.trader ? `t:${t.trader}` : `s:${t.session}`);
+  function alert(event, o, title, detail) {
+    const a = { source: "ratchet", event, trader: o.trader ?? null, session: null, order_id: o.order_id ?? null, symbol: o.symbol ?? null, kind: o.kind ?? null, title, detail, ts_ms: Date.now() };
+    for (const l of alertListeners) l(a);
+    const r = alertRegs.get(topicKey(o));
+    if (r) { r.webhook.delivered++; r.webhook.last = { ok: true, attempts: 1, status: 200, error: null, ts_ms: a.ts_ms }; }
+    return a;
+  }
   function orderView(o) { return structuredClone(o.view); }
 
   function review(owner, trader, name) {
@@ -88,6 +106,19 @@ export function createMock() {
       orders.set(id, o);
       emit({ type: "order", order: orderView(o) });
       return { order_id: id };
+    }],
+    ["POST", /^\/api\/alerts$/, (_, b) => {
+      if (!/^https:\/\/[^/]+\.[^/]+/.test(b.webhook_url || "")) throw new Error("webhook_url must be an https URL");
+      const r = { trader: b.trader ?? null, session: b.session ?? null, webhook_url: b.webhook_url, telegram_chat_id: null, webhook: { delivered: 0, failed: 0, dropped: 0, last: null }, telegram: { delivered: 0, failed: 0, dropped: 0, last: null } };
+      alertRegs.set(topicKey(b), r);
+      return { ...structuredClone(r), token: "mocktoken" };
+    }],
+    ["GET", /^\/api\/alerts$/, (_, __, q) => structuredClone(alertRegs.get(topicKey(Object.fromEntries(q))) ?? null)],
+    ["DELETE", /^\/api\/alerts$/, (_, __, q) => ({ removed: alertRegs.delete(topicKey(Object.fromEntries(q))) })],
+    ["POST", /^\/api\/alerts\/test$/, (_, b) => {
+      const a = alert("test", b, "Test alert", "Alerts reach you. Order alerts will look like this one.");
+      const r = alertRegs.get(topicKey(b));
+      return { alert: a, webhook: r ? r.webhook.last : null, telegram: null };
     }],
     ["GET", /^\/api\/orders/, (_, __, q) => [...orders.values()].filter((o) => !q.get("trader") || o.view.trader === q.get("trader")).map(orderView)],
     ["DELETE", /^\/api\/orders\/([^/]+)$/, ([id]) => {
@@ -178,6 +209,12 @@ export function createMock() {
         if (hit) return fn(hit.slice(1).map(decodeURIComponent), body, new URLSearchParams(qs || ""));
       }
       throw new Error(`mock: no route for ${method} ${p}`);
+    },
+    alertStream() {
+      const src = { readyState: 1, onmessage: null, close() { alertListeners.delete(l); src.readyState = 2; } };
+      const l = (a) => src.onmessage && src.onmessage({ data: JSON.stringify(a) });
+      alertListeners.add(l);
+      return src;
     },
     stream() {
       const src = { readyState: 1, onmessage: null, onopen: null, onerror: null, close() { listeners.delete(l); src.readyState = 2; } };
