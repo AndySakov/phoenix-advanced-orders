@@ -52,6 +52,7 @@ export const api = {
   samples: (symbol) => request("GET", `/api/sample-traders${symbol ? `?symbol=${enc(symbol)}` : ""}`),
   delegate: (owner, trader) => request("POST", "/api/delegate", { owner, trader }),
   revoke: (owner, trader) => request("POST", "/api/revoke", { owner, trader }),
+  verify: (body) => request("POST", "/api/delegate/verify", body),
   arm: (trader, symbol, kind, params) => request("POST", "/api/orders", { trader, symbol, kind, params }),
   orders: (trader) => request("GET", `/api/orders?trader=${enc(trader)}`),
   cancel: (id) => request("DELETE", `/api/orders/${enc(id)}`),

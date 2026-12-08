@@ -388,25 +388,55 @@ function traderView(traderAddr, sessionId) {
     els.review.replaceChildren(reviewPanel(r, which, V.trader.trader, {
       onRebuild: () => doReview(which),
       onClose: () => els.review.replaceChildren(),
-      onSent: (sig) => watchDelegation(sig, which === "delegate"),
+      onSent: (sig) => watchDelegation(sig, which, r.lamports_out),
     }));
   }
 
-  async function watchDelegation(sig, want) {
+  async function watchDelegation(sig, which, reviewedOut) {
+    const want = which === "delegate";
+    const st = () => $(".sigstatus", els.review);
+    const landed = () => $(".landed", els.review);
+    const say = (cls, text) => { const e = st(); if (e) { e.className = `sigstatus ${cls}`; e.textContent = text; } };
+    let verify = true;
     for (let i = 0; i < 40; i++) {
       await new Promise((r) => setTimeout(r, 3000));
+      if (verify) {
+        let v;
+        try {
+          v = await api.verify({ owner: S.session.account.address, trader: V.trader.trader, action: which, signature: sig, reviewed_lamports_out: reviewedOut });
+        } catch (e) {
+          if (/^(404|405)\b/.test(e.message)) { verify = false; } else { say("muted", `Checking failed (${e.message}), retrying...`); }
+          continue;
+        }
+        if (v.err) { say("bad", `The transaction failed on chain: ${typeof v.err === "string" ? v.err : JSON.stringify(v.err)}`); return; }
+        const l = landed();
+        if (l && v.confirmation) {
+          l.replaceChildren(h("table.kv",
+            h("tr", h("th", "Confirmation"), h("td", v.confirmation)),
+            h("tr", h("th", "Programs called"), h("td", (v.programs || []).join(", ") || "–")),
+            h("tr", h("th", "Left your wallet"), h("td.mono", fmt.lamports(v.lamports_out))),
+            h("tr", h("th", "Position authority now"), h("td", v.position_authority ? addr(v.position_authority) : "–")),
+            (v.warnings || []).length ? h("tr", h("th", "Beyond what was reviewed"), h("td.bad", v.warnings.map((w) => h("div", w)))) : null,
+          ));
+        }
+        if (v.done) {
+          await loadTrader();
+          say("ok", want ? "Done: the app key is this trader's position authority, and swaps by it are off." : "Done: the position authority is back to your wallet.");
+          return;
+        }
+        if (v.confirmation) say("muted", `Transaction ${v.confirmation}; waiting for the trader account to show it...`);
+        continue;
+      }
       try {
         const t = await api.trader(V.trader.trader);
         if (t.delegated_to_app === want) {
           V.trader = t; renderHead(); renderPositions();
-          const st = $(".sigstatus", els.review);
-          if (st) { st.className = "sigstatus ok"; st.textContent = want ? "Confirmed: the app key is this trader's position authority." : "Confirmed: the position authority is back to your wallet."; }
+          say("ok", want ? "Confirmed: the app key is this trader's position authority." : "Confirmed: the position authority is back to your wallet.");
           return;
         }
       } catch { /* keep polling */ }
     }
-    const st = $(".sigstatus", els.review);
-    if (st) { st.className = "sigstatus bad"; st.textContent = "Not reflected after 2 minutes. Check the Solscan link before trying again."; }
+    say("bad", "Not reflected after 2 minutes. Check the Solscan link before trying again.");
   }
 
   // ----- data -----
@@ -713,7 +743,7 @@ function reviewPanel(r, which, trader, { onRebuild, onClose, onSent }) {
     try {
       const sig = await W.signAndSend(S.session, r.tx_base64);
       status.replaceChildren(h("p", "Sent by your wallet. Signature ", h("code", sig), " ", h("a", { href: `https://solscan.io/tx/${sig}`, target: "_blank", rel: "noopener noreferrer" }, "View on Solscan")),
-        h("p.sigstatus.muted", "Waiting for the trader account to show the change..."));
+        h("p.sigstatus.muted", "Waiting for confirmation..."), h("div.landed"));
       onSent(sig);
     } catch (e) {
       status.replaceChildren(h("p.bad", `The wallet didn't send it: ${e.message || e}`));
@@ -724,10 +754,10 @@ function reviewPanel(r, which, trader, { onRebuild, onClose, onSent }) {
     h("div.panelhead", h("h2", which === "delegate" ? "Review: delegate the app key" : "Review: revoke the app key"),
       h("button.plate.plate-sm.plate-line", { type: "button", onclick: onClose }, "Close")),
     h("table.kv",
-      h("tr", h("th", "Instructions"), h("td", (r.instructions || []).map((i) => h("div", h("strong", i.program), ` ${i.name}`)))),
+      h("tr", h("th", "Instructions"), h("td", (r.instructions || []).map((i) => h("div", h("strong", i.program), ` ${i.name}`, i.detail ? h("span.muted", `: ${i.detail}`) : null)))),
       h("tr", h("th", "Server checks"), h("td", (r.checks || []).map(checkLine))),
       h("tr", h("th", "This page decoded the bytes"), h("td", mine.length ? mine.map(checkLine) : h("span.muted", r.tx_base64 ? "connect the owner wallet to check" : "no transaction to decode"))),
-      h("tr", h("th", "Leaves your wallet"), h("td.mono", fmt.lamports(r.lamports_out))),
+      h("tr", h("th", "Leaves your wallet"), h("td", h("span.mono", fmt.lamports(r.lamports_out)), r.network_fee != null ? h("span.muted.small", `, of which network fee ${fmt.lamports(r.network_fee)}`) : null)),
       h("tr", h("th", "Simulation"), h("td", sim.ok ? h("span.ok", "succeeded") : h("span.bad", `failed: ${sim.error || "unknown"}`), sim.units != null ? h("span.muted", ` ${fmt.num(sim.units)} compute units`) : null)),
     ),
     h("details", h("summary.small.muted", "Simulation logs"), h("pre", (sim.logs || []).join("\n"))),
