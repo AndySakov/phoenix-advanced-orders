@@ -403,7 +403,7 @@ async fn mainnet_demo_simulates_against_the_live_account() {
 #[tokio::test]
 async fn a_scale_out_ladder_takes_each_level_once_on_the_demo_tape() {
     let mut fake = Fake::new(true);
-    fake.info.positions.insert("SOL".into(), -482);
+    fake.info.get_mut().positions.insert("SOL".into(), -482);
     let (tx, mut rx) = broadcast::channel(1 << 16);
     let shadow = Rc::new(fake);
     let mut world = World::new(
@@ -536,7 +536,7 @@ fn rebasing_moves_the_recorded_marks_onto_todays_prices() {
 #[tokio::test]
 async fn a_scale_out_whose_legs_are_refused_takes_profit_with_iocs() {
     let mut fake = Fake::new(false);
-    fake.info.positions.insert("SOL".into(), -482);
+    fake.info.get_mut().positions.insert("SOL".into(), -482);
     let (tx, mut rx) = broadcast::channel(1 << 16);
     let shadow = Rc::new(fake);
     let mut world = World::new(
@@ -583,7 +583,7 @@ async fn a_scale_out_whose_legs_are_refused_takes_profit_with_iocs() {
 
 async fn run_protect_world(spec: OrderSpec, entries: &[(&str, i64)]) -> (Vec<String>, Vec<Tx>) {
     let mut fake = Fake::new(true);
-    fake.info.entries = entries.iter().map(|(s, v)| (s.to_string(), *v)).collect();
+    fake.info.get_mut().entries = entries.iter().map(|(s, v)| (s.to_string(), *v)).collect();
     let (tx, mut rx) = broadcast::channel(1 << 16);
     let shadow = Rc::new(fake);
     let mut world = World::new(
@@ -967,7 +967,7 @@ async fn a_time_exit_with_a_fractional_percent_is_refused_when_armed() {
 /// 482 * (6,178 - 6,200) * 100 = -1,060,400 quote lots.
 async fn run_guard_world(fills: bool) -> (Vec<String>, Vec<Tx>) {
     let mut fake = Fake::new(fills);
-    fake.info.entries = BTreeMap::from([("SOL".to_string(), -298_840_000)]);
+    fake.info.get_mut().entries = BTreeMap::from([("SOL".to_string(), -298_840_000)]);
     let (tx, mut rx) = broadcast::channel(1 << 16);
     let shadow = Rc::new(fake);
     let mut world = World::new(
@@ -1089,4 +1089,62 @@ async fn mainnet_guard_trips_and_closes_a_real_position() {
             break;
         }
     }
+}
+
+fn trailing(symbol: &str) -> NewOrder {
+    NewOrder {
+        trader: DEMO_TRADER.into(),
+        symbol: symbol.into(),
+        spec: OrderSpec::Trailing {
+            trail_bps: 20,
+            min_step_ticks: 5,
+            min_interval_slots: 25,
+            backstop_slots: 20,
+        },
+    }
+}
+
+fn test_world(shadow: Rc<Fake>) -> World<Fake> {
+    let (tx, _) = broadcast::channel(1 << 16);
+    World::new(
+        shadow,
+        metadata(),
+        Publisher {
+            tx,
+            session: None,
+            views: None,
+        },
+        "o",
+    )
+}
+
+/// A position opened on chain after the trader's first order is seen by the next one.
+#[tokio::test]
+async fn an_order_sees_a_position_opened_after_the_traders_first_order() {
+    let shadow = Rc::new(Fake::new(true));
+    let mut world = test_world(shadow.clone());
+    world.add(trailing("SOL"), 0).await.unwrap();
+    assert_eq!(
+        world.add(trailing("BTC"), 0).await.unwrap_err(),
+        format!("{DEMO_TRADER} has no BTC position")
+    );
+    shadow.info.borrow_mut().positions.insert("BTC".into(), 7);
+    assert_eq!(world.add(trailing("BTC"), 0).await.unwrap(), "o2");
+}
+
+/// Simulated closes never reach the chain, so a re-read still takes them off.
+#[tokio::test]
+async fn lots_closed_in_simulation_stay_closed_after_a_re_read() {
+    let shadow = Rc::new(Fake::new(true));
+    let mut world = test_world(shadow.clone());
+    for order in demo_orders(DEMO_TRADER, 46_100.0) {
+        world.add(order, 0).await.unwrap();
+    }
+    for (arrived, tick) in tape() {
+        world.on_tick(&tick, arrived).await;
+    }
+    assert_eq!(
+        world.add(trailing("SOL"), 0).await.unwrap_err(),
+        format!("{DEMO_TRADER} has no SOL position")
+    );
 }
