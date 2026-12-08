@@ -80,3 +80,9 @@ At https://ratchet-app.teminife.com, Watch trader PFaQCgKcY7Zq46Svam4GPveopudgUU
 1. `curl -sI https://ratchet-app.teminife.com/app.js | grep -i cache-control` prints `cache-control: no-cache`; same for `/app.css` and `/`.
 2. After a UI PR merges and `pao app` restarts, a normal reload of https://ratchet-app.teminife.com shows the new page, with no old styles next to new markup.
 3. Failure case (before this change): no Cache-Control header, `cf-cache-status: HIT` with a four-hour max-age, and the page could load a new app.js with an old app.css.
+## No internal terms on screen
+1. Start page, Play the demo: the note under the header reads "Demo: ten minutes of real Phoenix prices from 6 Dec, shifted to today's prices." No file path, no rebasing numbers.
+2. Transactions and Open orders read "stop on Phoenix at 60.38", "Phoenix would fill the stop (not simulated)", "shortly after"; never slot numbers, keeper, backstop, engine, native or file names.
+3. The chart has no slot range under it.
+4. Owner wallet, Enable trading: the Review says what it does in three plain lines, "All N checks passed…", and what leaves your wallet in SOL. Program and instruction names, the per-check list and logs sit under "Technical details". After signing: "Sent by your wallet. View on Solscan".
+5. Failure case: if a check fails, the Checks row names it in red and Sign is not offered.

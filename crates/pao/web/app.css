@@ -387,3 +387,4 @@ input[type="checkbox"] { width: auto; min-height: 0; accent-color: var(--green);
 .fchip[aria-pressed="true"] { color: var(--bg); background: var(--text); border-color: var(--text); }
 .fchip[aria-pressed="true"] .count { color: var(--bg); opacity: 0.6; }
 @media (prefers-reduced-motion: reduce) { .switch, .switch > span { transition: none; } }
+.review > details { margin: 2px 0 14px; }
