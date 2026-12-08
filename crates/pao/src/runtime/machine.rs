@@ -66,6 +66,7 @@ pub(crate) fn build(
     trader: &TraderInfo,
     metadata: &PhoenixMetadata,
     order_id: &str,
+    backstop_tries: Option<u32>,
 ) -> Result<Box<dyn Machine>, String> {
     let market = metadata
         .get_market(symbol)
@@ -113,6 +114,8 @@ pub(crate) fn build(
                 config,
                 live,
                 backstop_slots: *backstop_slots,
+                backstop_tries,
+                tries: 0,
                 stop: None,
                 backstop: None,
                 state: OrderState::Armed,
@@ -130,7 +133,9 @@ pub(crate) fn build(
                 .ok_or_else(|| format!("unknown market {ref_symbol}"))?
                 .asset_id;
             let action = match *action {
-                CrossAction::Close { close_pct } => Action::Close { percent: close_pct },
+                CrossAction::Close { close_pct } => Action::Close {
+                    percent: whole_pct(close_pct)?,
+                },
                 CrossAction::Stop { stop_price } => Action::Stop {
                     trigger: metadata
                         .get_market_calculator(symbol)
@@ -181,11 +186,25 @@ pub(crate) fn build(
                 ),
             }))
         }
+        OrderSpec::ScaleOut { levels } => {
+            super::scale_out::build(levels, symbol, market.asset_id, lots, order_id)
+        }
         OrderSpec::Bracket { .. }
         | OrderSpec::TimeExit { .. }
         | OrderSpec::DrawdownGuard { .. } => {
             Err(format!("{} orders aren't in the runtime yet", spec.kind()))
         }
+    }
+}
+
+/// A percentage the state machines can take: a whole number from 1 to 100.
+pub(crate) fn whole_pct(p: f64) -> Result<u8, String> {
+    if p.fract() == 0.0 && (1.0..=100.0).contains(&p) {
+        Ok(p as u8)
+    } else {
+        Err(format!(
+            "close_pct must be a whole number from 1 to 100, got {p}"
+        ))
     }
 }
 
@@ -199,6 +218,9 @@ struct TrailingOrder {
     /// mode the chain never changes, so it stays the one to replace.
     live: Option<(u8, u64)>,
     backstop_slots: u64,
+    /// Backstop closes before giving up, if limited (the demo); `tries` made so far.
+    backstop_tries: Option<u32>,
+    tries: u32,
     stop: Option<TrailingStop>,
     backstop: Option<Backstop>,
     state: OrderState,
@@ -338,6 +360,19 @@ impl Machine for TrailingOrder {
                     let Some(&mark) = ctx.marks.get(&self.symbol) else {
                         return out;
                     };
+                    if let Some(max) = self.backstop_tries
+                        && self.tries >= max
+                    {
+                        self.backstop = None;
+                        self.state = OrderState::Error;
+                        self.detail = format!(
+                            "the backstop closed {max} times and the position is still {base_lots} lots: this demo stops retrying here (a live order keeps retrying every {} slots)",
+                            self.backstop_slots
+                        );
+                        out.push(step("error", self.detail.clone()));
+                        return out;
+                    }
+                    self.tries += 1;
                     out.push(step(
                         "backstop",
                         format!(
@@ -544,7 +579,7 @@ impl Machine for CrossMachine {
                 } else {
                     self.state = OrderState::Error;
                     self.detail = format!(
-                        "the stop placement failed in simulation: {}",
+                        "the stop placement failed: {}",
                         sim.error.as_deref().unwrap_or("unknown error")
                     );
                     vec![step("error", self.detail.clone())]

@@ -30,6 +30,32 @@ pub fn live_stops(
         .collect()
 }
 
+/// Active orders on `asset_id`, as (index, less-than trigger, greater-than trigger), each leg
+/// `None` when inactive.
+pub fn live_legs(
+    orders: &phoenix_rise::accounts::conditional_orders::ConditionalOrders<'_>,
+    asset_id: u32,
+) -> Vec<(u8, Option<u64>, Option<u64>)> {
+    orders
+        .iter()
+        .enumerate()
+        .filter_map(|(i, o)| {
+            let o = o.ok()?;
+            if o.asset_id() != asset_id || !o.is_active() {
+                return None;
+            }
+            let leg = |l: phoenix_rise::accounts::conditional_orders::TriggerOrder| {
+                l.is_active().then(|| l.trigger_price().as_inner())
+            };
+            Some((
+                u8::try_from(i).ok()?,
+                leg(o.less_trigger_order()),
+                leg(o.greater_trigger_order()),
+            ))
+        })
+        .collect()
+}
+
 /// Each of our trader's fills in `sim`, and the position the simulation left.
 pub fn fill_report(
     sim: &Simulation,

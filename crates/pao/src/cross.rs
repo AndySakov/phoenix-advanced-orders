@@ -308,7 +308,7 @@ impl CrossMarket {
 }
 
 /// `percent` of `open` lots, rounded down, but at least one lot.
-fn close_size(open: u64, percent: u8) -> u64 {
+pub(crate) fn close_size(open: u64, percent: u8) -> u64 {
     let lots = u64::try_from(u128::from(open) * u128::from(percent) / 100).expect("fits");
     lots.max(1).min(open)
 }
