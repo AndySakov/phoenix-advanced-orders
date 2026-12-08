@@ -146,7 +146,9 @@ impl ChainShadow {
             return Ok(SimResult {
                 ok: false,
                 units: sim.units_consumed,
-                error: Some(crate::report::fill_report(&sim, who.trader, asset_id)?),
+                error: Some(explain(crate::report::fill_report(
+                    &sim, who.trader, asset_id,
+                )?)),
                 fill: None,
                 stop_after: None,
             });
@@ -174,6 +176,17 @@ impl ChainShadow {
             fill: Some(fill),
             stop_after: None,
         })
+    }
+}
+
+/// Adds what a known failure means.
+fn explain(error: String) -> String {
+    if error.contains("CapabilityDenied") {
+        format!(
+            "{error}: Phoenix hasn't onboarded our Flight builder's trader account, so it can't take the builder fee a fill pays it, and Phoenix refuses the fill"
+        )
+    } else {
+        error
     }
 }
 
@@ -256,5 +269,23 @@ impl MarkSource for LiveMarks {
             }
         });
         Ok(())
+    }
+
+    async fn latest(&mut self, symbols: &[String]) -> BTreeMap<String, f64> {
+        let until = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut out = BTreeMap::new();
+        let Ok((_feed, mut rx)) = crate::feed::subscribe(symbols, until) else {
+            return out;
+        };
+        while out.len() < symbols.len() {
+            match rx.recv().await {
+                Some(t) if t.mark_price > 0.0 => {
+                    out.insert(t.symbol, t.mark_price);
+                }
+                Some(_) => {}
+                None => break,
+            }
+        }
+        out
     }
 }
