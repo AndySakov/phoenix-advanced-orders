@@ -412,7 +412,7 @@ impl Machine for TrailingOrder {
                         self.backstop = None;
                         self.state = OrderState::Error;
                         self.detail = format!(
-                            "the backstop closed {max} times and the position is still {base_lots} lots: this demo stops retrying here (a live order keeps retrying every {} slots)",
+                            "the backstop closed {max} times, {} slots apart, and the position is still {base_lots} lots: the engine stops retrying",
                             self.backstop_slots
                         );
                         out.push(step("error", self.detail.clone()));

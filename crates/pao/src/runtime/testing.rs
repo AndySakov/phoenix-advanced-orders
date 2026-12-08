@@ -138,13 +138,18 @@ impl MarkSource for TestMarks {
 }
 
 pub(crate) fn spawn_runtime() -> (Runtime, std::sync::mpsc::Receiver<Feed>) {
+    spawn_runtime_with(true)
+}
+
+/// A runtime on the fake shadow whose closes fill, or fail, by `fills`.
+pub(crate) fn spawn_runtime_with(fills: bool) -> (Runtime, std::sync::mpsc::Receiver<Feed>) {
     let (feeds, subscribed) = std::sync::mpsc::channel();
     let demo = DemoConfig {
         tape: std::sync::Arc::new(tape()),
         trader: trader(),
     };
     let rt = Runtime::spawn(
-        move || Ok((Fake::new(true), TestMarks(feeds))),
+        move || Ok((Fake::new(fills), TestMarks(feeds))),
         metadata(),
         demo,
     )
