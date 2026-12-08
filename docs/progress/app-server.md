@@ -40,3 +40,10 @@ flag the server answers only to 127.0.0.1 / localhost.
 2. `/api/demo` running the engine (trailing + cross) with sim events.
 3. Cancel is bound to the client that placed the order (403 otherwise). Follow-up: bind
    orders to a wallet signature once wallet sign-in exists; order ids are sequential.
+
+## Runtime and fees (20:55)
+- #62 [runtime] wires orders, demo and stream onto `pao::runtime`. `app-server/fix-62` brings
+  it up to main: an alerts bridge (`runtime.published()` -> `(Topic, Event)`) and a ScaleOut
+  arm in `validate`.
+- `/api/fees`: a tally of every filled `sim` event (live and demo, demo share separate).
+  No stubs left. [fees] #49 can replace the body with `FeesView` when #22 lands.

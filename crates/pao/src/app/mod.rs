@@ -7,7 +7,6 @@
 
 pub mod alerts;
 mod limit;
-mod stub;
 pub mod types;
 
 use std::collections::BTreeMap;
@@ -73,6 +72,46 @@ pub struct AppState {
     streams: Arc<limit::Slots>,
     /// The runtime's events by who they are about, for alerts.
     events: broadcast::Sender<(Topic, Event)>,
+    fees: Arc<Mutex<FeeTally>>,
+}
+
+/// Every filled simulation the runtime has reported since the server started.
+#[derive(Default)]
+struct FeeTally {
+    fills: u64,
+    builder_fees_usdc: f64,
+    /// Of those, the ones from demo replays (the recorded tape against today's book).
+    demo_fills: u64,
+    demo_builder_fees_usdc: f64,
+}
+
+/// Adds each filled simulation's builder fee to `fees`.
+async fn tally(mut rx: broadcast::Receiver<(Topic, Event)>, fees: Arc<Mutex<FeeTally>>) {
+    loop {
+        let (topic, event) = match rx.recv().await {
+            Ok(x) => x,
+            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+            Err(broadcast::error::RecvError::Closed) => return,
+        };
+        let Event::Sim {
+            ok: true,
+            fill: Some(f),
+            ..
+        } = event
+        else {
+            continue;
+        };
+        if f.lots == 0 {
+            continue;
+        }
+        let mut t = fees.lock().expect("unpoisoned");
+        t.fills += 1;
+        t.builder_fees_usdc += f.builder_fee_usdc;
+        if matches!(topic, Topic::Session(_)) {
+            t.demo_fills += 1;
+            t.demo_builder_fees_usdc += f.builder_fee_usdc;
+        }
+    }
 }
 
 /// Who an event is about: a live trader, or a demo session.
@@ -173,6 +212,8 @@ impl AppState {
     pub fn new(app_key: Pubkey, access: Access, runtime: crate::runtime::Runtime) -> Self {
         let events = broadcast::channel(1024).0;
         tokio::spawn(bridge(runtime.published(), events.clone()));
+        let fees = Arc::<Mutex<FeeTally>>::default();
+        tokio::spawn(tally(events.subscribe(), fees.clone()));
         Self {
             inner: Arc::default(),
             runtime,
@@ -182,6 +223,7 @@ impl AppState {
             demos: limit::Slots::new(MAX_DEMOS_PER_CLIENT, MAX_DEMOS),
             streams: limit::Slots::new(MAX_STREAMS_PER_CLIENT, MAX_STREAMS),
             events,
+            fees,
         }
     }
 }
@@ -379,7 +421,7 @@ async fn health(State(state): State<AppState>) -> Json<Health> {
         app_key: state.app_key.clone(),
         builder: crate::executor::our_builder().to_string(),
         builder_onboarded: false,
-        stubs: stub::ROUTES.to_vec(),
+        stubs: Vec::new(),
     })
 }
 
@@ -682,12 +724,15 @@ async fn stream(
     Ok(Sse::new(s).keep_alive(KeepAlive::default()))
 }
 
-async fn fees() -> Json<Fees> {
+async fn fees(State(state): State<AppState>) -> Json<Fees> {
+    let t = state.fees.lock().expect("unpoisoned");
     Json(Fees {
         builder: crate::executor::our_builder().to_string(),
         onboarded: false,
-        simulated_builder_fees_usdc: 0.0,
-        fills: 0,
+        simulated_builder_fees_usdc: t.builder_fees_usdc,
+        fills: t.fills,
+        demo_fills: t.demo_fills,
+        demo_builder_fees_usdc: t.demo_builder_fees_usdc,
     })
 }
 
