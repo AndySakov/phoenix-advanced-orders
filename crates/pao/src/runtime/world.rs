@@ -540,6 +540,11 @@ impl<S: Shadow> World<S> {
 /// keeper fill, so without a limit it would retry every 20 slots to the end of the tape.
 pub(crate) const DEMO_BACKSTOP_TRIES: u32 = 3;
 
+/// Backstop closes a live order makes before it stops retrying: about 80 s of closes 20 slots
+/// apart. Past that the close keeps failing for a reason retrying won't fix (an unonboarded
+/// builder, no liquidity inside the limit), and each try is another mainnet simulation.
+pub(crate) const LIVE_BACKSTOP_TRIES: u32 = 10;
+
 /// The tape with each market's marks scaled so its first mark is that market's mark now
 /// (`today`), rounded to the tick: the recorded moves, at today's prices, so simulations
 /// against today's book are priced like the market is. Markets missing from `today` are left
@@ -694,6 +699,7 @@ pub(crate) async fn drive<S: Shadow + 'static, M: MarkSource>(
         },
         "ord-",
     );
+    live.limit_backstop(LIVE_BACKSTOP_TRIES);
     let mut subscribed: BTreeSet<String> = BTreeSet::new();
     let mut sessions = 0u64;
     loop {

@@ -60,8 +60,8 @@ Not verified:
   on chain after) and closes reach Phoenix's matching, where they fail with
   `TraderCapabilityDenied`: our builder's trader account isn't onboarded. The sim error now
   says that in plain words.
-- A demo stops each backstop after 3 closes that leave the position open (state `error`,
-  detail says a live order keeps retrying). Live orders are unchanged.
+- A demo stops each backstop after 3 closes that leave the position open (state `error`).
+  Live orders stop after 10 (about 80 s), see below.
 
 BLOCKED: Temi: with our builder every demo close fails `TraderCapabilityDenied` until
 Phoenix onboards `27M9Ac…`. `pao demo --stand-in-builder` shows fills with someone else's
@@ -105,5 +105,11 @@ Ping [runtime] in your PR; I'll review or do the wiring if you'd rather.
 ## Re-reading traders (21:20)
 - A trader was read once per world and cached for good: a position opened, flipped or closed on chain after the trader's first order was never seen (watchdog follow-up on #31). Now every `add_order` and every trader stream re-reads the account, then takes off the lots simulated fills have closed (nothing is sent, so the chain never shows them).
 - Still cached between adds: an armed order sees the account as of the last add or stream open, not a flip in between.
+## Live backstops stop retrying (21:40)
+- A fired live trailing order whose closes kept failing simulated a close every 20 slots for
+  good (watchdog follow-up on #31): with our builder not onboarded that is every fired order,
+  forever. It now moves to `error` after 10 closes (`LIVE_BACKSTOP_TRIES`), with the detail
+  "the backstop closed 10 times, 20 slots apart, and the position is still N lots: the engine
+  stops retrying".
 ## Streams that fall behind (21:30)
 - A subscriber that lagged the broadcast channel (8192 events) skipped what it missed in silence, so a missed `order` change stayed on screen (watchdog follow-up on #31). A trader stream now gets an `order` event with the current state of each of the trader's orders, then carries on. Demo sessions keep no order views, so they still skip.
