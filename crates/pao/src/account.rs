@@ -214,17 +214,15 @@ pub async fn marks(symbols: &BTreeSet<String>) -> BTreeMap<String, f64> {
     out
 }
 
-/// Reads one trader account, its conditional orders and the marks of its markets.
+/// Reads one trader account, its conditional orders and the marks of its markets. `None`:
+/// no Phoenix trader account at `trader`.
 pub async fn read_trader(
     rpc: &SolanaRpc,
     metadata: &PhoenixMetadata,
     trader: Pubkey,
     app_key: Option<Pubkey>,
-) -> anyhow::Result<TraderView> {
-    let mut views = read_traders(rpc, metadata, &[trader], app_key).await?;
-    views
-        .pop()
-        .ok_or_else(|| anyhow::anyhow!("no Phoenix trader account at {trader}"))
+) -> anyhow::Result<Option<TraderView>> {
+    Ok(read_traders(rpc, metadata, &[trader], app_key).await?.pop())
 }
 
 /// Every trader account `owner` holds, in (pda_index, subaccount) order.
@@ -494,6 +492,93 @@ async fn scan_samples(
     Ok(found)
 }
 
+/// Phoenix's market metadata from `data/exchange/exchange.json`, read once.
+pub fn exchange_metadata() -> anyhow::Result<&'static PhoenixMetadata> {
+    static METADATA: std::sync::OnceLock<PhoenixMetadata> = std::sync::OnceLock::new();
+    if let Some(m) = METADATA.get() {
+        return Ok(m);
+    }
+    let m = crate::executor::metadata_from_json(&std::fs::read("data/exchange/exchange.json")?)?;
+    Ok(METADATA.get_or_init(|| m))
+}
+
+mod app_types {
+    use super::{Side, StopKind};
+    use crate::app::types as api;
+
+    impl From<Side> for api::Side {
+        fn from(s: Side) -> Self {
+            match s {
+                Side::Long => api::Side::Long,
+                Side::Short => api::Side::Short,
+            }
+        }
+    }
+
+    impl StopKind {
+        pub fn as_str(self) -> &'static str {
+            match self {
+                StopKind::StopLoss => "stop_loss",
+                StopKind::TakeProfit => "take_profit",
+                StopKind::TriggerBelow => "trigger_below",
+                StopKind::TriggerAbove => "trigger_above",
+            }
+        }
+    }
+
+    impl From<super::TraderView> for api::TraderView {
+        fn from(v: super::TraderView) -> Self {
+            api::TraderView {
+                trader: v.trader.to_string(),
+                owner: v.owner.to_string(),
+                pda_index: v.pda_index,
+                subaccount: v.subaccount,
+                position_authority: v.position_authority.to_string(),
+                delegated_to_app: v.delegated_to_app,
+                swap_disabled: v.swap_disabled,
+                collateral_usdc: Some(v.collateral_usdc),
+                positions: v
+                    .positions
+                    .into_iter()
+                    .map(|p| api::PositionView {
+                        symbol: p.symbol,
+                        side: p.side.into(),
+                        base_lots: p.base_lots.unsigned_abs(),
+                        size: p.size,
+                        mark: p.mark,
+                        entry_price: p.entry_price,
+                        unrealized_pnl_usdc: p.unrealized_pnl_usdc,
+                    })
+                    .collect(),
+                stops: v
+                    .stops
+                    .into_iter()
+                    .map(|s| api::StopView {
+                        symbol: s.symbol,
+                        conditional_id: s.conditional_id,
+                        trigger_price: s.trigger_price,
+                        kind: s.kind.as_str().into(),
+                    })
+                    .collect(),
+                stub: false,
+            }
+        }
+    }
+
+    impl From<super::SampleTrader> for api::SampleTrader {
+        fn from(s: super::SampleTrader) -> Self {
+            api::SampleTrader {
+                trader: s.trader.to_string(),
+                symbol: s.symbol,
+                side: s.side.into(),
+                size: s.size,
+                has_stop: s.has_stop,
+                stub: false,
+            }
+        }
+    }
+}
+
 /// Saves a trader account and its conditional-orders account as base64 fixtures under `dir`,
 /// named `trader-<first 6>.b64` and `co-<first 6>.b64`.
 pub async fn save_fixture(rpc: &SolanaRpc, trader: Pubkey, dir: &str) -> anyhow::Result<()> {
@@ -529,7 +614,10 @@ pub async fn cli(args: &[String]) -> anyhow::Result<()> {
     };
     match args.first().map(String::as_str) {
         Some("trader") => {
-            let v = read_trader(&rpc, &metadata, key(1)?, app_key).await?;
+            let t = key(1)?;
+            let v = read_trader(&rpc, &metadata, t, app_key)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("no Phoenix trader account at {t}"))?;
             println!("{}", serde_json::to_string_pretty(&v)?);
         }
         Some("wallet") => {
@@ -784,6 +872,35 @@ mod tests {
         assert_eq!(
             sample_from(key(BUILDER_TRADER), &owner_held, None, &metadata(), "SOL"),
             None
+        );
+    }
+
+    #[test]
+    fn converts_to_the_apps_trader_view_with_the_contract_fields() {
+        let v = scouted(
+            "aABWRc",
+            "aABWRcogguMZm6HQWbhstYDbTehVj3iWtf58M9W2zrB",
+            &[("SOL", 58.0)],
+        );
+        let j = serde_json::to_value(crate::app::types::TraderView::from(v)).unwrap();
+        assert_eq!(j["trader"], "aABWRcogguMZm6HQWbhstYDbTehVj3iWtf58M9W2zrB");
+        assert_eq!(j["collateral_usdc"], 89.425594);
+        assert_eq!(j.get("stub"), None);
+        assert_eq!(
+            j["positions"][0],
+            json!({
+                "symbol": "SOL",
+                "side": "short",
+                "base_lots": 638,
+                "size": 6.38,
+                "mark": 58.0,
+                "entry_price": j["positions"][0]["entry_price"],
+                "unrealized_pnl_usdc": j["positions"][0]["unrealized_pnl_usdc"],
+            })
+        );
+        assert_eq!(
+            j["stops"][0],
+            json!({"symbol": "SOL", "conditional_id": 1, "trigger_price": 53.0, "kind": "take_profit"})
         );
     }
 }
