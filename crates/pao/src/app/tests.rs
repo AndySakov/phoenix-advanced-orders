@@ -180,6 +180,16 @@ async fn every_order_kind_parses_with_its_defaults() {
             json!({ "ref_symbol": "BTC", "direction": "above", "level": 46200.0, "action": { "stop_price": 61.5 } }),
         ),
         (
+            "liquidation_buffer",
+            json!({ "min_margin_ratio": 1.5, "trim_pct": 25.0 }),
+            json!({ "min_margin_ratio": 1.5, "trim_pct": 25.0 }),
+        ),
+        (
+            "funding_guard",
+            json!({ "max_funding_bps_per_hour": 1.0, "sustain_minutes": 30.0, "close_pct": 50.0 }),
+            json!({ "max_funding_bps_per_hour": 1.0, "sustain_minutes": 30.0, "close_pct": 50.0 }),
+        ),
+        (
             "auto_protect",
             json!({ "trail_bps": 150 }),
             json!({ "trail_bps": 150 }),
@@ -223,30 +233,6 @@ async fn every_order_kind_parses_with_its_defaults() {
             .unwrap();
         assert_eq!(o["kind"], kind);
         assert_eq!(o["params"], echoed);
-    }
-    // These parse, but the runtime doesn't run them yet.
-    for (kind, params) in [
-        (
-            "liquidation_buffer",
-            json!({ "min_margin_ratio": 1.5, "trim_pct": 25.0 }),
-        ),
-        (
-            "funding_guard",
-            json!({ "max_funding_bps_per_hour": 1.0, "sustain_minutes": 30.0, "close_pct": 50.0 }),
-        ),
-    ] {
-        let (status, body) = call(
-            &app,
-            "POST",
-            "/api/orders",
-            Some(json!({ "trader": TRADER, "symbol": "SOL", "kind": kind, "params": params })),
-        )
-        .await;
-        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-        assert_eq!(
-            body["error"],
-            format!("{kind} orders aren't in the runtime yet")
-        );
     }
 }
 

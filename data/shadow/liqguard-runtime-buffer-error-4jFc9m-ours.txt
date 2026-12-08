@@ -1,0 +1,15 @@
+builder: ours FcweyJuwZBfkPfvvwu7gGi2LzvebgJZKvCAKnDEWaUA8 (registered, 5 bps)
+armed ord-1; printing events for 55 s (marks: first of each 15 s)
+ord-1 order Armed: waiting for Phoenix's margin; trims 25% of the SOL position while the margin ratio is under 30×
+mark SOL 59.68 slot 479081529
+ord-1 step trim @479081529: trim 1: ratio 25.90× under 30.00×, closing 21 lots reduce-only
+ord-1 sim ok=false units=Some(214692) fill=none error=FAILED at instruction 1 TraderCapabilityDenied
+ord-1 order Armed: trim failed in simulation (FAILED at instruction 1 TraderCapabilityDenied); retrying from the next read
+mark SOL 59.74 slot 479081603
+ord-1 step trim @479081603: trim 2: ratio 25.92× under 30.00×, closing 21 lots reduce-only
+ord-1 sim ok=false units=Some(187660) fill=none error=FAILED at instruction 1 TraderCapabilityDenied
+mark SOL 59.74 slot 479081675
+ord-1 step trim @479081675: trim 3: ratio 25.92× under 30.00×, closing 21 lots reduce-only
+ord-1 sim ok=false units=Some(184133) fill=none error=FAILED at instruction 1 TraderCapabilityDenied
+ord-1 order Error: 3 trims failed in simulation; last: FAILED at instruction 1 TraderCapabilityDenied
+mark SOL 59.79 slot 479081747

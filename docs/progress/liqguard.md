@@ -20,6 +20,18 @@
 - `pao::orders::liquidation_buffer` and `pao::orders::funding_guard`: pure state machines, unit tested.
 - `GET /api/trader/{trader}/health`, margin health and funding panel in the trader view, both kinds in the ticket and `OrderSpec`.
 
+- `pao liqguard buffer|funding`: shadow runs on a real trader. Each close is the Flight-wrapped
+  reduce-only IOC, simulated with Hawkeye `view_margin` after it in the same transaction, so the run
+  shows Phoenix's ratio after the fill. Saved runs: `data/shadow/liqguard-*`. On 4jFc9m… (SOL long,
+  83 lots, ratio 25.70) a 25% trim simulated fine with the stand-in builder and Phoenix put the ratio
+  at 34.39. With our builder the same trim fails `Trader(CapabilityDenied)` (not onboarded, known).
+
+- Runtime: both kinds run in `pao::runtime` (`runtime/health.rs`). The world reads Phoenix's margin
+  and funding through `Shadow::health` every 15 s (by mark arrival time) for traders with these
+  orders. After a simulated fill it takes Phoenix's margin from the close simulated with
+  `view_margin` after it (`Shadow::margin_after`), because the chain never sees the fill. A second
+  trim is reported, not simulated. Three failed simulations put an order in Error. Live runs:
+  `data/shadow/liqguard-runtime-*`.
+
 ## Next
-- Wire both kinds into the runtime once #31 lands (they are accepted by `POST /api/orders` and shown in the UI).
-- Shadow runs against real traders, saved under data/shadow.
+- Visible in the app once #46 runs `POST /api/orders` on the runtime.

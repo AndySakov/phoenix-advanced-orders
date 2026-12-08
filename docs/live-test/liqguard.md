@@ -16,3 +16,22 @@ From `~/Code/rust/pao-live`:
   Set the floor to 1 -> "The floor must be above 1.00×" and Arm disabled.
 - Ticket -> "Funding guard": the sentence shows what the position pays now.
 - Failure: `curl http://127.0.0.1:8400/api/trader/notakey/health` -> 400 "trader is not a Solana address".
+
+## Shadow runs (PR #51)
+From `~/Code/rust/pao-live`, floor set above the live ratio so a trim fires:
+- `cargo run -q --bin pao -- liqguard buffer 4jFc9mvciEyVPYmtRMkvt9x935i7K75uj55GwngHvMAF SOL 30 25 --stand-in-builder`
+  -> trim 1 of 21 lots, `err none`, then "ratio 34.x" from Phoenix's view_margin after it, "no further trim".
+- `... liqguard funding 4jFc9mvciEyVPYmtRMkvt9x935i7K75uj55GwngHvMAF SOL 0.1 0 50 --stand-in-builder --reads 1`
+  -> close 42 lots, `err none`, `Done`.
+- Failure: drop `--stand-in-builder` -> `Trader(CapabilityDenied)` (Phoenix hasn't onboarded our builder);
+  `... liqguard funding ... SOL 1 0 50` -> "no step" (it pays about 0.17 bps/h, under 1).
+
+## In the runtime (PR: runtime wiring)
+Until the app's orders run on the runtime (#46), from `~/Code/rust/pao-live`:
+- `cargo run -q --bin pao -- liqguard runtime 4jFc9mvciEyVPYmtRMkvt9x935i7K75uj55GwngHvMAF SOL '{"kind":"liquidation_buffer","params":{"min_margin_ratio":30,"trim_pct":25}}' --secs 50 --stand-in-builder`
+  -> "trim 1: ratio 25.9× under 30.00×", sim ok with a 21-lot fill, then "watching: Phoenix's margin after the simulated fill ratio 34.6×".
+- Same with `"min_margin_ratio":40` -> after trim 1, "held ... Trim 2 (16 lots) is not simulated: it needs the earlier fill on chain first".
+- Funding: `... '{"kind":"funding_guard","params":{"max_funding_bps_per_hour":0.1,"sustain_minutes":0.5,"close_pct":50}}' --secs 60 --stand-in-builder`
+  -> "the clock started", "over ... for 15 s so far", then a 42-lot close and Done.
+- Failure: drop `--stand-in-builder` -> each trim fails `TraderCapabilityDenied`; after 3, "order Error: 3 trims failed".
+- After #46: arm "Liquidation buffer" on that trader in the app; the Orders table shows the same details.
