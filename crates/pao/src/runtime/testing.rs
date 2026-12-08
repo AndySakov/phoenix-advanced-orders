@@ -44,6 +44,8 @@ pub(crate) struct Fake {
     pub sending: bool,
     /// How many times `execute` ran.
     pub executes: RefCell<u32>,
+    /// What `execute` makes of a placement for a live trader; `None`: shadow mode.
+    pub placed: Option<crate::live::Outcome>,
 }
 
 impl Fake {
@@ -64,6 +66,7 @@ impl Fake {
             chain_after: None,
             sending: false,
             executes: RefCell::default(),
+            placed: None,
         }
     }
 }
@@ -81,6 +84,16 @@ impl Shadow for Fake {
                     refused: None,
                     error: None,
                 }),
+                ..SimResult::default()
+            };
+        }
+        if let (Some(out), false) = (&self.placed, matches!(tx, Tx::Close { .. })) {
+            self.sims.borrow_mut().push(tx.clone());
+            let sending = out.status.as_deref() == Some(super::chain::SENDING);
+            return SimResult {
+                ok: sending || out.landed(),
+                error: out.refused.as_ref().map(|r| format!("Live: not sent: {r}")),
+                live: Some(out.clone()),
                 ..SimResult::default()
             };
         }

@@ -97,11 +97,11 @@ For a listed trader, every transaction the runtime wants to send goes through th
 
 ## The limits and their refusal messages
 
-A refusal is logged (`live: not sent: …` in the Fly logs) and shows on the transaction in the app as `Live: not sent: <reason>`. The reasons are:
+A refusal is logged (`live: not sent: …` in the Fly logs) and shows on the transaction in the app as `Live: not sent: <reason>`. When a stop, bracket or take-profit placement is refused or fails to land, its order ends with status `not placed: <reason>`; while one is landing the order says it is waiting for the chain, and it names its stop on Phoenix only once the chain confirms it. The app keeps each trader's last 200 events (`GET /api/events?trader=`), so a reloaded page still shows them. The reasons are:
 
 | Limit | Refusal message |
 |---|---|
-| Shadow simulation first | `the shadow simulation failed` |
+| Shadow simulation first | `the shadow simulation failed: <the simulation's error>` |
 | Delegation | `the position authority … isn't the trader's Privy wallet …`, `no Privy wallet for …` |
 | Simulation of the exact transaction | `the simulation failed: …`, `couldn't simulate: …`, `couldn't read a blockhash: …` |
 | Privy allowlist and one signer | `instruction N calls …, which no rule allows`, `instruction N is not one of …`, `a live transaction has exactly one signer` |

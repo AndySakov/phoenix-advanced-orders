@@ -34,6 +34,7 @@ const fmt = {
 
 // Server-written details (order and step text) carry runtime terms; say them the way a trader would.
 const PLAIN = [
+  [/^not placed: ([\s\S]+)$/, (m, why) => `not placed. ${refusedText(why)}`],
   [/(?:Live: )?not sent: ([\s\S]+)$/, (m, why) => `not sent. ${refusedText(why)}`],
   [/Phoenix's keeper fires the native stop/g, "Phoenix would fill the stop"],
   [/Phoenix's keeper fires it and retires/g, "Phoenix would fill it and retire"],
@@ -97,6 +98,7 @@ const REFUSED = [
   [/no \w+ position to reduce/, () => "There was no position left to close."],
   [/the order is for a \w+ position but the account holds/, () => "The position on the account no longer matches the order."],
   [/didn't return the position after/, () => "The test run didn't show the position afterwards, so Ratchet didn't send it."],
+  [/shadow simulation failed/, () => "Phoenix rejected it in the check, so Ratchet didn't send it."],
   [/simulation failed/, () => "The test run failed, so Ratchet didn't send it."],
   [/exactly one signer|order packet|option tag|bad side|trailing bytes/, () => "Ratchet couldn't verify the transaction it built, so it didn't send it."],
   [/no Privy wallet/, () => "This account has no Ratchet signing wallet yet."],
@@ -331,7 +333,9 @@ async function startDemo(ev) {
 function traderView(traderAddr, sessionId) {
   const V = {
     trader: null, sessionId, orders: new Map(), marks: {}, series: {}, stops: {}, feed: [],
-    symbol: null, kind: "trailing", health: null, healthError: null, tab: "positions",
+    symbol: null, kind: "trailing", health: null, healthError: null,
+    // `#/trader/<addr>?tab=orders` (or tx, alerts) opens that tab.
+    tab: ["orders", "alerts", "tx"].find((k) => k === new URLSearchParams(location.hash.split("?")[1] || "").get("tab")) || "positions",
   };
   const els = {
     head: h("div.thead"), summary: h("div.summary", { "aria-label": "Account summary" }), note: h("div"), review: h("div"),
@@ -368,6 +372,12 @@ function traderView(traderAddr, sessionId) {
     return p.entry_price != null && m != null ? (p.side === "long" ? 1 : -1) * (m - p.entry_price) * p.size : p.unrealized_pnl_usdc;
   };
   const armed = () => [...V.orders.values()].filter((o) => o.state === "armed");
+  // A live order whose stop never reached Phoenix stays listed, saying so, until it's dismissed.
+  const notPlaced = (o) => o.state === "error" && /^not placed/.test(o.detail || "");
+  const DISMISSED_KEY = "ratchet.dismissed";
+  const dismissed = new Set((() => { try { return JSON.parse(localStorage.getItem(DISMISSED_KEY)) || []; } catch { return []; } })());
+  const dismiss = (id) => { dismissed.add(id); localStorage.setItem(DISMISSED_KEY, JSON.stringify([...dismissed].slice(-200))); renderOrders(); };
+  const listed = () => [...V.orders.values()].filter((o) => o.state === "armed" || (notPlaced(o) && !dismissed.has(o.order_id)));
   const sign = (n) => (n > 0 ? "pos" : n < 0 ? "neg" : "");
 
   function renderHead() {
@@ -418,7 +428,7 @@ function traderView(traderAddr, sessionId) {
   }
 
   function renderAcctTabs() {
-    const n = { positions: V.trader?.positions.length, orders: armed().length + orphanStops().length, alerts: V.alertCount, tx: V.feed.length };
+    const n = { positions: V.trader?.positions.length, orders: listed().length + orphanStops().length, alerts: V.alertCount, tx: V.feed.length };
     const labels = { positions: "Positions", orders: "Open orders", alerts: "Alerts", tx: "Transactions" };
     els.acctTabs.replaceChildren(...Object.keys(labels).map((k) => h("button.acct-tab", {
       type: "button", role: "tab", id: `tab-${k}`, "aria-controls": `acct-${k}`, "aria-selected": String(V.tab === k), tabindex: V.tab === k ? "0" : "-1",
@@ -495,7 +505,7 @@ function traderView(traderAddr, sessionId) {
   }
 
   function renderOrders() {
-    const list = armed().sort((a, b) => b.created_ms - a.created_ms);
+    const list = listed().sort((a, b) => b.created_ms - a.created_ms);
     const natives = orphanStops();
     if (!list.length && !natives.length) { els.orders.replaceChildren(h("p.empty", "No open orders.")); renderAcctTabs(); return; }
     els.orders.replaceChildren(tw("table.grid.acct-grid",
@@ -505,9 +515,9 @@ function traderView(traderAddr, sessionId) {
           td("Market", ".sym", o.symbol),
           td("Type", "", KIND_LABEL[o.kind] || o.kind),
           td("Trigger", ".trig", h("span", describeParams(o)), o.detail ? h("span.sub", ` ${plain(o.detail)}`) : null),
-          td("Status", "", chip(o.state)),
+          td("Status", "", notPlaced(o) ? h("span.chip.s-error", "not placed") : chip(o.state)),
           td("Created", ".r.mono.muted", o.created_ms ? fmt.time(o.created_ms) : "–"),
-          td("", ".r", h("button.textbtn.always", { type: "button", onclick: async (ev) => {
+          td("", ".r", notPlaced(o) ? h("button.textbtn.always", { type: "button", onclick: () => dismiss(o.order_id) }, "Dismiss") : h("button.textbtn.always", { type: "button", onclick: async (ev) => {
             const b = ev.currentTarget;
             b.disabled = true;
             try { await api.cancel(o.order_id); } catch (e) { toast(`Couldn't cancel: ${e.message}`); b.disabled = false; }
@@ -564,8 +574,10 @@ function traderView(traderAddr, sessionId) {
       !l.why && l.err ? h("span.why", { title: l.err }, refusedText(l.err)) : null,
       l.sig ? h("a", { href: `https://solscan.io/tx/${l.sig}`, target: "_blank", rel: "noopener noreferrer", title: l.sig }, "View on Solscan") : null);
   }
+  // Set while replaying the server's recent events for this trader: when each happened.
+  let replayAt = null;
   function pushFeed(e) {
-    V.feed.unshift({ t: Date.now(), ...e });
+    V.feed.unshift({ t: replayAt ?? Date.now(), ...e });
     if (V.feed.length > 300) V.feed.length = 300;
     throttle("tx", renderTx, 250);
   }
@@ -711,7 +723,7 @@ function traderView(traderAddr, sessionId) {
     } else if (e.type === "sim") {
       const o = V.orders.get(e.order_id);
       const sym = o?.symbol || V.symbol;
-      if (e.stop_after != null && sym) {
+      if (e.stop_after != null && sym && replayAt == null) {
         const series = V.series[sym] || [];
         (V.stops[sym] ||= []).push({ slot: series.length ? series[series.length - 1].slot : 0, price: e.stop_after });
         if (sym === V.symbol) drawChart();
@@ -725,7 +737,7 @@ function traderView(traderAddr, sessionId) {
         : { kind: "orders", bad: true, text: `${label} ${e.order_id}: transaction failed, ${plain(e.error) || "unknown"}`, symbol: sym };
       pushFeed(live ? { ...row, live } : row);
     } else if (e.type === "order") {
-      V.orders.set(e.order.order_id, e.order);
+      if (replayAt == null) V.orders.set(e.order.order_id, e.order);
       pushFeed({ kind: "orders", bad: e.order.state === "error", text: `${KIND_LABEL[e.order.kind] || e.order.kind} ${e.order.order_id} ${e.order.state}${e.order.detail ? `: ${plain(e.order.detail)}` : ""}`, symbol: e.order.symbol });
       renderOrders(); renderPositions(); renderTabs();
     }
@@ -735,17 +747,26 @@ function traderView(traderAddr, sessionId) {
 
   els.head.replaceChildren(h("div.ident", h("h1", sessionId ? "Demo" : "Trader"), h("span.skel.w8")));
   renderPositions(); renderOrders(); renderTx(); renderAcctTabs(); renderTicket();
-  loadTrader(); loadOrders();
+  loadTrader();
+  const ordersLoaded = loadOrders();
   api.templates().then((ts) => { V.templates = Array.isArray(ts) ? ts : []; renderTicket(); }).catch(() => { V.templates = []; });
   let opened = false;
   let lastState = null;
-  stream(sessionId ? { session: sessionId } : { trader: traderAddr }, onEvent, (st) => {
+  // What already happened on this account (the server keeps the last 200 events), then live.
+  const history = traderAddr && !sessionId
+    ? ordersLoaded.then(() => api.events(traderAddr)).then((evs) => {
+      for (const e of Array.isArray(evs) ? evs : []) { replayAt = e.at_ms || Date.now(); onEvent(e); }
+      replayAt = null;
+      renderTx();
+    }).catch(() => { replayAt = null; })
+    : Promise.resolve();
+  history.then(() => stream(sessionId ? { session: sessionId } : { trader: traderAddr }, onEvent, (st) => {
     if (st !== lastState) { pushFeed({ kind: "system", text: st === "open" ? (lastState ? "Reconnected to live prices" : "Connected to live prices") : st === "retrying" ? "Lost live prices, reconnecting" : "Disconnected" }); lastState = st; }
     // A reconnect usually means the server restarted and forgot its orders: show what it has now.
     if (st === "open") { if (opened) { loadOrders(); if (!sessionId) loadTrader(); } opened = true; }
     els.streamState.textContent = st === "open" ? (sessionId ? "playing" : "updating") : st === "retrying" ? "reconnecting..." : "disconnected";
     els.streamState.className = `small ${st === "open" ? "ok" : "muted"}`;
-  }).then((close) => { S.close = close; }).catch((e) => { els.streamState.textContent = `offline: ${e.message}`; });
+  })).then((close) => { S.close = close; }).catch((e) => { els.streamState.textContent = `offline: ${e.message}`; });
 }
 
 // ---------- alerts ----------

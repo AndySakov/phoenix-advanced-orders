@@ -56,6 +56,7 @@ export const api = {
   verify: (body) => request("POST", "/api/delegate/verify", body),
   arm: (trader, symbol, kind, params) => request("POST", "/api/orders", { trader, symbol, kind, params }),
   orders: (trader) => request("GET", `/api/orders?trader=${enc(trader)}`),
+  events: (trader) => request("GET", `/api/events?trader=${enc(trader)}`),
   cancel: (id) => request("DELETE", `/api/orders/${enc(id)}`),
   demo: (body) => request("POST", "/api/demo", body || {}),
   fees: () => request("GET", "/api/fees"),

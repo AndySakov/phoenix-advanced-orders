@@ -265,6 +265,9 @@ async fn every_order_kind_parses_with_its_defaults() {
             .unwrap();
         assert_eq!(o["kind"], kind);
         assert_eq!(o["params"], echoed);
+        // One trail per position: make room for the next.
+        let (status, _) = call(&app, "DELETE", &format!("/api/orders/{id}"), None).await;
+        assert_eq!(status, StatusCode::OK);
     }
 }
 
@@ -455,7 +458,7 @@ async fn a_request_for_another_host_is_refused() {
 
 #[tokio::test]
 async fn a_foreign_page_cant_change_anything() {
-    let order = json!({ "trader": TRADER, "symbol": "SOL", "kind": "trailing", "params": { "trail_bps": 80 } });
+    let order = json!({ "trader": TRADER, "symbol": "SOL", "kind": "time_exit", "params": { "at_unix_ms": 1_765_000_000_000u64 } });
     let app = app();
     let (status, body) = call_with(
         &app,
@@ -598,7 +601,7 @@ async fn a_public_client_over_its_rate_is_told_when_to_retry() {
 #[tokio::test]
 async fn a_client_holds_at_most_twenty_live_orders() {
     let app = app();
-    let order = json!({ "trader": TRADER, "symbol": "SOL", "kind": "trailing", "params": { "trail_bps": 80 } });
+    let order = json!({ "trader": TRADER, "symbol": "SOL", "kind": "time_exit", "params": { "at_unix_ms": 1_765_000_000_000u64 } });
     let me = [("cf-connecting-ip", "198.51.100.1")];
     for _ in 0..20 {
         let (status, _) = call_with(&app, "POST", "/api/orders", Some(order.clone()), &me).await;
@@ -900,4 +903,72 @@ async fn the_ui_is_served_for_revalidation_so_a_cdn_never_mixes_versions() {
             "{uri}"
         );
     }
+}
+
+#[tokio::test]
+async fn a_second_trailing_stop_on_a_position_is_a_422_that_names_the_first() {
+    let app = app();
+    let (status, _) = call(
+        &app,
+        "POST",
+        "/api/orders",
+        Some(json!({ "trader": TRADER, "symbol": "SOL", "kind": "auto_protect", "params": { "trail_bps": 150 } })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, body) = call(
+        &app,
+        "POST",
+        "/api/orders",
+        Some(json!({ "trader": TRADER, "symbol": "SOL", "kind": "trailing", "params": { "trail_bps": 80 } })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        body["error"],
+        "This SOL position already has a trailing stop from Auto-protect (ord-1). Cancel it first: two orders moving one stop on Phoenix would undo each other."
+    );
+}
+
+#[tokio::test]
+async fn a_traders_events_are_kept_for_a_page_that_loads_later() {
+    let app = app();
+    let (status, _) = call(
+        &app,
+        "POST",
+        "/api/orders",
+        Some(json!({ "trader": TRADER, "symbol": "SOL", "kind": "trailing", "params": { "trail_bps": 80 } })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let mut events = Value::Null;
+    for _ in 0..50 {
+        let (status, body) = call(&app, "GET", &format!("/api/events?trader={TRADER}"), None).await;
+        assert_eq!(status, StatusCode::OK);
+        events = body;
+        if events.as_array().is_some_and(|a| !a.is_empty()) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let e = &events[0];
+    assert_eq!(e["type"], "order");
+    assert_eq!(e["order"]["order_id"], "ord-1");
+    assert_eq!(e["order"]["state"], "armed");
+    assert!(
+        e["at_ms"].as_u64().is_some_and(|t| t > 1_700_000_000_000),
+        "{e}"
+    );
+
+    let (status, body) = call(
+        &app,
+        "GET",
+        "/api/events?trader=EqnDH7VgPmY4bbtgUkCirb4cy3DzfuX41W5r3dBdTurU",
+        None,
+    )
+    .await;
+    assert_eq!((status, body), (StatusCode::OK, json!([])));
+    let (status, body) = call(&app, "GET", "/api/events?trader=nope", None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"], "trader is not a Solana address: nope");
 }

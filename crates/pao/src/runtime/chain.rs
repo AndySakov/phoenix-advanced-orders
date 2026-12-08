@@ -202,10 +202,11 @@ impl ChainShadow {
         shadow: SimResult,
     ) -> SimResult {
         if !shadow.ok {
-            return refused_sim(
-                shadow,
-                Outcome::refused("the shadow simulation failed".into()),
-            );
+            let why = match &shadow.error {
+                Some(e) => format!("the shadow simulation failed: {e}"),
+                None => "the shadow simulation failed".into(),
+            };
+            return refused_sim(shadow, Outcome::refused(why));
         }
         let (ticket, ixs, signer) = match self.prepare_live(live, who, tx).await {
             Ok(Ok(p)) => p,
