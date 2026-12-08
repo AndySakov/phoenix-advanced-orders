@@ -198,7 +198,14 @@ pub fn check(
             Some(disc) if disc == DELEGATE_TRADER => Line {
                 program: "Phoenix".into(),
                 name: "delegate_trader".into(),
-                detail: format!("position authority of {trader} -> {new}"),
+                detail: match action {
+                    Action::Delegate { .. } => format!("position authority of {trader} -> {new}"),
+                    Action::Revoke => format!(
+                        "position authority of {trader} -> {new} (your wallet). Swaps stay \
+                         disabled for a position authority; that setting never applies to \
+                         your wallet itself"
+                    ),
+                },
             },
             Some(disc) if disc == UPDATE_TRADER_PREFERENCE_BITS => Line {
                 program: "Phoenix".into(),
@@ -856,7 +863,11 @@ mod tests {
             format!("position authority of {TRADER} -> {APP}")
         );
         let tx = transaction(OWNER, TRADER, Action::Revoke, BLOCKHASH).unwrap();
-        assert_eq!(check(&tx, OWNER, TRADER, Action::Revoke).unwrap().len(), 1);
+        let revoke = check(&tx, OWNER, TRADER, Action::Revoke).unwrap();
+        assert_eq!(revoke.len(), 1);
+        assert!(revoke[0].detail.starts_with(&format!(
+            "position authority of {TRADER} -> {OWNER} (your wallet). Swaps stay disabled"
+        )));
     }
 
     #[test]

@@ -10,7 +10,10 @@
     with one toggle (PositionAuthoritySwap, set false). Toggles only touch the bit they name, so
     the other preference bits stay as they are.
   - Revoke = `delegate_trader` (position authority -> owner). It leaves the preference bits alone:
-    DisablePositionAuthoritySwap stays on, which only gates swaps signed by a position authority.
+    DisablePositionAuthoritySwap stays on, which only gates swaps signed by a position authority:
+    the SDK documents that "the trader wallet itself is never gated", so the owner can still swap.
+    The revoke review says so in its instruction line. (Read from phoenix-rise 0.17.0 docs, not
+    simulated.)
   - Owner is the fee payer and only signer. Fresh `confirmed` blockhash, simulated with
     sigVerify off and the blockhash kept.
   - Refuses before building when the trader account is missing, isn't Phoenix's, or its owner
