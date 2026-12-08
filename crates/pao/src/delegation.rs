@@ -1018,6 +1018,44 @@ mod tests {
     }
 
     #[test]
+    fn review_serializes_to_the_app_contract() {
+        let r = Review {
+            action: "delegate".into(),
+            owner: OWNER.to_string(),
+            trader: TRADER.to_string(),
+            new_position_authority: APP.to_string(),
+            tx_base64: None,
+            instructions: vec![Line {
+                program: "Phoenix".into(),
+                name: "delegate_trader".into(),
+                detail: "d".into(),
+            }],
+            checks: vec![Check::new("c", false, "x")],
+            simulation: SimulationView {
+                error: Some("not simulated".into()),
+                ..SimulationView::default()
+            },
+            lamports_out: None,
+            network_fee: None,
+            signable: false,
+        };
+        let v = serde_json::to_value(&r).unwrap();
+        assert_eq!(v["tx_base64"], Value::Null);
+        assert_eq!(v["instructions"][0]["program"], "Phoenix");
+        assert_eq!(v["instructions"][0]["name"], "delegate_trader");
+        assert_eq!(
+            v["checks"][0],
+            json!({"name": "c", "ok": false, "detail": "x"})
+        );
+        assert_eq!(
+            v["simulation"],
+            json!({"ok": false, "error": "not simulated", "units": null, "logs": []})
+        );
+        assert_eq!(v["lamports_out"], Value::Null);
+        assert_eq!(v["signable"], false);
+    }
+
+    #[test]
     fn landed_warnings_name_what_the_wallet_added() {
         let w = landed_warnings(
             &[COMPUTE_BUDGET.to_string(), PHOENIX.to_string()],
