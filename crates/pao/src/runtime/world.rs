@@ -20,6 +20,9 @@ use super::{
 use crate::mark::MarkTick;
 use crate::trailing::PositionSide;
 
+/// Orders a world keeps, live and finished; the oldest finished goes first to make room.
+pub(crate) const MAX_ORDERS: usize = 2_000;
+
 /// Where a world's events go.
 pub(crate) struct Publisher {
     pub tx: broadcast::Sender<Published>,
@@ -63,6 +66,9 @@ pub(crate) struct World<S> {
     in_flight: BTreeSet<(Pubkey, String)>,
     next_id: u64,
     id_prefix: String,
+    backstop_tries: Option<u32>,
+    /// Transactions simulated, and how many failed.
+    sims: (u64, u64),
 }
 
 impl<S: Shadow> World<S> {
@@ -83,7 +89,58 @@ impl<S: Shadow> World<S> {
             in_flight: BTreeSet::new(),
             next_id: 1,
             id_prefix: id_prefix.to_string(),
+            backstop_tries: None,
+            sims: (0, 0),
         }
+    }
+
+    /// Stops each trailing order's backstop after `tries` closes that leave the position open.
+    pub fn limit_backstop(&mut self, tries: u32) {
+        self.backstop_tries = Some(tries);
+    }
+
+    /// Publishes where the world's marks come from, as a `source` step of kind `demo`.
+    pub fn source(&self, slot: u64, detail: String) {
+        self.demo_step("source", slot, detail);
+    }
+
+    /// Publishes the replay's end, with what it simulated, as an `end` step of kind `demo`.
+    pub fn finish(&self) {
+        let slot = self.last.values().map(|(s, _)| *s).max().unwrap_or(0);
+        self.demo_step(
+            "end",
+            slot,
+            format!(
+                "replay finished: {} transactions, {} failed",
+                self.sims.0, self.sims.1
+            ),
+        );
+    }
+
+    fn demo_step(&self, step: &str, slot: u64, detail: String) {
+        self.out.send(
+            None,
+            Event::Step {
+                order_id: self.out.session.clone().unwrap_or_default(),
+                kind: "demo".into(),
+                step: step.into(),
+                slot,
+                detail,
+            },
+        );
+    }
+
+    /// Reads `trader` if the world hasn't yet; returns the markets it has positions in.
+    pub async fn trader_symbols(&mut self, trader: Pubkey) -> Result<Vec<String>, String> {
+        if !self.traders.contains_key(&trader) {
+            let info = self
+                .shadow
+                .trader(trader)
+                .await
+                .map_err(|e| format!("couldn't read trader {trader}: {e}"))?;
+            self.traders.insert(trader, info);
+        }
+        Ok(self.traders[&trader].positions.keys().cloned().collect())
     }
 
     /// Symbols the world's open orders need marks of.
@@ -115,6 +172,20 @@ impl<S: Shadow> World<S> {
                 .map_err(|e| format!("couldn't read trader {trader}: {e}"))?;
             self.traders.insert(trader, info);
         }
+        if self.orders.len() >= MAX_ORDERS {
+            let oldest = self
+                .orders
+                .iter()
+                .position(|e| e.view.state.is_terminal())
+                .ok_or_else(|| format!("{MAX_ORDERS} orders are live: the order book is full"))?;
+            let gone = self.orders.remove(oldest);
+            if let Some(views) = &self.out.views {
+                views
+                    .lock()
+                    .expect("views lock")
+                    .remove(&gone.view.order_id);
+            }
+        }
         let id = format!("{}{}", self.id_prefix, self.next_id);
         let machine = machine::build(
             &order.spec,
@@ -122,6 +193,7 @@ impl<S: Shadow> World<S> {
             &self.traders[&trader],
             self.metadata,
             &id,
+            self.backstop_tries,
         )?;
         self.next_id += 1;
         let (state, detail) = machine.state();
@@ -155,10 +227,10 @@ impl<S: Shadow> World<S> {
             .find(|e| e.view.order_id == id)
             .ok_or_else(|| format!("no order {id}"))?;
         if e.view.state.is_terminal() {
-            return Err(format!("order {id} is already {:?}", e.view.state).to_lowercase());
+            return Ok(());
         }
         e.view.state = OrderState::Cancelled;
-        e.view.detail = "cancelled: nothing more is simulated for it".into();
+        e.view.detail = "cancelled".into();
         self.out.send(
             Some(&e.trader),
             Event::Order {
@@ -264,6 +336,8 @@ impl<S: Shadow> World<S> {
                     }
                     let info = self.traders[&trader].clone();
                     let sim = self.shadow.simulate(&info, &tx).await;
+                    self.sims.0 += 1;
+                    self.sims.1 += u64::from(!sim.ok);
                     if close {
                         self.in_flight.remove(&key);
                     }
@@ -341,15 +415,90 @@ impl<S: Shadow> World<S> {
     }
 }
 
+/// Backstop closes a demo makes before it stops retrying: a replay's position never gets a
+/// keeper fill, so without a limit it would retry every 20 slots to the end of the tape.
+pub(crate) const DEMO_BACKSTOP_TRIES: u32 = 3;
+
+/// The tape with each market's marks scaled so its first mark is that market's mark now
+/// (`today`), rounded to the tick: the recorded moves, at today's prices, so simulations
+/// against today's book are priced like the market is. Markets missing from `today` are left
+/// as recorded. Prices round to the nearest tick. Returns the tape and each rebased market's
+/// factor.
+pub(crate) fn rebase(
+    tape: &[(u64, MarkTick)],
+    today: &BTreeMap<String, f64>,
+    metadata: &PhoenixMetadata,
+) -> (Vec<(u64, MarkTick)>, BTreeMap<String, f64>) {
+    let mut factors = BTreeMap::new();
+    for (_, t) in tape {
+        if let Some(now) = today.get(&t.symbol)
+            && t.mark_price > 0.0
+            && *now > 0.0
+            && !factors.contains_key(&t.symbol)
+        {
+            factors.insert(t.symbol.clone(), now / t.mark_price);
+        }
+    }
+    let tape = tape
+        .iter()
+        .map(|(at, t)| {
+            let mut t = t.clone();
+            if let (Some(f), Some(c)) = (
+                factors.get(&t.symbol),
+                metadata.get_market_calculator(&t.symbol),
+            ) && let Ok(ticks) = c.price_to_ticks(t.mark_price * f)
+            {
+                t.mark_price = c.ticks_to_price(ticks);
+            }
+            (*at, t)
+        })
+        .collect();
+    (tape, factors)
+}
+
+/// Where a demo's marks come from, for its `source` step.
+pub(crate) fn source_note(
+    tape: &[(u64, MarkTick)],
+    factors: &BTreeMap<String, f64>,
+    metadata: &PhoenixMetadata,
+) -> String {
+    let recorded = format!(
+        "the marks recorded on {} ({})",
+        super::DEMO_TAPE_RECORDED,
+        super::DEMO_TAPE
+    );
+    if factors.is_empty() {
+        return format!(
+            "replaying {recorded} as recorded: no live mark to rebase onto, so closes are priced from the tape and may not fill against today's book"
+        );
+    }
+    let moves: Vec<String> = factors
+        .iter()
+        .filter_map(|(symbol, f)| {
+            let first = tape.iter().find(|(_, t)| &t.symbol == symbol)?.1.mark_price;
+            let c = metadata.get_market_calculator(symbol)?;
+            let now = c.ticks_to_price(c.price_to_ticks(first * f).ok()?);
+            Some(format!("{symbol} {first} → {now} (×{f:.4})"))
+        })
+        .collect();
+    format!(
+        "replaying {recorded}, each market's moves rebased onto its mark now: {}",
+        moves.join(", ")
+    )
+}
+
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
-/// The demo's orders on `symbol` of `trader`: a 0.20% trailing stop, and closing half the
-/// position when BTC trades at or below 46,100 (it does 4m21s into the recording).
-pub(crate) fn demo_orders(trader: &str) -> Vec<NewOrder> {
+/// The cross level on the recording: BTC trades at or below it 4m21s in.
+pub(crate) const DEMO_BTC_LEVEL: f64 = 46_100.0;
+
+/// The demo's orders on SOL of `trader`: a 0.20% trailing stop, and closing half the position
+/// when BTC trades at or below `btc_level`.
+pub(crate) fn demo_orders(trader: &str, btc_level: f64) -> Vec<NewOrder> {
     vec![
         NewOrder {
             trader: trader.to_string(),
@@ -367,8 +516,8 @@ pub(crate) fn demo_orders(trader: &str) -> Vec<NewOrder> {
             spec: OrderSpec::Cross {
                 ref_symbol: "BTC".into(),
                 direction: super::Direction::Below,
-                level: 46_100.0,
-                action: super::CrossAction::Close { close_pct: 50 },
+                level: btc_level,
+                action: super::CrossAction::Close { close_pct: 50.0 },
             },
         },
     ]
@@ -376,8 +525,15 @@ pub(crate) fn demo_orders(trader: &str) -> Vec<NewOrder> {
 
 /// Replays `tape` through `world`, paced `speed` times faster than recorded, after
 /// [`DEMO_LEAD_MS`].
-pub(crate) async fn replay<S: Shadow>(mut world: World<S>, tape: &[(u64, MarkTick)], speed: f64) {
+/// `note` says where the marks come from; it goes out first, as a `source` step.
+pub(crate) async fn replay<S: Shadow>(
+    mut world: World<S>,
+    tape: &[(u64, MarkTick)],
+    speed: f64,
+    note: String,
+) {
     tokio::time::sleep(Duration::from_millis(DEMO_LEAD_MS)).await;
+    world.source(tape.first().map_or(0, |(_, t)| t.slot), note);
     world.announce();
     let speed = if speed.is_finite() {
         speed.max(0.1)
@@ -392,6 +548,7 @@ pub(crate) async fn replay<S: Shadow>(mut world: World<S>, tape: &[(u64, MarkTic
             .await;
         world.on_tick(tick, *arrived).await;
     }
+    world.finish();
 }
 
 /// The runtime thread's loop: commands, live marks, and demo sessions as local tasks.
@@ -436,18 +593,35 @@ pub(crate) async fn drive<S: Shadow + 'static, M: MarkSource>(
                 Some(Cmd::Cancel(id, reply)) => {
                     let _ = reply.send(live.cancel(&id));
                 }
+                Some(Cmd::Watch(trader)) => match live.trader_symbols(trader).await {
+                    Ok(symbols) => {
+                        let new: Vec<String> = symbols.into_iter().filter(|s| !subscribed.contains(s)).collect();
+                        if !new.is_empty() {
+                            match marks.subscribe(&new, tick_tx.clone()) {
+                                Ok(()) => subscribed.extend(new),
+                                Err(e) => eprintln!("pao runtime: mark feed for {new:?} failed: {e}"),
+                            }
+                        }
+                    }
+                    Err(e) => eprintln!("pao runtime: {e}"),
+                },
                 Some(Cmd::Demo(trader, speed, reply)) => {
                     sessions += 1;
                     let session = format!("demo-{sessions}");
                     let trader = trader.unwrap_or_else(|| demo.trader.to_string());
+                    let today = marks.latest(&["SOL".to_string(), "BTC".to_string()]).await;
+                    let (tape, factors) = rebase(&demo.tape, &today, metadata);
+                    let note = source_note(&demo.tape, &factors, metadata);
+                    let level = (DEMO_BTC_LEVEL * factors.get("BTC").copied().unwrap_or(1.0)).round();
                     let mut world = World::new(
                         shadow.clone(),
                         metadata,
                         Publisher { tx: tx.clone(), session: Some(session.clone()), views: None },
                         &format!("{session}-ord-"),
                     );
+                    world.limit_backstop(DEMO_BACKSTOP_TRIES);
                     let mut armed = Ok(());
-                    for order in demo_orders(&trader) {
+                    for order in demo_orders(&trader, level) {
                         if let Err(e) = world.add(order, now_ms()).await {
                             armed = Err(e);
                             break;
@@ -455,11 +629,12 @@ pub(crate) async fn drive<S: Shadow + 'static, M: MarkSource>(
                     }
                     match armed {
                         Ok(()) => {
-                            let tape = demo.tape.clone();
+                            let (done, ended) = tokio::sync::oneshot::channel();
                             tokio::task::spawn_local(async move {
-                                replay(world, &tape, speed).await;
+                                replay(world, &tape, speed, note).await;
+                                let _ = done.send(());
                             });
-                            let _ = reply.send(Ok(session));
+                            let _ = reply.send(Ok(super::DemoStarted { session_id: session, ended }));
                         }
                         Err(e) => {
                             let _ = reply.send(Err(e));
