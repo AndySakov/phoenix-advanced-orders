@@ -1,0 +1,21 @@
+builder: stand-in E32qxm1PAH47vF3adQZR387PcSLseEYvuE9nPEy59pfJ (someone else's, public key only)
+  its trader account can receive Flight fees
+trader aABWRcogguMZm6HQWbhstYDbTehVj3iWtf58M9W2zrB at slot 479072320: SOL Short -638 base lots
+  position authority 4Z4KHt6yEdXwzW3Dv3w4Z9k2HYtYnYVVeoE3VtZKAJMe (signs; simulated, never sent)
+  level 56.28 50%: 319 lots of the 638 at arming
+  level 56.22 25%: 159 lots of the 638 at arming
+live mark 59.2 at slot 479072326
+recording data/marks/sol-btc-600s.det: marks are the recording's; IOC limits are from today's mark 59.2, simulations run against the account and book as they are now
+
+slot 477548889  fired: SOL 56.26 reached 56.28; 319 lots owed; client order id 0x351efc8247c26a6fdeba10c5fb5815e0
+slot 477548890  close 319 of 638 lots reduce-only, limit 59.7920
+    sim at slot 479072328: ok, Some(229920) CU, 1 fill(s): [filled 319 lots for 188975600 quote lots], position after -319, builder fee 94520 quote lots from aABWRcogguMZm6HQWbhstYDbTehVj3iWtf58M9W2zrB to 8yg2JR7UxPgyjkLrT35pCAtvJ5HfwsBMVLUzbqdsAvoM
+    the engine reads -319 lots next (-638 less what the simulations filled; each simulation starts from the real -638)
+slot 477548891  taken: the position reads -319 lots; 1 level(s) left
+slot 477548892  fired: SOL 56.22 reached 56.22; 159 lots owed; client order id 0x3ba96bd0eae62fb00f7e309e981ae9ce
+slot 477548893  close 159 of 319 lots reduce-only, limit 59.7920
+    sim at slot 479072329: ok, Some(230127) CU, 1 fill(s): [filled 159 lots for 94191600 quote lots], position after -479, builder fee 47112 quote lots from aABWRcogguMZm6HQWbhstYDbTehVj3iWtf58M9W2zrB to 8yg2JR7UxPgyjkLrT35pCAtvJ5HfwsBMVLUzbqdsAvoM
+    the engine reads -160 lots next (-638 less what the simulations filled; each simulation starts from the real -638)
+slot 477548894  taken: the position reads -160 lots; 0 level(s) left
+
+2 simulated transaction(s) for 2 level(s); position at the end -160 lots (started -638); nothing sent
