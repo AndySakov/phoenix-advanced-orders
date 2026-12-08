@@ -143,7 +143,9 @@ impl Auth {
         let expires_ms = now + CHALLENGE_TTL_MS;
         let message = message(domain, owner, trader, &nonce, now, expires_ms);
         let mut challenges = self.challenges.lock().expect("unpoisoned");
-        challenges.retain(|_, c| c.expires_ms > now);
+        // One outstanding challenge per owner and trader: a new one replaces the last, so
+        // filling the cap takes that many real traders, each checked on chain.
+        challenges.retain(|_, c| c.expires_ms > now && (c.owner, c.trader) != (owner, trader));
         if challenges.len() >= MAX_PENDING {
             return Err(ApiError(
                 StatusCode::SERVICE_UNAVAILABLE,

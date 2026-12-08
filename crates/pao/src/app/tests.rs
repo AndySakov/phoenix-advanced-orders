@@ -1348,3 +1348,14 @@ async fn live_all_makes_owners_live_and_the_kill_switch_overrides_it() {
     );
     assert_eq!(arm(&app, false).await["simulate"], true);
 }
+
+#[tokio::test]
+async fn a_new_challenge_replaces_the_last_one_for_that_owner_and_trader() {
+    let (app, _) = signed_app();
+    let (_, first) = challenge(&app, &owner().pubkey().to_string()).await;
+    let (_, second) = challenge(&app, &owner().pubkey().to_string()).await;
+    let (status, _) = sign_in(&app, &owner(), &first).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _) = sign_in(&app, &owner(), &second).await;
+    assert_eq!(status, StatusCode::OK);
+}
