@@ -298,12 +298,8 @@ pub(crate) fn time_exit(
     close_pct: f64,
     order_id: &str,
 ) -> Result<Box<dyn Machine>, String> {
-    if !(close_pct.fract() == 0.0 && (1.0..=100.0).contains(&close_pct)) {
-        return Err(format!(
-            "time exit refused: close_pct must be a whole percent from 1 to 100, not {close_pct}"
-        ));
-    }
-    let close_pct = close_pct as u8;
+    let close_pct =
+        super::machine::whole_pct(close_pct).map_err(|e| format!("time exit refused: {e}"))?;
     let exit = TimeExit::new(&format!("{order_id}-{symbol}"), side, at_unix_ms, close_pct)
         .map_err(|e| format!("time exit refused: {e}"))?;
     Ok(Box::new(TimeExitMachine {

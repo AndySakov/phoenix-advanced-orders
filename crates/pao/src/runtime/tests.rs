@@ -767,6 +767,6 @@ async fn a_time_exit_with_a_fractional_percent_is_refused_when_armed() {
     };
     assert_eq!(
         world.add(order, 0).await,
-        Err("time exit refused: close_pct must be a whole percent from 1 to 100, not 12.5".into())
+        Err("time exit refused: close_pct must be a whole number from 1 to 100, got 12.5".into())
     );
 }
