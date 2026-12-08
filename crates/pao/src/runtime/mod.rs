@@ -14,8 +14,8 @@
 mod chain;
 mod guard;
 mod machine;
-mod protect;
 mod orders;
+mod protect;
 mod scale_out;
 mod world;
 
