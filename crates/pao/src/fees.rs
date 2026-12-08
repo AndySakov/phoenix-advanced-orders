@@ -39,6 +39,20 @@ pub fn taker_fee_rate(snapshot: &[u8], symbol: &str) -> anyhow::Result<f64> {
         .ok_or_else(|| anyhow::anyhow!("{symbol} has no takerFee in the snapshot"))
 }
 
+/// Every market's listed taker fee in the snapshot, by symbol.
+pub fn taker_fee_rates(snapshot: &[u8]) -> anyhow::Result<BTreeMap<String, f64>> {
+    let v: Value = serde_json::from_slice(snapshot)?;
+    Ok(v["markets"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("snapshot has no markets"))?
+        .iter()
+        .filter_map(|m| {
+            let rate = m["takerFee"].as_f64().filter(|r| (0.0..1.0).contains(r))?;
+            Some((m["symbol"].as_str()?.to_string(), rate))
+        })
+        .collect())
+}
+
 /// What closing `volume_usdc` of taker volume would pay, at a listed taker fee.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Estimate {
@@ -135,7 +149,6 @@ pub struct LedgerEntry {
     pub order_id: String,
     pub trader: String,
     pub symbol: String,
-    pub slot: u64,
     pub ts_ms: u64,
     pub fill: Fill,
 }
@@ -166,7 +179,9 @@ impl Ledger {
     }
 
     pub fn simulated_builder_fees_usdc(&self) -> f64 {
-        self.entries.iter().map(|e| e.fill.builder_fee_usdc).sum()
+        self.entries
+            .iter()
+            .fold(0.0, |total, e| total + e.fill.builder_fee_usdc)
     }
 
     pub fn by_order(&self) -> BTreeMap<String, OrderFees> {
@@ -276,6 +291,8 @@ pub struct FeesView {
     pub fills: usize,
     pub by_order: BTreeMap<String, OrderFees>,
     pub entries: Vec<LedgerEntry>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub estimate: Option<Estimate>,
 }
 
 impl FeesView {
@@ -289,7 +306,40 @@ impl FeesView {
             fills: ledger.entries().len(),
             by_order: ledger.by_order(),
             entries: ledger.entries().to_vec(),
+            estimate: None,
         }
+    }
+}
+
+/// Our builder's [`BuilderStatus`], read from chain at most once a minute (every 10 s after a
+/// failed read). Without an RPC it reads nothing and the builder counts as not onboarded.
+pub struct StatusCache {
+    rpc: Option<SolanaRpc>,
+    builder: Pubkey,
+    last: tokio::sync::Mutex<Option<(std::time::Instant, Option<BuilderStatus>)>>,
+}
+
+impl StatusCache {
+    pub fn new(rpc: Option<SolanaRpc>, builder: Pubkey) -> Self {
+        Self {
+            rpc,
+            builder,
+            last: tokio::sync::Mutex::new(None),
+        }
+    }
+
+    pub async fn get(&self) -> Option<BuilderStatus> {
+        let rpc = self.rpc.as_ref()?;
+        let mut last = self.last.lock().await;
+        if let Some((at, status)) = &*last {
+            let ttl = if status.is_some() { 60 } else { 10 };
+            if at.elapsed() < std::time::Duration::from_secs(ttl) {
+                return status.clone();
+            }
+        }
+        let status = builder_status(rpc, self.builder).await.ok();
+        *last = Some((std::time::Instant::now(), status.clone()));
+        status
     }
 }
 
@@ -384,6 +434,14 @@ mod tests {
         assert_eq!(taker_fee_rate(&s, "SOL").unwrap(), 0.00035);
         assert_eq!(taker_fee_rate(&s, "EURUSD").unwrap(), 0.000035);
         assert!(taker_fee_rate(&s, "NOPE").is_err());
+    }
+
+    #[test]
+    fn taker_fee_map_has_every_market() {
+        let rates = taker_fee_rates(&snapshot()).unwrap();
+        assert_eq!(rates["SOL"], 0.00035);
+        assert_eq!(rates["USDJPY"], 0.000035);
+        assert!(rates.len() > 100);
     }
 
     #[test]
@@ -554,10 +612,20 @@ mod tests {
             order_id: order.into(),
             trader: "t".into(),
             symbol: "SOL".into(),
-            slot: 1,
             ts_ms: 2,
             fill: fill(builder),
         }
+    }
+
+    #[test]
+    fn an_empty_ledger_totals_zero_not_negative_zero() {
+        let v = serde_json::to_string(&FeesView::new(
+            crate::executor::our_builder(),
+            None,
+            &Ledger::default(),
+        ))
+        .unwrap();
+        assert!(v.contains(r#""simulated_builder_fees_usdc":0.0"#), "{v}");
     }
 
     #[test]
