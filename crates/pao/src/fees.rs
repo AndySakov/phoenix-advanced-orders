@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use phoenix_rise::events::MarketEvent;
 use phoenix_rise::math::MarketCalculator;
 use phoenix_rise::math::quantities::{BaseLots, QuoteLots};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use solana_pubkey::Pubkey;
 
@@ -79,7 +79,7 @@ pub fn estimate(volume_usdc: f64, taker_fee_rate: f64) -> Estimate {
 }
 
 /// One simulated fill, in the shape of the API's `sim` event.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Fill {
     pub lots: u64,
     pub avg_price: f64,
@@ -158,6 +158,8 @@ impl FillLots {
 pub struct LedgerEntry {
     pub order_id: String,
     pub trader: String,
+    /// The demo session the fill came from; `None` for a live order.
+    pub session: Option<String>,
     pub symbol: String,
     pub ts_ms: u64,
     pub fill: Fill,
@@ -650,6 +652,7 @@ mod tests {
         LedgerEntry {
             order_id: order.into(),
             trader: "t".into(),
+            session: None,
             symbol: "SOL".into(),
             ts_ms: 2,
             fill: fill(builder),

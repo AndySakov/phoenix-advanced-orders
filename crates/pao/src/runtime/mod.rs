@@ -15,6 +15,7 @@ mod chain;
 mod guard;
 mod health;
 mod machine;
+mod orders;
 mod scale_out;
 mod world;
 
@@ -313,6 +314,16 @@ pub enum Tx {
         trigger: u64,
         replace: Option<u8>,
     },
+    /// A bracket: one native conditional order with the stop leg at `stop` and the
+    /// take-profit leg at `take_profit` ticks; with `replace`, cancel the order at that index
+    /// in the same transaction.
+    PlaceBracket {
+        symbol: String,
+        side: PositionSide,
+        stop: u64,
+        take_profit: u64,
+        replace: Option<u8>,
+    },
     /// A reduce-only IOC for `base_lots`, limited 1% past `mark` ticks.
     Close {
         symbol: String,
@@ -333,6 +344,7 @@ impl Tx {
     pub fn symbol(&self) -> &str {
         match self {
             Tx::PlaceStop { symbol, .. }
+            | Tx::PlaceBracket { symbol, .. }
             | Tx::Close { symbol, .. }
             | Tx::PlaceTakeProfits { symbol, .. } => symbol,
         }

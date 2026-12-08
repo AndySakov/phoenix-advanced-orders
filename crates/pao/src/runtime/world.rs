@@ -71,6 +71,8 @@ pub(crate) struct World<S> {
     health: BTreeMap<Pubkey, (u64, HealthRead)>,
     health_seq: u64,
     backstop_tries: Option<u32>,
+    /// The last mark's arrival time (Unix milliseconds).
+    now_ms: u64,
     /// Transactions simulated, and how many failed.
     sims: (u64, u64),
 }
@@ -96,6 +98,7 @@ impl<S: Shadow> World<S> {
             health: BTreeMap::new(),
             health_seq: 0,
             backstop_tries: None,
+            now_ms: 0,
             sims: (0, 0),
         }
     }
@@ -280,6 +283,7 @@ impl<S: Shadow> World<S> {
         }
         self.last.insert(tick.symbol.clone(), at);
         self.marks.insert(tick.symbol.clone(), mark);
+        self.now_ms = ts;
         self.out.send(
             None,
             Event::Mark {
@@ -301,6 +305,7 @@ impl<S: Shadow> World<S> {
                     marks: &self.marks,
                     positions: &self.traders[&e.trader].positions,
                     health: self.health.get(&e.trader).map(|(_, h)| h),
+                    now_ms: self.now_ms,
                 };
                 e.machine.on_mark(&ctx, tick, mark)
             };
@@ -367,6 +372,7 @@ impl<S: Shadow> World<S> {
                             marks: &self.marks,
                             positions: &self.traders[&trader].positions,
                             health: self.health.get(&trader).map(|(_, h)| h),
+                            now_ms: self.now_ms,
                         };
                         e.machine.on_sim(&ctx, &tx, &sim)
                     };
