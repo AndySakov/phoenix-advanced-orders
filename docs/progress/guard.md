@@ -63,7 +63,7 @@ a fresh read.
   `data/shadow/guard-runtime-live-jEvUqW-stand-in.txt`.
 
 ## Follow-ups (watchdog, #37)
-- The trader is read once per trader. A guard armed after the trader opened a new market
-  doesn't subscribe to it, so its PnL leaves that market out, and "every position on the
-  trader is closed" can be false. Re-read the trader when a guard is added.
+- Done by #79: the runtime re-reads the trader whenever an order is added, so a guard
+  sees markets opened since the trader's first order. Markets opened after the guard is
+  armed still aren't watched.
 - The 3-close cap also counts partial fills that made progress.

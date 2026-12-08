@@ -403,7 +403,7 @@ async fn mainnet_demo_simulates_against_the_live_account() {
 #[tokio::test]
 async fn a_scale_out_ladder_takes_each_level_once_on_the_demo_tape() {
     let mut fake = Fake::new(true);
-    fake.info.positions.insert("SOL".into(), -482);
+    fake.info.get_mut().positions.insert("SOL".into(), -482);
     let (tx, mut rx) = broadcast::channel(1 << 16);
     let shadow = Rc::new(fake);
     let mut world = World::new(
@@ -536,7 +536,7 @@ fn rebasing_moves_the_recorded_marks_onto_todays_prices() {
 #[tokio::test]
 async fn a_scale_out_whose_legs_are_refused_takes_profit_with_iocs() {
     let mut fake = Fake::new(false);
-    fake.info.positions.insert("SOL".into(), -482);
+    fake.info.get_mut().positions.insert("SOL".into(), -482);
     let (tx, mut rx) = broadcast::channel(1 << 16);
     let shadow = Rc::new(fake);
     let mut world = World::new(
@@ -578,6 +578,142 @@ async fn a_scale_out_whose_legs_are_refused_takes_profit_with_iocs() {
     assert_eq!(
         lines.last().unwrap(),
         "o1 order Error: 3 closes didn't take the level's lots; last: FAILED at instruction 1 TraderCapabilityDenied"
+    );
+}
+
+async fn run_protect_world(spec: OrderSpec, entries: &[(&str, i64)]) -> (Vec<String>, Vec<Tx>) {
+    let mut fake = Fake::new(true);
+    let read = fake.info.get_mut();
+    read.entries = entries
+        .iter()
+        .map(|(s, v)| (s.to_string(), (read.positions[*s], *v)))
+        .collect();
+    let (tx, mut rx) = broadcast::channel(1 << 16);
+    let shadow = Rc::new(fake);
+    let mut world = World::new(
+        shadow.clone(),
+        metadata(),
+        Publisher {
+            tx,
+            session: None,
+            views: None,
+        },
+        "p",
+    );
+    world
+        .add(
+            NewOrder {
+                trader: DEMO_TRADER.into(),
+                symbol: "SOL".into(),
+                spec,
+            },
+            0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(world.symbols(), ["SOL".to_string()].into());
+    for (arrived, tick) in tape() {
+        world.on_tick(&tick, arrived).await;
+    }
+    let mut out = Vec::new();
+    while let Ok(p) = rx.try_recv() {
+        out.push(p);
+    }
+    let sims = shadow.sims.borrow().clone();
+    (render(&out), sims)
+}
+
+#[tokio::test]
+async fn auto_protect_arms_the_runtime_trail_on_the_traders_position() {
+    let (lines, sims) = run_protect_world(
+        OrderSpec::AutoProtect {
+            trail_bps: 30,
+            symbols: None,
+        },
+        &[],
+    )
+    .await;
+    assert_eq!(
+        lines,
+        [
+            "p1 order Armed: 1 open position(s); arms a 0.3% trailing stop on each at its first mark",
+            "p1 step guarding @478300601: SOL Long: trailing stop arms at the next SOL mark",
+            "p1 step armed @478300601: trailing stop armed at mark 61.87 → native stop 61.68",
+            "p1 sim ok=true fill=None stop_after=Some(61.68) error=None",
+            "p1 order Armed: SOL: native stop at 61.68",
+        ]
+    );
+    assert_eq!(
+        sims,
+        [Tx::PlaceStop {
+            symbol: "SOL".into(),
+            side: PositionSide::Long,
+            trigger: 6168,
+            replace: Some(1),
+        }]
+    );
+}
+
+#[tokio::test]
+async fn breakeven_moves_the_stop_to_entry_once_the_trigger_is_reached() {
+    // Entry 60.00: 482 lots of 0.01 SOL cost 289.20 USDC. +2% is 61.20; the tape opens at 61.87.
+    let (lines, sims) = run_protect_world(
+        OrderSpec::Breakeven {
+            trigger_profit_pct: 2.0,
+        },
+        &[("SOL", -289_200_000)],
+    )
+    .await;
+    assert_eq!(
+        lines,
+        [
+            "p1 order Armed: moves the SOL stop to entry 60 once the mark reaches 61.2 (+2%)",
+            "p1 step moved @478300601: mark 61.87 reached the trigger: stop → entry 60",
+            "p1 sim ok=true fill=None stop_after=Some(60.0) error=None",
+            "p1 order Done: native stop at entry 60",
+        ]
+    );
+    assert_eq!(
+        sims,
+        [Tx::PlaceStop {
+            symbol: "SOL".into(),
+            side: PositionSide::Long,
+            trigger: 6000,
+            replace: Some(1),
+        }]
+    );
+}
+
+#[tokio::test]
+async fn breakeven_is_refused_without_an_entry_price() {
+    let shadow = Rc::new(Fake::new(true));
+    let (tx, _rx) = broadcast::channel(16);
+    let mut world = World::new(
+        shadow,
+        metadata(),
+        Publisher {
+            tx,
+            session: None,
+            views: None,
+        },
+        "p",
+    );
+    let err = world
+        .add(
+            NewOrder {
+                trader: DEMO_TRADER.into(),
+                symbol: "SOL".into(),
+                spec: OrderSpec::Breakeven {
+                    trigger_profit_pct: 2.0,
+                },
+            },
+            0,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err,
+        "the SOL position has no entry price to move the stop to"
     );
 }
 
@@ -835,7 +971,7 @@ async fn a_time_exit_with_a_fractional_percent_is_refused_when_armed() {
 /// 482 * (6,178 - 6,200) * 100 = -1,060,400 quote lots.
 async fn run_guard_world(fills: bool) -> (Vec<String>, Vec<Tx>) {
     let mut fake = Fake::new(fills);
-    fake.info.entries = BTreeMap::from([("SOL".to_string(), (482, -298_840_000))]);
+    fake.info.get_mut().entries = BTreeMap::from([("SOL".to_string(), (482, -298_840_000))]);
     let (tx, mut rx) = broadcast::channel(1 << 16);
     let shadow = Rc::new(fake);
     let mut world = World::new(
@@ -959,69 +1095,61 @@ async fn mainnet_guard_trips_and_closes_a_real_position() {
     }
 }
 
-/// A guard armed after SOL has a mark, at 0.50 USDC on the demo trader's 482-lot SOL long
-/// (entry 62.00). The world's SOL mark is already 61.87, a loss of 0.63, so the guard trips on
-/// the next tick of any market (here BTC) instead of waiting for SOL to tick again.
-#[tokio::test]
-async fn a_guard_armed_mid_stream_measures_from_the_marks_the_runtime_already_has() {
-    let mut fake = Fake::new(true);
-    fake.info.entries = BTreeMap::from([("SOL".to_string(), (482, -298_840_000))]);
-    let (tx, mut rx) = broadcast::channel(1 << 16);
-    let shadow = Rc::new(fake);
-    let mut world = World::new(
-        shadow.clone(),
+fn trailing(symbol: &str) -> NewOrder {
+    NewOrder {
+        trader: DEMO_TRADER.into(),
+        symbol: symbol.into(),
+        spec: OrderSpec::Trailing {
+            trail_bps: 20,
+            min_step_ticks: 5,
+            min_interval_slots: 25,
+            backstop_slots: 20,
+        },
+    }
+}
+
+fn test_world(shadow: Rc<Fake>) -> World<Fake> {
+    let (tx, _) = broadcast::channel(1 << 16);
+    World::new(
+        shadow,
         metadata(),
         Publisher {
             tx,
             session: None,
             views: None,
         },
-        "g",
-    );
-    let ticks = tape();
-    let (arrived, sol) = ticks.iter().find(|(_, t)| t.symbol == "SOL").unwrap();
-    assert_eq!(sol.mark_price, 61.87);
-    world.on_tick(sol, *arrived).await;
-    world
-        .add(
-            NewOrder {
-                trader: DEMO_TRADER.into(),
-                symbol: "SOL".into(),
-                spec: OrderSpec::DrawdownGuard { max_loss_usdc: 0.5 },
-            },
-            0,
-        )
-        .await
-        .unwrap();
-    let (arrived, btc) = ticks
-        .iter()
-        .find(|(_, t)| t.symbol == "BTC" && (t.slot, t.slot_index) > (sol.slot, sol.slot_index))
-        .unwrap();
-    world.on_tick(btc, *arrived).await;
-    let mut out = Vec::new();
-    while let Ok(p) = rx.try_recv() {
-        out.push(p);
-    }
-    let steps: Vec<String> = render(&out)
-        .into_iter()
-        .filter(|l| l.starts_with("g1 step"))
-        .collect();
+        "o",
+    )
+}
+
+/// A position opened on chain after the trader's first order is seen by the next one.
+#[tokio::test]
+async fn an_order_sees_a_position_opened_after_the_traders_first_order() {
+    let shadow = Rc::new(Fake::new(true));
+    let mut world = test_world(shadow.clone());
+    world.add(trailing("SOL"), 0).await.unwrap();
     assert_eq!(
-        steps,
-        [
-            format!(
-                "g1 step tripped @{0}: tripped at slot {0}: unrealized PnL -0.63 USDC reached -0.50; closing 1 position(s) reduce-only",
-                btc.slot
-            ),
-            format!(
-                "g1 step close @{}: 482 SOL lots (Long) reduce-only at mark 61.87",
-                btc.slot
-            ),
-            format!(
-                "g1 step done @{0}: done: every position on the trader is closed",
-                btc.slot
-            ),
-        ]
+        world.add(trailing("BTC"), 0).await.unwrap_err(),
+        format!("{DEMO_TRADER} has no BTC position")
+    );
+    shadow.info.borrow_mut().positions.insert("BTC".into(), 7);
+    assert_eq!(world.add(trailing("BTC"), 0).await.unwrap(), "o2");
+}
+
+/// Simulated closes never reach the chain, so a re-read still takes them off.
+#[tokio::test]
+async fn lots_closed_in_simulation_stay_closed_after_a_re_read() {
+    let shadow = Rc::new(Fake::new(true));
+    let mut world = test_world(shadow.clone());
+    for order in demo_orders(DEMO_TRADER, 46_100.0) {
+        world.add(order, 0).await.unwrap();
+    }
+    for (arrived, tick) in tape() {
+        world.on_tick(&tick, arrived).await;
+    }
+    assert_eq!(
+        world.add(trailing("SOL"), 0).await.unwrap_err(),
+        format!("{DEMO_TRADER} has no SOL position")
     );
 }
 
@@ -1033,7 +1161,7 @@ async fn a_guard_armed_mid_stream_measures_from_the_marks_the_runtime_already_ha
 #[tokio::test]
 async fn a_guard_armed_after_a_partial_close_prices_the_rest_at_its_entry() {
     let mut fake = Fake::new(true);
-    fake.info.entries = BTreeMap::from([("SOL".to_string(), (482, -298_840_000))]);
+    fake.info.get_mut().entries = BTreeMap::from([("SOL".to_string(), (482, -298_840_000))]);
     let (tx, mut rx) = broadcast::channel(1 << 16);
     let shadow = Rc::new(fake);
     let mut world = World::new(
@@ -1092,4 +1220,70 @@ async fn a_guard_armed_after_a_partial_close_prices_the_rest_at_its_entry() {
         ]
     );
     assert_eq!(shadow.sims.borrow().len(), 1);
+}
+
+/// A guard armed after SOL has a mark, at 0.50 USDC on the demo trader's 482-lot SOL long
+/// (entry 62.00). The world's SOL mark is already 61.87, a loss of 0.63, so the guard trips on
+/// the next tick of any market (here BTC) instead of waiting for SOL to tick again.
+#[tokio::test]
+async fn a_guard_armed_mid_stream_measures_from_the_marks_the_runtime_already_has() {
+    let mut fake = Fake::new(true);
+    fake.info.get_mut().entries = BTreeMap::from([("SOL".to_string(), (482, -298_840_000))]);
+    let (tx, mut rx) = broadcast::channel(1 << 16);
+    let shadow = Rc::new(fake);
+    let mut world = World::new(
+        shadow.clone(),
+        metadata(),
+        Publisher {
+            tx,
+            session: None,
+            views: None,
+        },
+        "g",
+    );
+    let ticks = tape();
+    let (arrived, sol) = ticks.iter().find(|(_, t)| t.symbol == "SOL").unwrap();
+    assert_eq!(sol.mark_price, 61.87);
+    world.on_tick(sol, *arrived).await;
+    world
+        .add(
+            NewOrder {
+                trader: DEMO_TRADER.into(),
+                symbol: "SOL".into(),
+                spec: OrderSpec::DrawdownGuard { max_loss_usdc: 0.5 },
+            },
+            0,
+        )
+        .await
+        .unwrap();
+    let (arrived, btc) = ticks
+        .iter()
+        .find(|(_, t)| t.symbol == "BTC" && (t.slot, t.slot_index) > (sol.slot, sol.slot_index))
+        .unwrap();
+    world.on_tick(btc, *arrived).await;
+    let mut out = Vec::new();
+    while let Ok(p) = rx.try_recv() {
+        out.push(p);
+    }
+    let steps: Vec<String> = render(&out)
+        .into_iter()
+        .filter(|l| l.starts_with("g1 step"))
+        .collect();
+    assert_eq!(
+        steps,
+        [
+            format!(
+                "g1 step tripped @{0}: tripped at slot {0}: unrealized PnL -0.63 USDC reached -0.50; closing 1 position(s) reduce-only",
+                btc.slot
+            ),
+            format!(
+                "g1 step close @{}: 482 SOL lots (Long) reduce-only at mark 61.87",
+                btc.slot
+            ),
+            format!(
+                "g1 step done @{0}: done: every position on the trader is closed",
+                btc.slot
+            ),
+        ]
+    );
 }
