@@ -494,18 +494,13 @@ impl<S: Shadow> World<S> {
         let Some((order_id, tx, slot)) = self.landing.remove(&l.trader) else {
             return;
         };
-        self.in_flight
-            .remove(&(l.trader, tx.symbol().to_string()));
+        self.in_flight.remove(&(l.trader, tx.symbol().to_string()));
         if let Err(e) = self.refresh(l.trader).await {
             eprintln!("after a live send: {e}");
         }
         let event = self.sim_event(order_id.clone(), &tx, &l.sim);
         self.out.send(Some(&l.trader), event);
-        let Some(i) = self
-            .orders
-            .iter()
-            .position(|e| e.view.order_id == order_id)
-        else {
+        let Some(i) = self.orders.iter().position(|e| e.view.order_id == order_id) else {
             return;
         };
         let more = {

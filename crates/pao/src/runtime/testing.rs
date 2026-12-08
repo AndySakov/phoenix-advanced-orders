@@ -40,6 +40,10 @@ pub(crate) struct Fake {
     pub sims: RefCell<Vec<Tx>>,
     /// Closes are live and land, leaving this many lots on chain.
     pub chain_after: Option<i64>,
+    /// `execute` hands closes to a landing that hasn't finished (`sending`).
+    pub sending: bool,
+    /// How many times `execute` ran.
+    pub executes: RefCell<u32>,
 }
 
 impl Fake {
@@ -58,11 +62,31 @@ impl Fake {
             max_fill: None,
             sims: RefCell::default(),
             chain_after: None,
+            sending: false,
+            executes: RefCell::default(),
         }
     }
 }
 
 impl Shadow for Fake {
+    async fn execute(&self, who: &TraderInfo, tx: &Tx) -> SimResult {
+        *self.executes.borrow_mut() += 1;
+        if self.sending && matches!(tx, Tx::Close { .. }) {
+            self.sims.borrow_mut().push(tx.clone());
+            return SimResult {
+                ok: true,
+                live: Some(crate::live::Outcome {
+                    signature: None,
+                    status: Some(super::chain::SENDING.into()),
+                    refused: None,
+                    error: None,
+                }),
+                ..SimResult::default()
+            };
+        }
+        self.simulate(who, tx).await
+    }
+
     async fn trader(&self, t: Pubkey) -> anyhow::Result<TraderInfo> {
         let info = self.info.borrow();
         anyhow::ensure!(t == info.trader, "no account {t}");

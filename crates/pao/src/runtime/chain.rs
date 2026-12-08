@@ -76,7 +76,6 @@ impl ChainShadow {
                     privy,
                     metadata: self.metadata,
                     builder_account: self.builder_account,
-                    signed: Arc::default(),
                 },
                 done,
                 landings: std::cell::RefCell::new(Some(landings)),
@@ -214,7 +213,7 @@ impl ChainShadow {
         let landed_sim = shadow.clone();
         tokio::task::spawn_local(async move {
             let landed = crate::live::land(&wire, ticket, &ixs, signer).await;
-            gate.lock().await.settle(&wire, trader, &landed);
+            gate.lock().await.settle(trader, &landed);
             let out = crate::live::outcome(landed);
             let sim = if out.landed() {
                 SimResult {
@@ -632,8 +631,6 @@ struct ChainWire {
     privy: Arc<Privy>,
     metadata: &'static PhoenixMetadata,
     builder_account: Pubkey,
-    /// Every signature the Privy signer made, with its blockhash.
-    signed: Arc<std::sync::Mutex<BTreeMap<String, solana_message::Hash>>>,
 }
 
 impl Wire for ChainWire {
@@ -698,42 +695,19 @@ impl Wire for ChainWire {
         let signer = crate::live::PrivySigner {
             privy: &self.privy,
             trader,
-            signed: &self.signed,
         };
         crate::landing::land(&crate::landing::Rpc::new(self.rpc.url()), &signer, build).await
     }
 
-    async fn final_status(&self, signature: &str) -> anyhow::Result<Option<String>> {
-        use crate::landing::{Confirmation, LandingRpc as _};
-        let sig: solana_transaction::Signature = signature.parse()?;
-        let s = crate::landing::Rpc::new(self.rpc.url())
-            .signature_status(&sig, true)
-            .await?;
-        Ok(s.and_then(|s| match (s.confirmation, s.err) {
-            (Confirmation::Processed, _) => None,
-            (_, Some(_)) => Some("failed".into()),
-            (Confirmation::Confirmed, None) => Some("confirmed".into()),
-            (Confirmation::Finalized, None) => Some("finalized".into()),
-        }))
-    }
-
-    async fn blockhash_valid(&self, blockhash: &solana_message::Hash) -> anyhow::Result<bool> {
-        self.rpc
-            .call(
-                "isBlockhashValid",
-                serde_json::json!([blockhash.to_string(), {"commitment": "processed"}]),
-            )
-            .await?["value"]
-            .as_bool()
-            .ok_or_else(|| anyhow::anyhow!("isBlockhashValid: not a bool"))
-    }
-
-    fn signed_blockhash(&self, signature: &str) -> Option<solana_message::Hash> {
-        self.signed
-            .lock()
-            .expect("unpoisoned")
-            .get(signature)
-            .copied()
+    async fn settled(&self, signature: &str, last_valid: u64) -> anyhow::Result<bool> {
+        use crate::landing::Settled;
+        let s = crate::landing::settle(
+            &crate::landing::Rpc::new(self.rpc.url()),
+            signature,
+            last_valid,
+        )
+        .await?;
+        Ok(matches!(s, Settled::Landed(_) | Settled::Expired))
     }
 }
 

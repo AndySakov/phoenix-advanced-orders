@@ -252,20 +252,17 @@ pub trait Wire {
         trader: Pubkey,
         build: Build<'_>,
     ) -> anyhow::Result<Landed>;
-    /// `signature`'s final status (`confirmed`, `finalized` or `failed`), `None` if the chain
-    /// doesn't show one yet.
-    async fn final_status(&self, signature: &str) -> anyhow::Result<Option<String>>;
-    /// Whether a transaction with `blockhash` can still land (`isBlockhashValid`).
-    async fn blockhash_valid(&self, blockhash: &Hash) -> anyhow::Result<bool>;
-    /// The blockhash of the transaction the signer signed as `signature`, if it signed one.
-    fn signed_blockhash(&self, signature: &str) -> Option<Hash>;
+    /// Whether a send that may still land is settled: on chain with a final status, or never
+    /// able to land (finalized height past `last_valid` and still no status). Errors are
+    /// "not settled".
+    async fn settled(&self, signature: &str, last_valid: u64) -> anyhow::Result<bool>;
 }
 
-/// A send landing couldn't settle, and the blockhash it was signed with if known.
+/// A send landing couldn't settle.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Unresolved {
     signature: String,
-    blockhash: Option<Hash>,
+    last_valid_block_height: u64,
 }
 
 /// The allowlist, the limits, the rate window and the sends in flight.
@@ -308,7 +305,10 @@ impl Gate {
             return Err("a send is already in flight for this trader".into());
         }
         if let Some(u) = self.unresolved.get(&trader) {
-            if !settled(wire, u).await {
+            if !matches!(
+                wire.settled(&u.signature, u.last_valid_block_height).await,
+                Ok(true)
+            ) {
                 return Err(format!(
                     "an earlier send {} may still land; nothing else is sent for this trader \
                      until it shows on chain or its blockhash expires",
@@ -335,15 +335,18 @@ impl Gate {
     }
 
     /// Releases `trader` after landing; a send that may still land keeps it blocked.
-    pub fn settle<W: Wire>(&mut self, wire: &W, trader: Pubkey, landed: &anyhow::Result<Landed>) {
+    pub fn settle(&mut self, trader: Pubkey, landed: &anyhow::Result<Landed>) {
         if let Err(e) = landed
-            && let Some(LandError::Unknown { signature, .. }) = e.downcast_ref::<LandError>()
+            && let Some(LandError::Unknown {
+                signature,
+                last_valid_block_height,
+            }) = e.downcast_ref::<LandError>()
         {
             self.unresolved.insert(
                 trader,
                 Unresolved {
                     signature: signature.clone(),
-                    blockhash: wire.signed_blockhash(signature),
+                    last_valid_block_height: *last_valid_block_height,
                 },
             );
         }
@@ -361,23 +364,9 @@ impl Gate {
         let ticket = self.reserve(wire, check, now_ms).await?;
         let trader = ticket.trader();
         let landed = wire.land(ticket, trader, build).await;
-        self.settle(wire, trader, &landed);
+        self.settle(trader, &landed);
         Ok(landed)
     }
-}
-
-/// An unresolved send is settled once the chain shows a final status for it, or once its
-/// blockhash has expired with the signature still absent: then it can never land.
-async fn settled<W: Wire>(wire: &W, u: &Unresolved) -> bool {
-    if matches!(wire.final_status(&u.signature).await, Ok(Some(_))) {
-        return true;
-    }
-    let Some(hash) = &u.blockhash else {
-        return false;
-    };
-    // Expiry first, then the signature again: once expired it can't appear later.
-    matches!(wire.blockhash_valid(hash).await, Ok(false))
-        && matches!(wire.final_status(&u.signature).await, Ok(None))
 }
 
 fn warn(msg: &str) {
@@ -493,8 +482,6 @@ fn decode_market_order(packet: &[u8]) -> Result<MarketOrder, String> {
 pub struct PrivySigner<'a> {
     pub privy: &'a Privy,
     pub trader: Pubkey,
-    /// Each signature it made, with the blockhash it signed.
-    pub signed: &'a std::sync::Mutex<BTreeMap<String, Hash>>,
 }
 
 impl LiveSigner for PrivySigner<'_> {
@@ -511,12 +498,7 @@ impl LiveSigner for PrivySigner<'_> {
                 "Privy changed the transaction"
             );
             let sig: [u8; 64] = signed[1..65].try_into().expect("64 bytes");
-            let sig = Signature::from(sig);
-            self.signed
-                .lock()
-                .expect("unpoisoned")
-                .insert(sig.to_string(), *tx.message.recent_blockhash());
-            tx.signatures = vec![sig];
+            tx.signatures = vec![Signature::from(sig)];
             Ok(tx)
         })
     }
@@ -647,7 +629,7 @@ pub async fn execute<W: Wire>(gate: &mut Gate, wire: &W, a: Attempt<'_>) -> Outc
         Err(o) => return o,
     };
     let landed = land(wire, ticket, &a.ixs, a.signer).await;
-    gate.settle(wire, a.trader, &landed);
+    gate.settle(a.trader, &landed);
     outcome(landed)
 }
 
