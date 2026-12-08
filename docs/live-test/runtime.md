@@ -23,3 +23,6 @@ Until the runtime is wired into `pao app` (PR #46), from a checkout:
 3. Failure cases: `"symbol":"BTC"` gives 422 "…has no BTC position"; `"kind":"bracket"` gives 422
    "bracket orders aren't in the runtime yet" (until [orders] #38); `DELETE /api/orders/ord-1`
    twice returns it `cancelled` both times.
+
+## Streams that fall behind
+Hard to trigger by hand (the channel holds 8192 events). Check: open `http://127.0.0.1:8400/api/stream?trader=4jFc9m…`, arm and cancel an order; the stream shows its `order` events as before. The lag case is pinned by `a_trader_stream_that_falls_behind_gets_its_orders_state_again`.

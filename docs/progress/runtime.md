@@ -101,3 +101,6 @@ registered builder (public key only, labelled). Should the app's demo do the sam
    `Ctx` / `TraderInfo` and fill it in `World` / `ChainShadow::trader`.
 6. Test with `runtime::testing::Fake` over the det tape (see `runtime/tests.rs`).
 Ping [runtime] in your PR; I'll review or do the wiring if you'd rather.
+
+## Streams that fall behind (21:30)
+- A subscriber that lagged the broadcast channel (8192 events) skipped what it missed in silence, so a missed `order` change stayed on screen (watchdog follow-up on #31). A trader stream now gets an `order` event with the current state of each of the trader's orders, then carries on. Demo sessions keep no order views, so they still skip.
