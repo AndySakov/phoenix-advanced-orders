@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use phoenix_rise::events::MarketEvent;
 use phoenix_rise::math::MarketCalculator;
 use phoenix_rise::math::quantities::{BaseLots, QuoteLots};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{Value, json};
 use solana_pubkey::Pubkey;
 
@@ -79,7 +79,7 @@ pub fn estimate(volume_usdc: f64, taker_fee_rate: f64) -> Estimate {
 }
 
 /// One simulated fill, in the shape of the API's `sim` event.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Fill {
     pub lots: u64,
     pub avg_price: f64,
