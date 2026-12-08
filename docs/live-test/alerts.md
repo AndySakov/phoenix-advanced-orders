@@ -1,5 +1,15 @@
 # [alerts] live test
 
+## In the app (alerts panel)
+1. Open http://127.0.0.1:8400/#/trader/EqnDH7VgPmY4bbtgUkCirb4cy3DzfuX41W5r3dBdTurU. An "Alerts" button sits at the bottom left; it only appears on a trader or replay page.
+2. Click it, then "Turn on" and allow notifications in the browser prompt.
+3. "Send test alert": a system notification "Ratchet: Test alert" appears and Recent lists it.
+4. Arm a trailing stop, then Cancel it in Orders: two notifications (armed, cancelled) and two Recent rows.
+5. Paste a webhook.site URL, Save, Send test alert: the status line says "webhook delivered (HTTP 200, 1 attempt)".
+6. Failure: Save `http://example.com/x`: "Not saved: webhook_url must be https, not http". Block notifications in site settings: the panel says "blocked".
+
+## With curl
+
 Needs a public https webhook to receive alerts: open https://webhook.site and copy "Your unique URL".
 The live server refuses http, localhost and private addresses on purpose.
 
