@@ -22,6 +22,7 @@ pub mod rpc;
 pub mod runs;
 pub mod runtime;
 pub mod session;
+pub mod templates;
 pub mod trailing;
 
 /// Picks rustls' crypto provider. det's archive pulls in aws-lc-rs and Phoenix's HTTP client

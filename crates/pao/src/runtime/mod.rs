@@ -15,6 +15,7 @@ mod chain;
 mod guard;
 mod machine;
 mod orders;
+mod protect;
 mod scale_out;
 mod world;
 
@@ -88,6 +89,14 @@ pub enum OrderSpec {
         sustain_minutes: f64,
         close_pct: f64,
     },
+    AutoProtect {
+        trail_bps: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        symbols: Option<Vec<String>>,
+    },
+    Breakeven {
+        trigger_profit_pct: f64,
+    },
 }
 
 /// One `scale_out` level: close `pct` percent of the position (as armed) at `price`.
@@ -121,6 +130,8 @@ impl OrderSpec {
             OrderSpec::ScaleOut { .. } => "scale_out",
             OrderSpec::LiquidationBuffer { .. } => "liquidation_buffer",
             OrderSpec::FundingGuard { .. } => "funding_guard",
+            OrderSpec::AutoProtect { .. } => "auto_protect",
+            OrderSpec::Breakeven { .. } => "breakeven",
         }
     }
 }
