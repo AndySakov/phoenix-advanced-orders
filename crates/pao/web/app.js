@@ -1022,11 +1022,26 @@ function ticket(V, { onArmed, isReplay }) {
 function checkLine(c) {
   return h("div", h(c.ok ? "span.ok" : "span.bad", c.ok ? "pass " : "fail "), h("strong", c.name), c.detail ? h("span.muted", ` ${c.detail}`) : null);
 }
+const ENFORCED = {
+  privy_program: "Privy checks the program",
+  privy_instruction: "Privy checks the program and instruction",
+  privy_program_ratchet_instruction: "Privy checks the program; Ratchet checks the instruction before asking Privy",
+};
+function privyLines(p) {
+  return [
+    h("div", "This trader's own Privy server wallet ", h("code", p.address), h("span.muted.small", ` (wallet ${p.wallet_id}). It holds no SOL.`)),
+    h("div.small", "Policy ", h("code", p.policy_id), ": Privy refuses to sign anything else."),
+    ...(p.rules || []).map((r) => h("div.small", h("strong", r.name), " ", h("span.mono.muted", short(r.program)),
+      `: ${(r.instructions || []).length ? r.instructions.map((i) => i.name).join(", ") : "any instruction"}`,
+      h("span.muted", `. ${ENFORCED[r.enforced] || r.enforced}`))),
+  ];
+}
+function short(a) { return a && a.length > 12 ? `${a.slice(0, 4)}…${a.slice(-4)}` : a; }
 function reviewPanel(r, which, trader, { onRebuild, onClose, onSent }) {
   const sim = r.simulation || {};
   const failed = (r.checks || []).filter((c) => !c.ok);
   const mine = r.tx_base64 && S.session
-    ? checkTx(r.tx_base64, { payer: S.session.account.address, trader, appKey: S.health && S.health.app_key, which })
+    ? checkTx(r.tx_base64, { payer: S.session.account.address, trader, appKey: r.privy ? r.privy.address : S.health && S.health.app_key, which })
     : [];
   const mineFailed = mine.filter((c) => !c.ok);
   const canSign = !!(r.signable && r.tx_base64 && !failed.length && !mineFailed.length && sim.ok && S.session);
@@ -1049,6 +1064,7 @@ function reviewPanel(r, which, trader, { onRebuild, onClose, onSent }) {
       h("button.plate.plate-sm.plate-line", { type: "button", onclick: onClose }, "Close")),
     h("table.kv",
       h("tr", h("th", "Instructions"), h("td", (r.instructions || []).map((i) => h("div", h("strong", i.program), ` ${i.name}`, i.detail ? h("span.muted", `: ${i.detail}`) : null)))),
+      r.privy ? h("tr", h("th", "Delegate key"), h("td", privyLines(r.privy))) : null,
       h("tr", h("th", "Server checks"), h("td", (r.checks || []).map(checkLine))),
       h("tr", h("th", "This page decoded the bytes"), h("td", mine.length ? mine.map(checkLine) : h("span.muted", r.tx_base64 ? "connect the owner wallet to check" : "no transaction to decode"))),
       h("tr", h("th", "Leaves your wallet"), h("td", h("span.mono", fmt.lamports(r.lamports_out)), r.network_fee != null ? h("span.muted.small", `, of which network fee ${fmt.lamports(r.network_fee)}`) : null)),
