@@ -14,6 +14,6 @@ In the runtime (once `pao app` sends `/api/orders` to the runtime): arm a drawdo
 `jEvUqWNyqSvCMP1Tj6EEDwUurwdur2Vti4GkqBP155j` with max loss `13000`. Within a few marks it
 goes to `fired` (`tripped ... reached -13000.00`), one `close 26326 SOL lots` step and its
 sim follow. With our builder (not onboarded) every close fails `TraderCapabilityDenied` and
-the order ends `error: 3 closes of SOL didn't flatten it`. With max loss `100000` it stays
+the order ends `error: 3 closes of SOL in a row didn't reduce it`. With max loss `100000` it stays
 `armed`, showing PnL from entry and the % of the limit used. Without the app:
 `cargo test -p pao --lib runtime::tests::mainnet_guard -- --ignored --nocapture`.

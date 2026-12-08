@@ -11,7 +11,8 @@ use super::{OrderState, SimResult, TraderInfo, Tx};
 use crate::mark::MarkTick;
 use crate::orders::guard::{DrawdownGuard, Phase, Position, Step, usdc_to_quote_lots};
 
-/// Closes of one market the guard tries before it gives up with an error.
+/// Closes in a row that leave one market's position where it was before the guard gives up
+/// with an error.
 const GUARD_CLOSE_TRIES: u32 = 3;
 
 pub(crate) struct GuardMachine {
@@ -22,7 +23,8 @@ pub(crate) struct GuardMachine {
     markets: BTreeMap<u64, (String, u64)>,
     asset: BTreeMap<String, u64>,
     read_slot: u64,
-    tries: BTreeMap<String, u32>,
+    /// Per symbol: closes since the position last shrank, and the size of the last close.
+    tries: BTreeMap<String, (u32, u64)>,
     max_loss: u64,
     /// The whole percent of the limit the loss used when `detail` was last refreshed: the
     /// runtime publishes an order event on every change, so PnL isn't refreshed every mark.
@@ -127,11 +129,15 @@ impl GuardMachine {
                     ..
                 } => {
                     let symbol = self.symbol(asset_id);
-                    let tries = self.tries.entry(symbol.clone()).or_insert(0);
+                    let (tries, last) = self.tries.entry(symbol.clone()).or_insert((0, 0));
+                    if base_lots < *last {
+                        *tries = 0;
+                    }
+                    *last = base_lots;
                     if *tries >= GUARD_CLOSE_TRIES {
                         self.state = OrderState::Error;
                         self.detail = format!(
-                            "{GUARD_CLOSE_TRIES} closes of {symbol} didn't flatten it; the guard stopped"
+                            "{GUARD_CLOSE_TRIES} closes of {symbol} in a row didn't reduce it; the guard stopped"
                         );
                         out.retain(|i| !matches!(i, Intent::Tx(_)));
                         out.push(Intent::Step {
