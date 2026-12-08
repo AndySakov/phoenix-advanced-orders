@@ -49,7 +49,9 @@ a fresh read.
   marks for every market the trader holds. `TraderInfo.entries` carries each position's base lots
   and `virtual_quote_lot_position` from the same chain read, so a guard armed after another
   order's simulated partial close prices the rest at its own entry (the runtime's cached
-  size moves with fills, the entry pair doesn't; `a_guard_armed_after_a_partial_close_*`). The entry price is kept across simulated
+  size moves with fills, the entry pair doesn't; `a_guard_armed_after_a_partial_close_*`). On every tick the guard is
+  given every market's latest mark the runtime holds, so one armed mid-stream measures from
+  its first tick of any market (`a_guard_armed_mid_stream_*`). The entry price is kept across simulated
   partial fills. The order's `detail` is refreshed each whole percent of the limit used (the
   runtime publishes an order event on every detail change). After 3 failed closes of one
   market it ends in `error`. Tests over the demo tape: `runtime::tests::the_guard_*` and
@@ -61,9 +63,7 @@ a fresh read.
   `data/shadow/guard-runtime-live-jEvUqW-stand-in.txt`.
 
 ## Follow-ups (watchdog, #37)
-- The trader is read once per trader. A guard armed after the trader opened a new market
-  doesn't subscribe to it, so its PnL leaves that market out, and "every position on the
-  trader is closed" can be false. Re-read the trader when a guard is added.
-- A missing mark still keeps the guard from tripping until every held market ticks. Seed it
-  from the runtime's latest marks.
+- Done by #79: the runtime re-reads the trader whenever an order is added, so a guard
+  sees markets opened since the trader's first order. Markets opened after the guard is
+  armed still aren't watched.
 - The 3-close cap also counts partial fills that made progress.
