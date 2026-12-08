@@ -51,6 +51,44 @@ struct Entry {
     view: OrderView,
     trader: Pubkey,
     machine: Box<dyn Machine>,
+    /// A live trader's last placement, if it left nothing confirmed on Phoenix: the order
+    /// says so instead of the stop its machine asked for.
+    live: Option<Unplaced>,
+}
+
+/// A live placement the chain hasn't confirmed.
+#[derive(Clone, Debug, PartialEq)]
+enum Unplaced {
+    /// Landing, or sent and not confirmed in time: it may still land.
+    Waiting(String),
+    /// Refused before sending, or failed: nothing is on Phoenix, and the order ends.
+    Not(String),
+}
+
+impl Unplaced {
+    /// What `sim` of placement `tx` left: `None` when it landed, for a close, and for a shadow
+    /// trader, whose simulated stop is the point.
+    fn of(tx: &Tx, sim: &SimResult) -> Option<Self> {
+        if matches!(tx, Tx::Close { .. }) {
+            return None;
+        }
+        let out = sim.live.as_ref()?;
+        if out.landed() {
+            return None;
+        }
+        Some(match (out.status.as_deref(), &out.refused, &out.error) {
+            (Some(super::chain::SENDING), ..) => {
+                Self::Waiting("sending to Phoenix, waiting for the chain to confirm".into())
+            }
+            (_, Some(why), _) => Self::Not(why.clone()),
+            (Some("sent"), _, e) => Self::Waiting(format!(
+                "sent, not confirmed yet{}",
+                e.as_ref().map(|e| format!(": {e}")).unwrap_or_default()
+            )),
+            (_, _, Some(e)) => Self::Not(e.clone()),
+            _ => Self::Not("not confirmed".into()),
+        })
+    }
 }
 
 pub(crate) struct World<S> {
@@ -231,6 +269,7 @@ impl<S: Shadow> World<S> {
             .trader
             .parse()
             .map_err(|_| format!("not a trader account address: {}", order.trader))?;
+        self.one_trail(&trader, &order.spec, &order.symbol)?;
         self.refresh(trader).await?;
         if self.orders.len() >= MAX_ORDERS {
             let oldest = self
@@ -276,8 +315,46 @@ impl<S: Shadow> World<S> {
             view,
             trader,
             machine,
+            live: None,
         });
         Ok(id)
+    }
+
+    /// Refuses a second order that trails the Phoenix stop of a position one already trails:
+    /// each would replace the other's stop.
+    fn one_trail(&self, trader: &Pubkey, spec: &OrderSpec, symbol: &str) -> Result<(), String> {
+        let Some(new) = trails(spec, symbol) else {
+            return Ok(());
+        };
+        for e in &self.orders {
+            if &e.trader != trader || e.view.state.is_terminal() {
+                continue;
+            }
+            let Some(old) = trails(&e.view.spec, &e.view.symbol) else {
+                continue;
+            };
+            let shared = match (new.is_empty(), old.is_empty()) {
+                (false, false) => match new.iter().find(|s| old.contains(s)) {
+                    Some(s) => Some(s),
+                    None => continue,
+                },
+                _ => new.first().or(old.first()),
+            };
+            let what = match shared {
+                Some(s) => format!("This {s} position"),
+                None => "This account".into(),
+            };
+            let from = match e.view.spec {
+                OrderSpec::AutoProtect { .. } => "a trailing stop from Auto-protect",
+                OrderSpec::Bracket { .. } => "a trailing stop from a bracket",
+                _ => "a trailing stop",
+            };
+            return Err(format!(
+                "{what} already has {from} ({}). Cancel it first: two orders moving one stop on Phoenix would undo each other.",
+                e.view.order_id
+            ));
+        }
+        Ok(())
     }
 
     pub fn cancel(&mut self, id: &str) -> Result<(), String> {
@@ -420,6 +497,9 @@ impl<S: Shadow> World<S> {
                     };
                     self.sims.0 += 1;
                     self.sims.1 += u64::from(!sim.ok);
+                    if !matches!(tx, Tx::Close { .. }) && sim.live.is_some() {
+                        self.orders[i].live = Unplaced::of(&tx, &sim);
+                    }
                     if sim
                         .live
                         .as_ref()
@@ -468,12 +548,23 @@ impl<S: Shadow> World<S> {
                         };
                         e.machine.on_sim(&ctx, &tx, &sim)
                     };
+                    if matches!(self.orders[i].live, Some(Unplaced::Not(_))) {
+                        break;
+                    }
                     queue.extend(more);
                 }
             }
         }
         let e = &mut self.orders[i];
-        let (state, detail) = e.machine.state();
+        let (mut state, mut detail) = e.machine.state();
+        match &e.live {
+            Some(Unplaced::Not(why)) => {
+                state = OrderState::Error;
+                detail = format!("not placed: {why}");
+            }
+            Some(Unplaced::Waiting(why)) if !state.is_terminal() => detail = why.clone(),
+            _ => {}
+        }
         if e.view.state != OrderState::Cancelled
             && (state, &detail) != (e.view.state, &e.view.detail)
         {
@@ -508,6 +599,9 @@ impl<S: Shadow> World<S> {
         else {
             return;
         };
+        if !matches!(tx, Tx::Close { .. }) {
+            self.orders[i].live = Unplaced::of(&tx, &l.sim);
+        }
         let more = {
             let e = &mut self.orders[i];
             let ctx = Ctx {
@@ -518,6 +612,11 @@ impl<S: Shadow> World<S> {
                 now_ms: self.now_ms,
             };
             e.machine.on_sim(&ctx, &tx, &l.sim)
+        };
+        let more = if matches!(self.orders[i].live, Some(Unplaced::Not(_))) {
+            Vec::new()
+        } else {
+            more
         };
         self.run(i, slot, more).await;
     }
@@ -642,6 +741,16 @@ impl<S: Shadow> World<S> {
                 .map(|(t, c)| c.ticks_to_price(Ticks::new(t))),
             live: sim.live.as_ref().map(Into::into).unwrap_or_default(),
         }
+    }
+}
+
+/// The positions whose Phoenix stop `spec` trails: `None` for an order that trails none, an
+/// empty list for every position on the trader.
+fn trails(spec: &OrderSpec, symbol: &str) -> Option<Vec<String>> {
+    match spec {
+        OrderSpec::Trailing { .. } | OrderSpec::Bracket { .. } => Some(vec![symbol.to_string()]),
+        OrderSpec::AutoProtect { symbols, .. } => Some(symbols.clone().unwrap_or_default()),
+        _ => None,
     }
 }
 

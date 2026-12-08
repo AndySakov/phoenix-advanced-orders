@@ -6,6 +6,7 @@
 //! unsigned transaction for the user's own wallet, after checks and a simulation.
 
 pub mod alerts;
+pub mod events;
 mod health;
 mod limit;
 pub mod types;
@@ -71,6 +72,8 @@ pub struct AppState {
     demos: Arc<limit::Slots>,
     streams: Arc<limit::Slots>,
     ledger: Arc<Mutex<crate::fees::Ledger>>,
+    /// Each trader's last events, for a page that loads after them.
+    history: Arc<Mutex<events::History>>,
     builder: Arc<crate::fees::StatusCache>,
     taker_fees: Arc<BTreeMap<String, f64>>,
     /// Per-trader Privy wallets as delegate keys; `None`: the local key for every trader.
@@ -142,9 +145,12 @@ impl AppState {
     pub fn new(app_key: Pubkey, access: Access, runtime: crate::runtime::Runtime) -> Self {
         let ledger = Arc::new(Mutex::new(crate::fees::Ledger::default()));
         tokio::spawn(record_fills(runtime.published(), ledger.clone()));
+        let history = Arc::new(Mutex::new(events::History::default()));
+        tokio::spawn(events::record(runtime.published(), history.clone()));
         Self {
             inner: Arc::default(),
             ledger,
+            history,
             builder: Arc::new(crate::fees::StatusCache::new(
                 None,
                 crate::executor::our_builder(),
@@ -222,6 +228,7 @@ pub fn router(state: AppState, web_dir: &std::path::Path) -> Router {
         .route("/api/orders/{id}", delete(cancel_order))
         .route("/api/demo", post(demo))
         .route("/api/stream", get(stream))
+        .route("/api/events", get(trader_events))
         .route("/api/fees", get(fees))
         .route("/api/templates", get(templates))
         .merge(alerts::router(
@@ -785,6 +792,19 @@ async fn demo(
         drop(slot);
     });
     Ok(Json(json!({ "session_id": started.session_id })))
+}
+
+/// A trader's last [`events::KEPT`] events, oldest first, as the stream sent them, each with
+/// `at_ms`.
+async fn trader_events(
+    State(state): State<AppState>,
+    Query(q): Query<TraderQuery>,
+) -> Result<Json<Vec<serde_json::Value>>, ApiError> {
+    let t = pubkey(
+        q.trader.as_deref().ok_or_else(|| bad("give trader="))?,
+        "trader",
+    )?;
+    Ok(Json(state.history.lock().expect("lock").of(&t.to_string())))
 }
 
 #[derive(Deserialize)]

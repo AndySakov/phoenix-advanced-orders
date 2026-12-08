@@ -1741,3 +1741,213 @@ async fn partial_closes_that_make_progress_dont_use_up_the_guards_tries() {
         Some("g1 order Done: done: every position on the trader is closed")
     );
 }
+
+fn live_world(fake: Rc<Fake>) -> (World<Fake>, broadcast::Receiver<Published>) {
+    let (tx, rx) = broadcast::channel(1 << 16);
+    let world = World::new(
+        fake,
+        metadata(),
+        Publisher {
+            tx,
+            session: None,
+            views: None,
+        },
+        "o",
+    );
+    (world, rx)
+}
+
+fn drain(rx: &mut broadcast::Receiver<Published>) -> Vec<String> {
+    let mut events = Vec::new();
+    while let Ok(p) = rx.try_recv() {
+        events.push(p);
+    }
+    render(&events)
+}
+
+/// A live stop placement that is refused leaves nothing on Phoenix: the order says it isn't
+/// placed, ends, and tries nothing else; the refusal is published as the order's transaction.
+#[tokio::test]
+async fn a_refused_live_placement_says_not_placed_and_ends_the_order() {
+    let fake = Rc::new(Fake {
+        placed: Some(crate::live::Outcome {
+            signature: None,
+            status: None,
+            refused: Some("the shadow simulation failed: custom program error: 0x1".into()),
+            error: None,
+        }),
+        ..Fake::new(true)
+    });
+    let (mut world, mut rx) = live_world(fake.clone());
+    world.add(trailing("SOL"), 0).await.unwrap();
+    for (arrived, tick) in &tape() {
+        world.on_tick(tick, *arrived).await;
+    }
+    let lines = drain(&mut rx);
+    assert!(
+        lines.contains(&"o1 sim ok=false fill=None stop_after=None error=Some(\"Live: not sent: the shadow simulation failed: custom program error: 0x1\")".to_string()),
+        "{lines:#?}"
+    );
+    let orders: Vec<&String> = lines.iter().filter(|l| l.starts_with("o1 order")).collect();
+    assert_eq!(
+        orders.last().unwrap().as_str(),
+        "o1 order Error: not placed: the shadow simulation failed: custom program error: 0x1",
+        "{lines:#?}"
+    );
+    assert!(
+        !lines
+            .iter()
+            .any(|l| l.starts_with("o1 order Armed: native stop at")),
+        "{lines:#?}"
+    );
+    assert_eq!(fake.sims.borrow().len(), 1, "one placement, then nothing");
+}
+
+/// While a live placement lands, the order waits for the chain instead of naming a stop;
+/// once it lands, the stop shows.
+#[tokio::test]
+async fn a_live_placement_names_its_stop_only_once_it_lands() {
+    let fake = Rc::new(Fake {
+        placed: Some(crate::live::Outcome {
+            signature: None,
+            status: Some(super::chain::SENDING.into()),
+            refused: None,
+            error: None,
+        }),
+        ..Fake::new(true)
+    });
+    let (mut world, mut rx) = live_world(fake);
+    world.add(trailing("SOL"), 0).await.unwrap();
+    let tape = tape();
+    world.on_tick(&tape[0].1, tape[0].0).await;
+    let lines = drain(&mut rx);
+    assert_eq!(
+        lines
+            .iter()
+            .rfind(|l| l.starts_with("o1 order"))
+            .unwrap()
+            .as_str(),
+        "o1 order Armed: sending to Phoenix, waiting for the chain to confirm",
+        "{lines:#?}"
+    );
+    world
+        .on_landed(Landing {
+            trader: DEMO_TRADER.parse().unwrap(),
+            sim: SimResult {
+                ok: true,
+                stop_after: Some(6168),
+                live: Some(crate::live::Outcome {
+                    signature: Some("5ig".into()),
+                    status: Some("confirmed".into()),
+                    refused: None,
+                    error: None,
+                }),
+                ..SimResult::default()
+            },
+        })
+        .await;
+    let lines = drain(&mut rx);
+    let last = lines.iter().rfind(|l| l.starts_with("o1 order"));
+    assert!(
+        last.is_some_and(|l| l.starts_with("o1 order Armed: native stop at ")),
+        "{lines:#?}"
+    );
+}
+
+/// A failed landing is not placed either.
+#[tokio::test]
+async fn a_live_placement_that_fails_to_land_says_not_placed() {
+    let fake = Rc::new(Fake {
+        placed: Some(crate::live::Outcome {
+            signature: None,
+            status: Some(super::chain::SENDING.into()),
+            refused: None,
+            error: None,
+        }),
+        ..Fake::new(true)
+    });
+    let (mut world, mut rx) = live_world(fake);
+    world.add(trailing("SOL"), 0).await.unwrap();
+    let tape = tape();
+    world.on_tick(&tape[0].1, tape[0].0).await;
+    drain(&mut rx);
+    world
+        .on_landed(Landing {
+            trader: DEMO_TRADER.parse().unwrap(),
+            sim: SimResult {
+                ok: false,
+                error: Some("Live: the RPC refused it: BlockhashNotFound".into()),
+                live: Some(crate::live::Outcome {
+                    signature: Some("5ig".into()),
+                    status: Some("failed".into()),
+                    refused: None,
+                    error: Some("the RPC refused it: BlockhashNotFound".into()),
+                }),
+                ..SimResult::default()
+            },
+        })
+        .await;
+    let lines = drain(&mut rx);
+    assert_eq!(
+        lines
+            .iter()
+            .rfind(|l| l.starts_with("o1 order"))
+            .unwrap()
+            .as_str(),
+        "o1 order Error: not placed: the RPC refused it: BlockhashNotFound",
+        "{lines:#?}"
+    );
+}
+
+/// Two orders trailing one position's Phoenix stop would replace each other's: the second
+/// is refused, whichever comes first, until the first ends.
+#[tokio::test]
+async fn a_second_trail_on_one_position_is_refused() {
+    let (mut world, _rx) = live_world(Rc::new(Fake::new(true)));
+    let protect = |symbols: Option<Vec<String>>| NewOrder {
+        trader: DEMO_TRADER.into(),
+        symbol: "SOL".into(),
+        spec: OrderSpec::AutoProtect {
+            trail_bps: 150,
+            symbols,
+        },
+    };
+    world.add(protect(None), 0).await.unwrap();
+    assert_eq!(
+        world.add(trailing("SOL"), 0).await.unwrap_err(),
+        "This SOL position already has a trailing stop from Auto-protect (o1). Cancel it first: two orders moving one stop on Phoenix would undo each other."
+    );
+    assert_eq!(
+        world.add(protect(None), 0).await.unwrap_err(),
+        "This account already has a trailing stop from Auto-protect (o1). Cancel it first: two orders moving one stop on Phoenix would undo each other."
+    );
+    // Orders that don't move the stop still arm next to it.
+    world
+        .add(
+            NewOrder {
+                trader: DEMO_TRADER.into(),
+                symbol: "SOL".into(),
+                spec: OrderSpec::TimeExit {
+                    at_unix_ms: TAPE_START_MS + 60_000,
+                    close_pct: 50.0,
+                },
+            },
+            0,
+        )
+        .await
+        .unwrap();
+    world.cancel("o1").unwrap();
+    assert_eq!(world.add(trailing("SOL"), 0).await.unwrap(), "o3");
+    assert_eq!(
+        world
+            .add(protect(Some(vec!["SOL".into()])), 0)
+            .await
+            .unwrap_err(),
+        "This SOL position already has a trailing stop (o3). Cancel it first: two orders moving one stop on Phoenix would undo each other."
+    );
+    // A BTC-only protect doesn't touch the SOL stop.
+    assert_eq!(
+        world.add(protect(Some(vec!["BTC".into()])), 0).await,
+        Ok("o4".into())
+    );
+}

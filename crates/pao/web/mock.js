@@ -28,6 +28,9 @@ export function createMock() {
   const alertListeners = new Set();
   const alertRegs = new Map();
   const lastState = new Map();
+  const history = new Map(); // trader -> last 200 events, as GET /api/events keeps them
+  // `?refuse=1`: every live placement is refused, as when Phoenix rejects the shadow simulation.
+  const refuse = params.get("refuse") === "1";
   let seq = 0;
   let fees = 0, fills = 0;
 
@@ -62,6 +65,13 @@ export function createMock() {
   }
   function emit(e) {
     for (const l of listeners) l(e);
+    const who = e.type === "order" ? e.order.trader : e.order_id && orders.get(e.order_id)?.view.trader;
+    if (who && e.type !== "mark") {
+      const h = history.get(who) || [];
+      h.push({ ...structuredClone(e), at_ms: Date.now() });
+      if (h.length > 200) h.shift();
+      history.set(who, h);
+    }
     if (e.type === "order" && lastState.get(e.order.order_id) !== e.order.state) {
       lastState.set(e.order.order_id, e.order.state);
       const ev = { armed: "armed", fired: "fired", done: "closed", cancelled: "cancelled", error: "error" }[e.order.state];
@@ -127,12 +137,23 @@ export function createMock() {
       if (b.kind === "auto_protect" && !(b.params.trail_bps >= 1 && b.params.trail_bps <= 5000)) throw new Error("trail_bps must be between 1 and 5000");
       if (!["drawdown_guard", "auto_protect"].includes(b.kind) && !t.positions.some((p) => p.symbol === b.symbol)) throw new Error(`no ${b.symbol} position on this trader`);
       if ((b.kind === "trailing" || b.kind === "bracket") && !(b.params.trail_bps >= 1 && b.params.trail_bps <= 5000)) throw new Error("trail_bps must be between 1 and 5000");
+      const trails = (k, p, sym) => (k === "trailing" || k === "bracket" ? [sym] : k === "auto_protect" ? p.symbols || [] : null);
+      const mine = trails(b.kind, b.params, b.symbol);
+      for (const x of mine ? orders.values() : []) {
+        const theirs = x.view.trader === b.trader && ["armed", "fired"].includes(x.view.state) && trails(x.view.kind, x.view.params, x.view.symbol);
+        if (!theirs) continue;
+        const shared = mine.length && theirs.length ? mine.find((m) => theirs.includes(m)) : mine[0] || theirs[0] || "";
+        if (shared === undefined) continue;
+        const from = x.view.kind === "auto_protect" ? "a trailing stop from Auto-protect" : x.view.kind === "bracket" ? "a trailing stop from a bracket" : "a trailing stop";
+        throw new Error(`${shared ? `This ${shared} position` : "This account"} already has ${from} (${x.view.order_id}). Cancel it first: two orders moving one stop on Phoenix would undo each other.`);
+      }
       const id = `ord-${++seq}`;
       const o = { view: { order_id: id, trader: b.trader, symbol: b.symbol, kind: b.kind, params: b.params, state: "armed", detail: "armed", created_ms: Date.now() }, high: null, stop: null, last: 0 };
       orders.set(id, o);
       emit({ type: "order", order: orderView(o) });
       return { order_id: id, live: !!t.live };
     }],
+    ["GET", /^\/api\/events$/, (_, __, q) => history.get(q.get("trader")) || []],
     ["GET", /^\/api\/templates$/, () => [
       { id: "protect-my-gains", name: "Protect my gains", description: "A 1.5% trailing stop on every position, and on any position you open later. Each stop only ever moves in your favour.", kind: "auto_protect", scope: "account", params: { trail_bps: 150 } },
       { id: "weekend-mode", name: "Weekend mode", description: "A tighter 0.75% trailing stop on every position while you're away, including positions opened later.", kind: "auto_protect", scope: "account", params: { trail_bps: 75 } },
@@ -225,6 +246,13 @@ export function createMock() {
           o.stop = round(want); o.last = slot;
           emit({ type: "step", order_id: o.view.order_id, kind: o.view.kind, step: first ? "armed" : "ratchet", slot, detail: `stop ${first ? "placed" : "moved"} to ${o.stop.toFixed(2)}, ${(bps / 100).toFixed(2)}% behind the best mark ${o.high.toFixed(2)}` });
           const sim = { type: "sim", order_id: o.view.order_id, ok: true, units: 41230 + Math.floor(Math.random() * 900), error: null, fill: null, stop_after: o.stop };
+          if (t.live && refuse) {
+            const why = "the shadow simulation failed: FAILED at instruction 1: custom program error: 0x1f";
+            emit({ ...sim, ok: false, stop_after: null, error: `Live: not sent: ${why}`, live: true, refused: why });
+            o.view.state = "error"; o.view.detail = `not placed: ${why}`;
+            emit({ type: "order", order: orderView(o) });
+            continue;
+          }
           t.live ? sendLive(sim) : emit(sim);
         }
         if (o.view.kind === "bracket" && (long ? m >= o.view.params.take_profit_price : m <= o.view.params.take_profit_price)) fire(o, pos, m, `mark reached the take-profit ${o.view.params.take_profit_price}`);
@@ -276,6 +304,11 @@ export function createMock() {
     fees += bfee; fills += 1;
     o.view.state = "done"; o.view.detail = `${why}; closed ${pct}%`;
     emit({ type: "order", order: orderView(o) });
+  }
+  // `?seed=1`: the live trader already has a trailing stop armed (with `?refuse=1`, a refused one).
+  if (params.get("seed") === "1") {
+    routes.find(([m, re]) => m === "POST" && re.test("/api/orders"))[2]([], { trader: LIVE_TRADER, symbol: "SOL", kind: "trailing", params: { trail_bps: 80 } });
+    step();
   }
   setInterval(step, 500);
 
