@@ -5,6 +5,7 @@
 //! from `crates/pao/web/` at `/`. Nothing here signs or sends: delegate and revoke return an
 //! unsigned transaction for the user's own wallet, after checks and a simulation.
 
+pub mod alerts;
 mod limit;
 mod stub;
 pub mod types;
@@ -202,6 +203,7 @@ pub fn router(state: AppState, web_dir: &std::path::Path) -> Router {
         .route("/api/demo", post(demo))
         .route("/api/stream", get(stream))
         .route("/api/fees", get(fees))
+        .merge(alerts::router(&state.events, alerts::Policy::from_env()))
         .layer(RequestBodyLimitLayer::new(MAX_BODY))
         .layer(cors(state.access.clone()));
     let app = if web_dir.join("index.html").is_file() {
