@@ -282,7 +282,7 @@ function traderView(traderAddr, sessionId) {
         sessionId ? null : h("span.small.muted", { title: `Owner ${t.owner}` }, "Owner ", addr(t.owner)),
         t.stub ? h("span.stubflag", "placeholder data") : null,
       ),
-      control,
+      control || "",
     );
   }
 
