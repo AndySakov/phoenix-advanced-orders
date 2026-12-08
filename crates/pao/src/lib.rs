@@ -8,6 +8,7 @@ pub mod delegate;
 pub mod events;
 pub mod executor;
 pub mod feed;
+pub mod fees;
 pub mod mark;
 pub mod recording;
 pub mod register;
