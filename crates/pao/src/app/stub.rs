@@ -14,8 +14,6 @@ pub const ROUTES: &[&str] = &[
     "wallet_traders",
     "trader",
     "sample_traders",
-    "delegate",
-    "revoke",
     "orders_runtime",
     "demo_engine",
     "stream_marks",
@@ -62,27 +60,6 @@ pub fn samples(symbol: &str) -> Vec<SampleTrader> {
         has_stop: true,
         stub: true,
     }]
-}
-
-pub fn review(what: &str) -> Review {
-    Review {
-        tx_base64: None,
-        instructions: vec![],
-        checks: vec![Check {
-            name: "stub".into(),
-            ok: false,
-            detail: format!("{what} isn't wired in yet: no transaction is built"),
-        }],
-        simulation: ReviewSimulation {
-            ok: false,
-            error: Some("not simulated: stub".into()),
-            units: None,
-            logs: vec![],
-        },
-        lamports_out: None,
-        signable: false,
-        stub: true,
-    }
 }
 
 /// The `n`th SOL mark of the recorded tape (cycling), stamped now: a placeholder live feed.

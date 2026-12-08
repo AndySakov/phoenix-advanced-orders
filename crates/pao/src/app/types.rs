@@ -73,38 +73,7 @@ pub struct OwnerTrader {
     pub trader: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
-pub struct Review {
-    pub tx_base64: Option<String>,
-    pub instructions: Vec<ReviewInstruction>,
-    pub checks: Vec<Check>,
-    pub simulation: ReviewSimulation,
-    pub lamports_out: Option<u64>,
-    pub signable: bool,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub stub: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize)]
-pub struct ReviewInstruction {
-    pub program: String,
-    pub name: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize)]
-pub struct Check {
-    pub name: String,
-    pub ok: bool,
-    pub detail: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize)]
-pub struct ReviewSimulation {
-    pub ok: bool,
-    pub error: Option<String>,
-    pub units: Option<u64>,
-    pub logs: Vec<String>,
-}
+// `Review` (delegate, revoke) is `crate::delegation::Review`.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
