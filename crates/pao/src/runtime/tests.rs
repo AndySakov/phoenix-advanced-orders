@@ -1,101 +1,14 @@
 //! Det replays through a world with a fake shadow: no network, the same events every run.
 
-use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
-use std::sync::OnceLock;
 
-use phoenix_rise::api::PhoenixMetadata;
-use solana_pubkey::Pubkey;
 use tokio::sync::broadcast;
 
+use super::testing::*;
 use super::world::{Publisher, World, demo_orders};
 use super::*;
 use crate::trailing::PositionSide;
-
-const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
-
-fn metadata() -> &'static PhoenixMetadata {
-    static M: OnceLock<PhoenixMetadata> = OnceLock::new();
-    M.get_or_init(|| {
-        crate::executor::metadata_from_json(
-            &std::fs::read(format!("{ROOT}/data/exchange/exchange.json")).unwrap(),
-        )
-        .unwrap()
-    })
-}
-
-fn tape() -> Vec<(u64, MarkTick)> {
-    recorded_marks(&std::fs::read(format!("{ROOT}/{DEMO_TAPE}")).unwrap()).unwrap()
-}
-
-fn trader() -> Pubkey {
-    DEMO_TRADER.parse().unwrap()
-}
-
-/// The demo trader as `pao demo` read it on 2026-12-06: SOL long 482 lots, native stop #1
-/// at 58.93. Closes fill completely at the mark; every stop placement lands.
-struct Fake {
-    info: TraderInfo,
-    fills: bool,
-    sims: RefCell<Vec<Tx>>,
-}
-
-impl Fake {
-    fn new(fills: bool) -> Self {
-        Self {
-            info: TraderInfo {
-                trader: trader(),
-                signer: Pubkey::new_from_array([7; 32]),
-                fee_payer: Pubkey::new_from_array([8; 32]),
-                subaccount_index: 0,
-                positions: BTreeMap::from([("SOL".to_string(), 482)]),
-                stops: BTreeMap::from([("SOL".to_string(), vec![(1, 5893)])]),
-            },
-            fills,
-            sims: RefCell::default(),
-        }
-    }
-}
-
-impl Shadow for Fake {
-    async fn trader(&self, t: Pubkey) -> anyhow::Result<TraderInfo> {
-        anyhow::ensure!(t == self.info.trader, "no account {t}");
-        Ok(self.info.clone())
-    }
-
-    async fn simulate(&self, _: &TraderInfo, tx: &Tx) -> SimResult {
-        self.sims.borrow_mut().push(tx.clone());
-        match tx {
-            Tx::PlaceStop { trigger, .. } => SimResult {
-                ok: true,
-                units: Some(52_235),
-                stop_after: Some(*trigger),
-                ..SimResult::default()
-            },
-            Tx::Close {
-                base_lots, mark, ..
-            } if self.fills => SimResult {
-                ok: true,
-                units: Some(60_000),
-                fill: Some(FillLots {
-                    base_lots: *base_lots,
-                    // SOL: a base lot is 0.01 SOL, a tick 0.01 USDC, a quote lot 1e-6 USDC.
-                    quote_lots: base_lots * mark * 100,
-                    phoenix_fee: 0,
-                    builder_fee: 0,
-                }),
-                ..SimResult::default()
-            },
-            Tx::Close { .. } => SimResult {
-                ok: false,
-                units: Some(40_000),
-                error: Some("FAILED at instruction 1 TraderCapabilityDenied".into()),
-                ..SimResult::default()
-            },
-        }
-    }
-}
 
 /// Every event but marks, one line each.
 fn render(events: &[Published]) -> Vec<String> {
@@ -262,7 +175,7 @@ fn a_new_order_parses_from_the_contract_shape() {
         }
     );
     let close: CrossAction = serde_json::from_str(r#"{"close_pct":50}"#).unwrap();
-    assert_eq!(close, CrossAction::Close { close_pct: 50 });
+    assert_eq!(close, CrossAction::Close { close_pct: 50.0 });
 }
 
 #[test]
@@ -273,7 +186,7 @@ fn events_serialize_to_the_contract_shapes() {
         symbol: "SOL".into(),
         spec: OrderSpec::TimeExit {
             at_unix_ms: 1,
-            close_pct: 100,
+            close_pct: 100.0,
         },
         state: OrderState::Armed,
         detail: "d".into(),
@@ -281,7 +194,7 @@ fn events_serialize_to_the_contract_shapes() {
     };
     assert_eq!(
         serde_json::to_string(&Event::Order { order: view }).unwrap(),
-        r#"{"type":"order","order":{"order_id":"ord-1","trader":"T","symbol":"SOL","kind":"time_exit","params":{"at_unix_ms":1,"close_pct":100},"state":"armed","detail":"d","created_ms":2}}"#
+        r#"{"type":"order","order":{"order_id":"ord-1","trader":"T","symbol":"SOL","kind":"time_exit","params":{"at_unix_ms":1,"close_pct":100.0},"state":"armed","detail":"d","created_ms":2}}"#
     );
     assert_eq!(
         serde_json::to_string(&Event::Mark {
@@ -328,41 +241,6 @@ fn filters_split_live_traders_from_demo_sessions() {
     assert!(s.matches(&mark(Some("A"), Some("demo-1"))));
     assert!(!s.matches(&mark(None, Some("demo-2"))));
     assert!(!s.matches(&mark(None, None)));
-}
-
-type Feed = (Vec<String>, tokio::sync::mpsc::Sender<MarkTick>);
-
-/// Hands the runtime's tick sender back to the test, which plays the live feed.
-struct TestMarks(std::sync::mpsc::Sender<Feed>);
-
-impl MarkSource for TestMarks {
-    fn subscribe(
-        &mut self,
-        symbols: &[String],
-        out: tokio::sync::mpsc::Sender<MarkTick>,
-    ) -> anyhow::Result<()> {
-        self.0.send((symbols.to_vec(), out))?;
-        Ok(())
-    }
-
-    async fn latest(&mut self, _: &[String]) -> BTreeMap<String, f64> {
-        BTreeMap::new()
-    }
-}
-
-fn spawn_runtime() -> (Runtime, std::sync::mpsc::Receiver<Feed>) {
-    let (feeds, subscribed) = std::sync::mpsc::channel();
-    let demo = DemoConfig {
-        tape: std::sync::Arc::new(tape()),
-        trader: trader(),
-    };
-    let rt = Runtime::spawn(
-        move || Ok((Fake::new(true), TestMarks(feeds))),
-        metadata(),
-        demo,
-    )
-    .unwrap();
-    (rt, subscribed)
 }
 
 #[tokio::test]
@@ -442,10 +320,8 @@ async fn live_orders_are_listed_driven_by_the_feed_and_cancelled() {
 
     rt.cancel_order("ord-1").await.unwrap();
     assert_eq!(rt.list_orders(None)[0].state, OrderState::Cancelled);
-    assert_eq!(
-        rt.cancel_order("ord-1").await.unwrap_err(),
-        "order ord-1 is already cancelled"
-    );
+    rt.cancel_order("ord-1").await.unwrap();
+    assert_eq!(rt.list_orders(None)[0].state, OrderState::Cancelled);
     assert_eq!(
         rt.cancel_order("ord-9").await.unwrap_err(),
         "no order ord-9"
@@ -461,9 +337,9 @@ async fn a_demo_session_streams_the_replay_to_its_subscribers_only() {
         .await
         .unwrap_err();
     assert!(err.starts_with("couldn't read trader"), "{err}");
-    let session = rt.start_demo(None, 1e5).await.unwrap();
-    assert_eq!(session, "demo-2");
-    let mut events = rt.subscribe(Filter::Session(session));
+    let started = rt.start_demo(None, 1e5).await.unwrap();
+    assert_eq!(started.session_id, "demo-2");
+    let mut events = rt.subscribe(Filter::Session(started.session_id));
     let mut steps = Vec::new();
     let mut marks = 0;
     while let Some(e) = events.recv().await {
@@ -471,9 +347,6 @@ async fn a_demo_session_streams_the_replay_to_its_subscribers_only() {
             Event::Mark { .. } => marks += 1,
             Event::Step { order_id, step, .. } => steps.push(format!("{order_id} {step}")),
             _ => {}
-        }
-        if steps.last().is_some_and(|s| s.ends_with("closed")) {
-            break;
         }
     }
     assert!(marks > 1000, "{marks}");
@@ -488,8 +361,10 @@ async fn a_demo_session_streams_the_replay_to_its_subscribers_only() {
             "demo-2-ord-1 crossed",
             "demo-2-ord-1 backstop",
             "demo-2-ord-1 closed",
+            "demo-2 end",
         ]
     );
+    started.ended.await.unwrap();
     assert!(rt.list_orders(None).is_empty());
     assert!(
         tokio::time::timeout(std::time::Duration::from_millis(50), live.recv())
@@ -506,8 +381,8 @@ async fn mainnet_demo_simulates_against_the_live_account() {
     crate::init_tls();
     std::env::set_current_dir(ROOT).unwrap();
     let rt = Runtime::mainnet(crate::executor::our_builder()).unwrap();
-    let session = rt.start_demo(None, 40.0).await.unwrap();
-    let mut events = rt.subscribe(Filter::Session(session));
+    let started = rt.start_demo(None, 40.0).await.unwrap();
+    let mut events = rt.subscribe(Filter::Session(started.session_id));
     let mut sims = 0;
     while let Some(e) = events.recv().await {
         if matches!(e, Event::Mark { .. }) {

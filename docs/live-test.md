@@ -33,3 +33,15 @@ Demo at today's prices (PR 2, once wired into `pao app`): the stream's first eve
 `step` with `"step":"source"` saying the tape is rebased onto today's marks (with factors).
 Closes fail `TraderCapabilityDenied` with a plain-language reason (builder not onboarded);
 each demo order stops after 3 failed backstop closes with `state: "error"`.
+
+Wired into the app (PR 3):
+1. Demo: `curl -s -XPOST -H 'content-type: application/json' -d '{"speed":32}' http://127.0.0.1:8400/api/demo`,
+   then open `http://127.0.0.1:8400/api/stream?session=demo-N`: a `source` step, two
+   `order` events, `armed at mark 59.xx → native stop …`, a `sim` with `"ok":true`, marks.
+   It ends with a `step` "replay finished: …" and the stream closes.
+2. Live order: POST `{"trader":"4jFc9mvciEyVPYmtRMkvt9x935i7K75uj55GwngHvMAF","symbol":"SOL","kind":"trailing","params":{"trail_bps":30}}`
+   to `/api/orders`, with `/api/stream?trader=4jFc9m…` open: live SOL marks every ~200 ms,
+   `armed`, `sim ok` with `stop_after`. `GET /api/orders?trader=4jFc9m…` lists it.
+3. Failure cases: the same with `"symbol":"BTC"` gives 422 "…has no BTC position";
+   `"kind":"bracket"` gives 422 "bracket orders aren't in the runtime yet";
+   `DELETE /api/orders/ord-1` twice: both return it `cancelled`.
