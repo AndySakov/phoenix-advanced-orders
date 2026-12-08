@@ -410,6 +410,15 @@ impl Tx {
     }
 }
 
+/// A live send that finished landing, for the live world.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Landing {
+    pub trader: Pubkey,
+    /// What the order sees: the shadow result with the send's outcome, failed if it didn't
+    /// land.
+    pub sim: SimResult,
+}
+
 /// A simulation's outcome, in lots and ticks.
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct SimResult {
@@ -437,7 +446,18 @@ pub struct FillLots {
 #[allow(async_fn_in_trait)]
 pub trait Shadow {
     async fn trader(&self, trader: Pubkey) -> anyhow::Result<TraderInfo>;
+    /// Simulates `tx`. Never sends.
     async fn simulate(&self, who: &TraderInfo, tx: &Tx) -> SimResult;
+    /// What the live world runs: [`Shadow::simulate`], and for a live trader, the send. A send
+    /// that is still landing comes back with live status `sending`; its result arrives later
+    /// on [`Shadow::landings`]. Demo sessions only ever call [`Shadow::simulate`].
+    async fn execute(&self, who: &TraderInfo, tx: &Tx) -> SimResult {
+        self.simulate(who, tx).await
+    }
+    /// The finished landings of sends [`Shadow::execute`] started; `Some` once at most.
+    fn landings(&self) -> Option<mpsc::UnboundedReceiver<Landing>> {
+        None
+    }
     /// Phoenix's margin for `trader` and its funding rate on `symbols` (Hawkeye). The world's
     /// `seq` and `after_shadow_fill` are left for it to set.
     async fn health(&self, _trader: Pubkey, _symbols: &[String]) -> anyhow::Result<HealthRead> {

@@ -253,8 +253,9 @@ struct FakeWire {
     sim: LiveSim,
     land: Result<Landed, LandError>,
     landed: RefCell<Vec<Vec<u8>>>,
-    /// What the chain shows for any signature.
-    final_status: RefCell<Option<String>>,
+    /// What `settle` says for any send, and the (signature, last valid height) it was asked.
+    settled: RefCell<bool>,
+    asked: RefCell<Vec<(String, u64)>>,
 }
 
 impl FakeWire {
@@ -272,7 +273,8 @@ impl FakeWire {
                 status: Status::Confirmed,
             }),
             landed: RefCell::default(),
-            final_status: RefCell::default(),
+            settled: RefCell::default(),
+            asked: RefCell::default(),
         }
     }
 }
@@ -293,8 +295,11 @@ impl Wire for FakeWire {
         self.land.clone().map_err(Into::into)
     }
 
-    async fn final_status(&self, _: &str) -> anyhow::Result<Option<String>> {
-        Ok(self.final_status.borrow().clone())
+    async fn settled(&self, signature: &str, last_valid: u64) -> anyhow::Result<bool> {
+        self.asked
+            .borrow_mut()
+            .push((signature.to_string(), last_valid));
+        Ok(*self.settled.borrow())
     }
 }
 
@@ -562,6 +567,7 @@ async fn a_send_that_may_still_land_blocks_the_trader_until_the_chain_settles_it
     let wire = FakeWire {
         land: Err(LandError::Unknown {
             signature: "maybe".into(),
+            last_valid_block_height: 300,
         }),
         ..FakeWire::ok(382)
     };
@@ -591,8 +597,10 @@ async fn a_send_that_may_still_land_blocks_the_trader_until_the_chain_settles_it
         .unwrap();
     assert!(e.contains("maybe may still land"), "{e}");
     assert_eq!(wire.landed.borrow().len(), 1);
-    // Once the chain shows it, the trader is free again.
-    *wire.final_status.borrow_mut() = Some("confirmed".into());
+    // The gate asks about that signature with its blockhash's last valid height.
+    assert_eq!(*wire.asked.borrow(), [("maybe".to_string(), 300)]);
+    // Once settle says it landed or can never land, the trader is free again.
+    *wire.settled.borrow_mut() = true;
     assert!(gate.send(&wire, &close_check(), &build, 0).await.is_ok());
     assert_eq!(wire.landed.borrow().len(), 2);
 }

@@ -15,7 +15,7 @@ use solana_instruction::Instruction;
 use solana_pubkey::Pubkey;
 use tokio::sync::mpsc;
 
-use super::{FillLots, HealthRead, MarkSource, Shadow, SimResult, TraderInfo, Tx};
+use super::{FillLots, HealthRead, Landing, MarkSource, Shadow, SimResult, TraderInfo, Tx};
 use crate::executor::{
     Delegation, Executor, NativeStop, ReduceOnlyIoc, simulate_exact, simulate_reading,
     unsigned_transaction,
@@ -43,8 +43,11 @@ pub struct ChainShadow {
 
 /// Live mode's gate and signer.
 struct Live {
-    gate: tokio::sync::Mutex<Gate>,
-    privy: Arc<Privy>,
+    gate: Arc<tokio::sync::Mutex<Gate>>,
+    wire: ChainWire,
+    /// Where spawned landings report back; the receiver goes to the live world.
+    done: mpsc::UnboundedSender<Landing>,
+    landings: std::cell::RefCell<Option<mpsc::UnboundedReceiver<Landing>>>,
 }
 
 impl ChainShadow {
@@ -64,9 +67,19 @@ impl ChainShadow {
 
     /// Sends for real for `live`'s traders; everyone else stays in shadow mode.
     pub fn with_live(mut self, live: Option<(LiveConfig, Arc<Privy>)>) -> Self {
-        self.live = live.map(|(config, privy)| Live {
-            gate: tokio::sync::Mutex::new(Gate::new(config)),
-            privy,
+        self.live = live.map(|(config, privy)| {
+            let (done, landings) = mpsc::unbounded_channel();
+            Live {
+                gate: Arc::new(tokio::sync::Mutex::new(Gate::new(config))),
+                wire: ChainWire {
+                    rpc: Arc::new(SolanaRpc::from_env()),
+                    privy,
+                    metadata: self.metadata,
+                    builder_account: self.builder_account,
+                },
+                done,
+                landings: std::cell::RefCell::new(Some(landings)),
+            }
         });
         self
     }
@@ -178,6 +191,9 @@ impl ChainShadow {
     }
 
     /// Sends `tx` for real after its shadow simulation passed; refuses if it didn't.
+    /// For a live trader whose shadow simulation passed: checks and reserves the send here,
+    /// then lands it in a task of its own, which reports on [`Shadow::landings`]. Returns the
+    /// refusal, or a result marked `sending`.
     async fn send_live(
         &self,
         live: &Live,
@@ -185,42 +201,57 @@ impl ChainShadow {
         tx: &Tx,
         shadow: SimResult,
     ) -> SimResult {
-        let out = if shadow.ok {
-            match self.attempt_live(live, who, tx).await {
-                Ok(o) => o,
-                Err(e) => Outcome::refused(format!("{e:#}")),
-            }
-        } else {
-            Outcome::refused("the shadow simulation failed".into())
-        };
-        if out.landed() {
-            return SimResult {
-                live: Some(out),
-                ..shadow
-            };
+        if !shadow.ok {
+            return refused_sim(
+                shadow,
+                Outcome::refused("the shadow simulation failed".into()),
+            );
         }
+        let (ticket, ixs, signer) = match self.prepare_live(live, who, tx).await {
+            Ok(Ok(p)) => p,
+            Ok(Err(o)) => return refused_sim(shadow, o),
+            Err(e) => return refused_sim(shadow, Outcome::refused(format!("{e:#}"))),
+        };
+        let (gate, wire, done) = (live.gate.clone(), live.wire.clone(), live.done.clone());
+        let trader = who.trader;
+        let landed_sim = shadow.clone();
+        tokio::task::spawn_local(async move {
+            let landed = crate::live::land(&wire, ticket, &ixs, signer).await;
+            gate.lock().await.settle(trader, &landed);
+            let out = crate::live::outcome(landed);
+            let sim = if out.landed() {
+                SimResult {
+                    live: Some(out),
+                    ..landed_sim
+                }
+            } else {
+                refused_sim(landed_sim, out)
+            };
+            let _ = done.send(Landing { trader, sim });
+        });
         SimResult {
-            ok: false,
+            ok: true,
             units: shadow.units,
-            error: Some(match (&out.refused, &out.error) {
-                (Some(r), _) => format!("Live: not sent: {r}"),
-                (None, Some(e)) => format!("Live: {e}"),
-                (None, None) => "Live: not confirmed".into(),
+            live: Some(Outcome {
+                signature: None,
+                status: Some(SENDING.into()),
+                refused: None,
+                error: None,
             }),
-            fill: None,
-            stop_after: None,
-            live: Some(out),
+            ..SimResult::default()
         }
     }
 
-    async fn attempt_live(
+    #[allow(clippy::type_complexity)]
+    async fn prepare_live(
         &self,
         live: &Live,
         who: &TraderInfo,
         tx: &Tx,
-    ) -> anyhow::Result<Outcome> {
+    ) -> anyhow::Result<Result<(Ticket, Vec<Instruction>, Pubkey), Outcome>> {
         let fresh = self.trader(who.trader).await?;
         let wallet = live
+            .wire
             .privy
             .known(who.trader)
             .await
@@ -234,26 +265,18 @@ impl ChainShadow {
         let before = fresh.positions.get(tx.symbol()).copied().unwrap_or(0);
         let ixs = self.instructions(&fresh, tx).await?;
         let notional_bound_usdc = self.notional_bound(tx, before.unsigned_abs())?;
-        let wire = ChainWire {
-            rpc: &self.rpc,
-            privy: &live.privy,
-            metadata: self.metadata,
-            builder_account: self.builder_account,
+        let attempt = Attempt {
+            trader: who.trader,
+            signer: wallet,
+            tx,
+            ixs,
+            before,
+            notional_bound_usdc,
         };
         let mut gate = live.gate.lock().await;
-        Ok(crate::live::execute(
-            &mut gate,
-            &wire,
-            Attempt {
-                trader: who.trader,
-                signer: wallet,
-                tx,
-                ixs,
-                before,
-                notional_bound_usdc,
-            },
-        )
-        .await)
+        Ok(crate::live::prepare(&mut gate, &live.wire, &attempt)
+            .await
+            .map(|ticket| (ticket, attempt.ixs.clone(), wallet)))
     }
 
     fn symbol_of(&self, asset_id: u64) -> Option<String> {
@@ -528,17 +551,25 @@ impl Shadow for ChainShadow {
             Tx::Close { .. } => self.close(who, tx).await,
             Tx::PlaceTakeProfits { .. } => self.place_take_profits(who, tx).await,
         };
-        let shadow = r.unwrap_or_else(|e| SimResult {
+        r.unwrap_or_else(|e| SimResult {
             ok: false,
             error: Some(format!("couldn't simulate: {e}")),
             ..SimResult::default()
-        });
+        })
+    }
+
+    async fn execute(&self, who: &TraderInfo, tx: &Tx) -> SimResult {
+        let shadow = self.simulate(who, tx).await;
         match &self.live {
             Some(live) if live.gate.lock().await.config().is_live(&who.trader) => {
                 self.send_live(live, who, tx, shadow).await
             }
             _ => shadow,
         }
+    }
+
+    fn landings(&self) -> Option<mpsc::UnboundedReceiver<Landing>> {
+        self.live.as_ref()?.landings.borrow_mut().take()
     }
 
     async fn health(&self, trader: Pubkey, symbols: &[String]) -> anyhow::Result<HealthRead> {
@@ -578,15 +609,35 @@ impl Shadow for ChainShadow {
     }
 }
 
+/// A live result the World hasn't seen yet: the landing is still running.
+pub(crate) const SENDING: &str = "sending";
+
+/// `shadow` with `out`, a send that was refused or didn't land: failed, no fill.
+fn refused_sim(shadow: SimResult, out: Outcome) -> SimResult {
+    SimResult {
+        ok: false,
+        units: shadow.units,
+        error: Some(match (&out.refused, &out.error) {
+            (Some(r), _) => format!("Live: not sent: {r}"),
+            (None, Some(e)) => format!("Live: {e}"),
+            (None, None) => "Live: not confirmed".into(),
+        }),
+        fill: None,
+        stop_after: None,
+        live: Some(out),
+    }
+}
+
 /// Live mode's chain and signer: the RPC and the trader's Privy wallet.
-struct ChainWire<'a> {
-    rpc: &'a SolanaRpc,
-    privy: &'a Privy,
+#[derive(Clone)]
+struct ChainWire {
+    rpc: Arc<SolanaRpc>,
+    privy: Arc<Privy>,
     metadata: &'static PhoenixMetadata,
     builder_account: Pubkey,
 }
 
-impl Wire for ChainWire<'_> {
+impl Wire for ChainWire {
     async fn latest_blockhash(&self) -> anyhow::Result<solana_message::Hash> {
         let r = self
             .rpc
@@ -604,7 +655,7 @@ impl Wire for ChainWire<'_> {
 
     async fn simulate(&self, tx: &[u8], trader: Pubkey, symbol: &str) -> anyhow::Result<LiveSim> {
         simulate_live(
-            self.rpc,
+            &self.rpc,
             self.metadata,
             self.builder_account,
             tx,
@@ -621,24 +672,21 @@ impl Wire for ChainWire<'_> {
         build: Build<'_>,
     ) -> anyhow::Result<Landed> {
         let signer = crate::live::PrivySigner {
-            privy: self.privy,
+            privy: &self.privy,
             trader,
         };
         crate::landing::land(&crate::landing::Rpc::new(self.rpc.url()), &signer, build).await
     }
 
-    async fn final_status(&self, signature: &str) -> anyhow::Result<Option<String>> {
-        use crate::landing::{Confirmation, LandingRpc as _};
-        let sig: solana_transaction::Signature = signature.parse()?;
-        let s = crate::landing::Rpc::new(self.rpc.url())
-            .signature_status(&sig, true)
-            .await?;
-        Ok(s.and_then(|s| match (s.confirmation, s.err) {
-            (Confirmation::Processed, _) => None,
-            (_, Some(_)) => Some("failed".into()),
-            (Confirmation::Confirmed, None) => Some("confirmed".into()),
-            (Confirmation::Finalized, None) => Some("finalized".into()),
-        }))
+    async fn settled(&self, signature: &str, last_valid: u64) -> anyhow::Result<bool> {
+        use crate::landing::Settled;
+        let s = crate::landing::settle(
+            &crate::landing::Rpc::new(self.rpc.url()),
+            signature,
+            last_valid,
+        )
+        .await?;
+        Ok(matches!(s, Settled::Landed(_) | Settled::Expired))
     }
 }
 

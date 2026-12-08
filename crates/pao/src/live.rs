@@ -224,8 +224,15 @@ pub struct LiveSim {
     pub fill_usdc: f64,
 }
 
-/// Proof that [`Gate::send`] cleared a transaction. Only this module can make one.
-pub struct Ticket(());
+/// Proof that [`Gate::reserve`] cleared a transaction for one trader. Only this module can
+/// make one; landing takes it by value.
+pub struct Ticket(Pubkey);
+
+impl Ticket {
+    pub fn trader(&self) -> Pubkey {
+        self.0
+    }
+}
 
 /// Builds the unsigned transaction for a blockhash.
 pub type Build<'a> = &'a dyn Fn(Hash) -> VersionedTransaction;
@@ -245,9 +252,17 @@ pub trait Wire {
         trader: Pubkey,
         build: Build<'_>,
     ) -> anyhow::Result<Landed>;
-    /// `signature`'s final status (`confirmed`, `finalized` or `failed`), `None` if the chain
-    /// doesn't show one yet.
-    async fn final_status(&self, signature: &str) -> anyhow::Result<Option<String>>;
+    /// Whether a send that may still land is settled: on chain with a final status, or never
+    /// able to land (finalized height past `last_valid` and still no status). Errors are
+    /// "not settled".
+    async fn settled(&self, signature: &str, last_valid: u64) -> anyhow::Result<bool>;
+}
+
+/// A send landing couldn't settle.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Unresolved {
+    signature: String,
+    last_valid_block_height: u64,
 }
 
 /// The allowlist, the limits, the rate window and the sends in flight.
@@ -257,7 +272,7 @@ pub struct Gate {
     in_flight: BTreeSet<Pubkey>,
     /// Sends landing couldn't settle: they may still land, so the trader gets nothing else
     /// until the chain shows a final status (or the server restarts).
-    unresolved: BTreeMap<Pubkey, String>,
+    unresolved: BTreeMap<Pubkey, Unresolved>,
 }
 
 impl Gate {
@@ -274,33 +289,33 @@ impl Gate {
         &self.config
     }
 
-    /// The only way to send. Checks the allowlist and every limit on `check`, the rate limit
-    /// and that nothing else is in flight for the trader, records the send, then lands what
-    /// `build` makes. The rate window counts every call that gets as far as landing.
-    pub async fn send<W: Wire>(
+    /// The only way to get a [`Ticket`]. Checks the allowlist and every limit on `check`, the
+    /// rate limit, that nothing else is in flight for the trader and that no earlier send may
+    /// still land; then counts the send and holds the trader in flight until
+    /// [`Gate::settle`].
+    pub async fn reserve<W: Wire>(
         &mut self,
         wire: &W,
         check: &Check,
-        build: Build<'_>,
         now_ms: u64,
-    ) -> Result<anyhow::Result<Landed>, String> {
+    ) -> Result<Ticket, String> {
         check_limits(&self.config, check)?;
         let trader = check.trader;
         if self.in_flight.contains(&trader) {
             return Err("a send is already in flight for this trader".into());
         }
-        if let Some(sig) = self.unresolved.get(&trader) {
-            match wire.final_status(sig).await {
-                Ok(Some(_)) => {
-                    self.unresolved.remove(&trader);
-                }
-                _ => {
-                    return Err(format!(
-                        "an earlier send {sig} may still land; nothing else is sent for this \
-                         trader until it shows on chain"
-                    ));
-                }
+        if let Some(u) = self.unresolved.get(&trader) {
+            if !matches!(
+                wire.settled(&u.signature, u.last_valid_block_height).await,
+                Ok(true)
+            ) {
+                return Err(format!(
+                    "an earlier send {} may still land; nothing else is sent for this trader \
+                     until it shows on chain or its blockhash expires",
+                    u.signature
+                ));
             }
+            self.unresolved.remove(&trader);
         }
         let window = self.sent.entry(trader).or_default();
         while window
@@ -316,13 +331,40 @@ impl Gate {
         }
         window.push_back(now_ms);
         self.in_flight.insert(trader);
-        let landed = wire.land(Ticket(()), trader, build).await;
-        if let Err(e) = &landed
-            && let Some(LandError::Unknown { signature }) = e.downcast_ref::<LandError>()
+        Ok(Ticket(trader))
+    }
+
+    /// Releases `trader` after landing; a send that may still land keeps it blocked.
+    pub fn settle(&mut self, trader: Pubkey, landed: &anyhow::Result<Landed>) {
+        if let Err(e) = landed
+            && let Some(LandError::Unknown {
+                signature,
+                last_valid_block_height,
+            }) = e.downcast_ref::<LandError>()
         {
-            self.unresolved.insert(trader, signature.clone());
+            self.unresolved.insert(
+                trader,
+                Unresolved {
+                    signature: signature.clone(),
+                    last_valid_block_height: *last_valid_block_height,
+                },
+            );
         }
         self.in_flight.remove(&trader);
+    }
+
+    /// [`Gate::reserve`], landing and [`Gate::settle`] in one call, holding the gate.
+    pub async fn send<W: Wire>(
+        &mut self,
+        wire: &W,
+        check: &Check,
+        build: Build<'_>,
+        now_ms: u64,
+    ) -> Result<anyhow::Result<Landed>, String> {
+        let ticket = self.reserve(wire, check, now_ms).await?;
+        let trader = ticket.trader();
+        let landed = wire.land(ticket, trader, build).await;
+        self.settle(trader, &landed);
         Ok(landed)
     }
 }
@@ -523,9 +565,13 @@ fn now_ms() -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
-/// Builds and decodes `a`'s transaction, simulates it, checks every limit, then sends it
-/// through [`Gate::send`]. Refuses without sending at the first check that fails.
-pub async fn execute<W: Wire>(gate: &mut Gate, wire: &W, a: Attempt<'_>) -> Outcome {
+/// Builds and decodes `a`'s transaction, simulates it, checks every limit and reserves the
+/// send. `Err` is the refusal: nothing was sent.
+pub async fn prepare<W: Wire>(
+    gate: &mut Gate,
+    wire: &W,
+    a: &Attempt<'_>,
+) -> Result<Ticket, Outcome> {
     let (side, close_lots) = match a.tx {
         Tx::Close {
             side, base_lots, ..
@@ -535,22 +581,18 @@ pub async fn execute<W: Wire>(gate: &mut Gate, wire: &W, a: Attempt<'_>) -> Outc
         | Tx::PlaceTakeProfits { side, .. } => (*side, None),
     };
     let symbol = a.tx.symbol().to_string();
-    let build = |hash: Hash| live_transaction(&a.ixs, a.signer, hash);
-    let blockhash = match wire.latest_blockhash().await {
-        Ok(b) => b,
-        Err(e) => return Outcome::refused(format!("couldn't read a blockhash: {e:#}")),
-    };
-    let unsigned = crate::landing::wire(&build(blockhash));
-    let market_orders = match market_orders(&unsigned) {
-        Ok(m) => m,
-        Err(e) => return Outcome::refused(e),
-    };
-    let sim = match wire.simulate(&unsigned, a.trader, &symbol).await {
-        Ok(s) => s,
-        Err(e) => return Outcome::refused(format!("couldn't simulate: {e:#}")),
-    };
+    let blockhash = wire
+        .latest_blockhash()
+        .await
+        .map_err(|e| Outcome::refused(format!("couldn't read a blockhash: {e:#}")))?;
+    let unsigned = crate::landing::wire(&live_transaction(&a.ixs, a.signer, blockhash));
+    let market_orders = market_orders(&unsigned).map_err(Outcome::refused)?;
+    let sim = wire
+        .simulate(&unsigned, a.trader, &symbol)
+        .await
+        .map_err(|e| Outcome::refused(format!("couldn't simulate: {e:#}")))?;
     if let Some(e) = sim.error {
-        return Outcome::refused(format!("the simulation failed: {e}"));
+        return Err(Outcome::refused(format!("the simulation failed: {e}")));
     }
     let check = Check {
         trader: a.trader,
@@ -563,9 +605,38 @@ pub async fn execute<W: Wire>(gate: &mut Gate, wire: &W, a: Attempt<'_>) -> Outc
         notional_bound_usdc: a.notional_bound_usdc,
         simulated_fill_usdc: sim.fill_usdc,
     };
-    match gate.send(wire, &check, &build, now_ms()).await {
-        Err(e) => Outcome::refused(e),
-        Ok(Ok(l)) => {
+    gate.reserve(wire, &check, now_ms())
+        .await
+        .map_err(Outcome::refused)
+}
+
+/// Lands `ixs` for a reserved send; the caller settles the gate with the result.
+pub async fn land<W: Wire>(
+    wire: &W,
+    ticket: Ticket,
+    ixs: &[Instruction],
+    signer: Pubkey,
+) -> anyhow::Result<Landed> {
+    let trader = ticket.trader();
+    let build = |hash: Hash| live_transaction(ixs, signer, hash);
+    wire.land(ticket, trader, &build).await
+}
+
+/// [`prepare`], [`land`] and [`Gate::settle`] in one go.
+pub async fn execute<W: Wire>(gate: &mut Gate, wire: &W, a: Attempt<'_>) -> Outcome {
+    let ticket = match prepare(gate, wire, &a).await {
+        Ok(t) => t,
+        Err(o) => return o,
+    };
+    let landed = land(wire, ticket, &a.ixs, a.signer).await;
+    gate.settle(a.trader, &landed);
+    outcome(landed)
+}
+
+/// What a landing result means for the order.
+pub fn outcome(landed: anyhow::Result<Landed>) -> Outcome {
+    match landed {
+        Ok(l) => {
             let status = match l.status {
                 crate::landing::Status::Confirmed => "confirmed",
                 crate::landing::Status::Finalized => "finalized",
@@ -578,11 +649,11 @@ pub async fn execute<W: Wire>(gate: &mut Gate, wire: &W, a: Attempt<'_>) -> Outc
                 refused: None,
             }
         }
-        Ok(Err(e)) => {
+        Err(e) => {
             warn(&format!("landing failed: {e:#}"));
             // `Unknown`: sent, and it may still land. Anything else landed nothing.
             let (signature, status) = match e.downcast_ref::<LandError>() {
-                Some(LandError::Unknown { signature }) => (Some(signature.clone()), "sent"),
+                Some(LandError::Unknown { signature, .. }) => (Some(signature.clone()), "sent"),
                 _ => (None, "failed"),
             };
             Outcome {
