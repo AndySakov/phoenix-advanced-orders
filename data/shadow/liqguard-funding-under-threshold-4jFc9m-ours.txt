@@ -1,0 +1,6 @@
+builder: ours FcweyJuwZBfkPfvvwu7gGi2LzvebgJZKvCAKnDEWaUA8 (registered, 5 bps)
+funding guard: close 50% of the SOL position once it pays more than 1 bps/h for 0 min
+read slot 479074250: projected funding 0.169004 bps/h, the position pays 0.169004 bps/h, SOL base lots 83
+  no step
+read slot 479074266: projected funding 0.169033 bps/h, the position pays 0.169033 bps/h, SOL base lots 83
+  no step

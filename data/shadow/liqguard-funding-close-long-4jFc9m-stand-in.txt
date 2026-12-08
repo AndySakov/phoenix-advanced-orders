@@ -1,0 +1,9 @@
+builder: stand-in E32qxm1PAH47vF3adQZR387PcSLseEYvuE9nPEy59pfJ (someone else's, public key only)
+funding guard: close 50% of the SOL position once it pays more than 0.1 bps/h for 0 min
+read slot 479074243: projected funding 0.169004 bps/h, the position pays 0.169004 bps/h, SOL base lots 83
+  step: close 42 base lots of the Long (above the threshold for 0 s)
+  simulated: reduce-only IOC Ask 42 lots, limit 58.5783 (mark 59.1700), Flight-wrapped, builder E32qxm1PAH47vF3adQZR387PcSLseEYvuE9nPEy59pfJ, signer the position authority GQXd1bi9cQzBogjPxXGfc1PMWEDfEBmhwRCoTSDHeW1d: slot 479074247, units Some(223012), err none
+  fill: 42 base lots for 24.851400 USDC, Phoenix fee 0.008698 USDC, position after 41
+  builder fee 12421 quote lots from 4jFc9mvciEyVPYmtRMkvt9x935i7K75uj55GwngHvMAF to 8yg2JR7UxPgyjkLrT35pCAtvJ5HfwsBMVLUzbqdsAvoM
+simulated read after the close: SOL base lots 41
+  next step: Done { slot: 479074247 }
