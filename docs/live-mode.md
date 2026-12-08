@@ -113,11 +113,11 @@ A refusal is logged (`live: not sent: …` in the Fly logs) and shows on the tra
 | Notional cap (`RATCHET_LIVE_MAX_USDC`, default 15) | `notional cap: could fill X USDC, the cap is 15.00`, `notional cap: filled in simulation X USDC, the cap is 15.00` |
 | One send in flight per trader (any kind) | `a send is already in flight for this trader` |
 | 30 sends per trader in a rolling hour | `rate limit: 30 sends in the last hour` |
-| An earlier send that may still land | `an earlier send <signature> may still land; nothing else is sent for this trader until it shows on chain` |
+| An earlier send that may still land | `an earlier send <signature> may still land; nothing else is sent for this trader until it shows on chain or its blockhash expires` |
 
 How the notional bound is worked out: a close is lots × mark × 1.01. A stop or bracket is the whole position × its highest trigger × 1.02. Take-profit legs are the sum of the legs × 1.02. So the cap applies to stops too: on a 10 USD position, a bracket whose take-profit sits more than about 47% above the mark is refused (10 × 1.47 × 1.02 is just over 15).
 
-If landing fails after the gate passed, the transaction shows `Live: <error>`. The status is `failed` when nothing landed: the RPC refused it (`the RPC refused …`), or the blockhash expired twice (`blockhash expired twice without landing: …`). The status is `sent` when no status came back in time (`… has no status yet and may still land; not resending`). Then the trader gets nothing else until that signature shows on chain, or the server restarts. After a send, the runtime reads the position from chain rather than from the simulation.
+If landing fails after the gate passed, the transaction shows `Live: <error>`. The status is `failed` when nothing landed: the RPC refused it (`the RPC refused …`), or the blockhash expired twice (`blockhash expired twice without landing: …`). The status is `sent` when no status came back in time (`… has no status yet and may still land; not resending`). Then the trader gets nothing else until that signature shows on chain or its blockhash expires (or the server restarts). Landing runs off the runtime loop: while it runs, the order shows a `sending` step. After a send, the runtime reads the position from chain rather than from the simulation.
 
 ## What to watch
 
