@@ -186,6 +186,14 @@ pub async fn serve(config: Config) -> anyhow::Result<()> {
     let tape = tape_marks(&std::fs::read(TAPE)?)?;
     let app_key = crate::delegate::delegate_pubkey(std::path::Path::new("keys"))?;
     let state = AppState::new(tape, app_key);
+    // The first sample scan takes about 30 s on public RPC: start it now so it's cached by the
+    // time someone opens the read-only demo.
+    tokio::spawn(async {
+        if let Ok(metadata) = crate::account::exchange_metadata() {
+            let rpc = crate::rpc::SolanaRpc::from_env();
+            let _ = crate::account::sample_traders(&rpc, metadata, "SOL", 10).await;
+        }
+    });
     let app = router(state, &config.web_dir);
     let addr = SocketAddr::new(config.bind, config.port);
     let listener = tokio::net::TcpListener::bind(addr).await?;
@@ -236,16 +244,41 @@ async fn health(State(state): State<AppState>) -> Json<Health> {
     })
 }
 
-async fn wallet_traders(Path(owner): Path<String>) -> Result<Json<Vec<TraderView>>, ApiError> {
-    let owner = pubkey(&owner, "owner")?;
-    Ok(Json(vec![stub::trader(owner)]))
+/// A chain or Phoenix API read that failed upstream: 502 with the reason.
+fn upstream(e: anyhow::Error) -> ApiError {
+    ApiError(StatusCode::BAD_GATEWAY, format!("{e:#}"))
 }
 
-async fn trader(Path(trader): Path<String>) -> Result<Json<TraderView>, ApiError> {
+async fn wallet_traders(
+    State(state): State<AppState>,
+    Path(owner): Path<String>,
+) -> Result<Json<Vec<TraderView>>, ApiError> {
+    let owner = pubkey(&owner, "owner")?;
+    let metadata = crate::account::exchange_metadata().map_err(upstream)?;
+    let rpc = crate::rpc::SolanaRpc::from_env();
+    let views = crate::account::read_wallet(&rpc, metadata, owner, state.app_key.parse().ok())
+        .await
+        .map_err(upstream)?;
+    Ok(Json(views.into_iter().map(Into::into).collect()))
+}
+
+async fn trader(
+    State(state): State<AppState>,
+    Path(trader): Path<String>,
+) -> Result<Json<TraderView>, ApiError> {
     let trader = pubkey(&trader, "trader")?;
-    let mut t = stub::trader(stub::OWNER.parse().expect("valid"));
-    t.trader = trader.to_string();
-    Ok(Json(t))
+    let metadata = crate::account::exchange_metadata().map_err(upstream)?;
+    let rpc = crate::rpc::SolanaRpc::from_env();
+    crate::account::read_trader(&rpc, metadata, trader, state.app_key.parse().ok())
+        .await
+        .map_err(upstream)?
+        .map(|v| Json(v.into()))
+        .ok_or_else(|| {
+            ApiError(
+                StatusCode::NOT_FOUND,
+                format!("no Phoenix trader account at {trader}"),
+            )
+        })
 }
 
 #[derive(Deserialize)]
@@ -253,8 +286,17 @@ struct SymbolQuery {
     symbol: Option<String>,
 }
 
-async fn sample_traders(Query(q): Query<SymbolQuery>) -> Json<Vec<SampleTrader>> {
-    Json(stub::samples(q.symbol.as_deref().unwrap_or("SOL")))
+async fn sample_traders(Query(q): Query<SymbolQuery>) -> Result<Json<Vec<SampleTrader>>, ApiError> {
+    let symbol = q.symbol.as_deref().unwrap_or("SOL");
+    let metadata = crate::account::exchange_metadata().map_err(upstream)?;
+    if metadata.get_market(symbol).is_none() {
+        return Err(bad(format!("unknown market {symbol}")));
+    }
+    let rpc = crate::rpc::SolanaRpc::from_env();
+    let samples = crate::account::sample_traders(&rpc, metadata, symbol, 10)
+        .await
+        .map_err(upstream)?;
+    Ok(Json(samples.into_iter().map(Into::into).collect()))
 }
 
 async fn delegate(Json(req): Json<OwnerTrader>) -> Result<Json<Review>, ApiError> {

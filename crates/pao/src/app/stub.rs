@@ -4,16 +4,11 @@
 
 use std::time::Duration;
 
-use solana_pubkey::Pubkey;
-
 use super::types::*;
 use super::{AppState, Topic};
 use crate::mark::MarkTick;
 
 pub const ROUTES: &[&str] = &[
-    "wallet_traders",
-    "trader",
-    "sample_traders",
     "delegate",
     "revoke",
     "orders_runtime",
@@ -21,49 +16,6 @@ pub const ROUTES: &[&str] = &[
     "fees",
     "stream_marks",
 ];
-
-pub const OWNER: &str = "11111111111111111111111111111111";
-const SAMPLE: &str = "EqnDH7VgPmY4bbtgUkCirb4cy3DzfuX41W5r3dBdTurU";
-
-pub fn trader(owner: Pubkey) -> TraderView {
-    TraderView {
-        trader: SAMPLE.into(),
-        owner: owner.to_string(),
-        pda_index: 0,
-        subaccount: 0,
-        position_authority: owner.to_string(),
-        delegated_to_app: false,
-        swap_disabled: false,
-        collateral_usdc: Some(1_000.0),
-        positions: vec![PositionView {
-            symbol: "SOL".into(),
-            side: Side::Long,
-            base_lots: 1_000,
-            size: 10.0,
-            mark: Some(61.87),
-            entry_price: None,
-            unrealized_pnl_usdc: None,
-        }],
-        stops: vec![StopView {
-            symbol: "SOL".into(),
-            conditional_id: 0,
-            trigger_price: 58.0,
-            kind: "stop_loss".into(),
-        }],
-        stub: true,
-    }
-}
-
-pub fn samples(symbol: &str) -> Vec<SampleTrader> {
-    vec![SampleTrader {
-        trader: SAMPLE.into(),
-        symbol: symbol.to_ascii_uppercase(),
-        side: Side::Long,
-        size: 10.0,
-        has_stop: true,
-        stub: true,
-    }]
-}
 
 pub fn review(what: &str) -> Review {
     Review {

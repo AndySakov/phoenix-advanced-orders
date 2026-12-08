@@ -71,42 +71,6 @@ async fn health_says_shadow_mode_and_lists_stubs() {
 }
 
 #[tokio::test]
-async fn trader_view_has_the_contract_fields() {
-    let (status, body) = call(&app(), "GET", &format!("/api/trader/{TRADER}"), None).await;
-    assert_eq!(status, StatusCode::OK);
-    for k in [
-        "trader",
-        "owner",
-        "pda_index",
-        "subaccount",
-        "position_authority",
-        "delegated_to_app",
-        "swap_disabled",
-        "collateral_usdc",
-        "positions",
-        "stops",
-    ] {
-        assert!(body.get(k).is_some(), "missing {k}");
-    }
-    assert_eq!(body["trader"], TRADER);
-    let p = &body["positions"][0];
-    assert_eq!(p["side"], "long");
-    for k in [
-        "symbol",
-        "base_lots",
-        "size",
-        "mark",
-        "entry_price",
-        "unrealized_pnl_usdc",
-    ] {
-        assert!(p.get(k).is_some(), "position missing {k}");
-    }
-    for k in ["symbol", "conditional_id", "trigger_price", "kind"] {
-        assert!(body["stops"][0].get(k).is_some(), "stop missing {k}");
-    }
-}
-
-#[tokio::test]
 async fn a_bad_address_is_a_400_with_the_reason() {
     let (status, body) = call(&app(), "GET", "/api/trader/not-a-key", None).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);

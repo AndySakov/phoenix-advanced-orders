@@ -2,28 +2,25 @@
 
 ## [account]
 
-Until `/api/trader` and `/api/wallet/{owner}/traders` are served by `pao app`, check from the
-repo root (read-only, public RPC):
-
-- `cargo run --bin pao -- account trader 4jFc9mvciEyVPYmtRMkvt9x935i7K75uj55GwngHvMAF`:
-  a SOL long of 0.83, its live mark, entry about 59.84, unrealized PnL, and one
-  `stop_loss` at 35.44. `swap_disabled: true`.
-- `cargo run --bin pao -- account trader aABWRcogguMZm6HQWbhstYDbTehVj3iWtf58M9W2zrB`:
-  four positions (SOL, BTC, ZEC, ANT); on SOL a `take_profit` at 53 and a `stop_loss` at 63
-  in the same conditional order (`conditional_id` 1).
-- `cargo run --bin pao -- account wallet 88ouqzB3LZH5i7w7Gb9azqKh8dF5GVr31jLCe9mx9iUk`:
-  that owner's trader accounts, sorted by pda index then subaccount.
-- `cargo run --bin pao -- account samples SOL`: about 30 s the first time, then cached for
-  5 minutes: 10 delegated traders with a SOL position (trader, side, size), those with a
-  live native stop listed first (`has_stop: true`). `account samples NOPE` prints
+Live instance (after the wire-up merges), http://127.0.0.1:8400:
+- http://127.0.0.1:8400/api/trader/4jFc9mvciEyVPYmtRMkvt9x935i7K75uj55GwngHvMAF : a SOL
+  long, `base_lots` 83, `size` 0.83, live `mark`, `entry_price` 59.84, a PnL, one `stop_loss`
+  at 35.44, `swap_disabled: true`. No `"stub"` field.
+- http://127.0.0.1:8400/api/trader/aABWRcogguMZm6HQWbhstYDbTehVj3iWtf58M9W2zrB : SOL, BTC,
+  ZEC and ANT positions; on SOL a `take_profit` at 53 and a `stop_loss` at 63 (both
+  `conditional_id` 1).
+- http://127.0.0.1:8400/api/wallet/88ouqzB3LZH5i7w7Gb9azqKh8dF5GVr31jLCe9mx9iUk/traders :
+  about 6 s, 7 trader accounts sorted by subaccount, the first with 4 positions.
+- http://127.0.0.1:8400/api/sample-traders?symbol=SOL : 10 delegated SOL traders, those with
+  `has_stop: true` first. Warmed at startup (about 30 s), then cached 5 minutes.
+- http://127.0.0.1:8400/api/health : `stubs` no longer lists `trader`, `wallet_traders` or
+  `sample_traders`.
+- Failure cases: `/api/trader/11111111111111111111111111111111` is a 404
+  `no Phoenix trader account at 1111…`; `/api/sample-traders?symbol=NOPE` is a 400
   `unknown market NOPE`.
-- Failure case: `cargo run --bin pao -- account trader 11111111111111111111111111111111`
-  prints `no Phoenix trader account at 1111…`.
 
-Positions held when these were written (8 Dec 2026, about 20:00 EAT) can change; the
-fixtures in `data/accounts/trader-*.b64` keep that snapshot for the tests.
-
-The live instance runs origin/main at http://127.0.0.1:8400.
+CLI, read-only, from the repo root: `cargo run --bin pao -- account trader|wallet|samples …`.
+Positions on these public accounts can change; the fixtures keep the 8 Dec snapshot.
 
 ## app-server
 - http://127.0.0.1:8400/api/health: `mode: "shadow"`, the builder, `builder_onboarded: false`,

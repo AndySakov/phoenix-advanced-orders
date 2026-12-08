@@ -31,3 +31,12 @@ Owner: `pao::account` (`crates/pao/src/account.rs`).
   contract lists it as a number; the UI should show "no mark").
 - Positions on markets missing from `data/exchange/exchange.json` are listed by asset id in
   `unknown_assets` rather than shown with invented sizes.
+
+## Wired into `pao app`
+- `/api/trader/{trader}`, `/api/wallet/{owner}/traders`, `/api/sample-traders` call
+  `pao::account`; conversions to `app::types` live in `account.rs` so the app module only
+  changes handler bodies. 404 for no trader account, 400 for an unknown market, 502 with the
+  reason when RPC or Phoenix's API fails.
+- `serve()` starts the SOL sample scan at startup.
+- Measured on public RPC: trader about 1 s, wallet about 6 s (`getProgramAccounts` by
+  authority), samples 27 s cold, 0.03 s cached.
