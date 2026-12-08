@@ -173,10 +173,32 @@ pub fn summarise(run: &str, text: &str) -> RunSummary {
             s.count(last.as_ref(), 1);
         }
         s.count(last.as_ref(), folded_retries(line));
-        s.fills += fills(line);
-        s.builder_fee_quote_lots += builder_fee_quote_lots(line);
+        // A failed simulation reverts its fills: count only what an ok one shows.
+        if last == Some(Sim::Ok) {
+            s.fills += fills(line);
+            s.builder_fee_quote_lots += builder_fee_quote_lots(line);
+        }
     }
+    s.failures = s
+        .failures
+        .into_iter()
+        .map(|f| phoenix_name(text, &f).unwrap_or(f))
+        .collect();
     s
+}
+
+/// `Custom N` named from Phoenix's error catalog, when the run's logs show Phoenix's program
+/// failing first with that code.
+fn phoenix_name(text: &str, failure: &str) -> Option<String> {
+    let code: u32 = failure.strip_prefix("Custom ")?.parse().ok()?;
+    let first = text
+        .lines()
+        .find(|l| l.contains(&format!("failed: custom program error: {code:#x}")))?;
+    if !first.contains(&crate::register::PHOENIX.to_string()) {
+        return None;
+    }
+    phoenix_rise::ix::diagnostics::decode_program_error(&crate::register::PHOENIX, code)
+        .map(|e| e.name.to_string())
 }
 
 impl RunSummary {
@@ -220,7 +242,7 @@ pub fn table(runs: &[RunSummary]) -> String {
         let fee = if r.builder_fee_quote_lots == 0 {
             "".to_string()
         } else {
-            format!("{:.6}", r.builder_fee_quote_lots as f64 / 1e6)
+            format!("{:.4}", r.builder_fee_quote_lots as f64 / 1e6)
         };
         let failures: Vec<&str> = r.failures.iter().map(String::as_str).collect();
         out.push_str(&format!(
@@ -335,6 +357,36 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_simulation_s_fills_are_not_counted() {
+        let text = "\
+== real position authority, unwrapped: 636 bytes, slot 1, units Some(1), err none
+  trade by X: Ask 1529 base lots for 945992300 quote lots, fee 331098 quote lots, position after 0
+== real position authority, flight: 876 bytes, slot 2, units Some(2), err {\"InstructionError\":[1,{\"Custom\":16385}]}
+  Program EtrnLzgbS7nMMy5fbD42kXiUzGg8XQzJ972Xtk1cjWih failed: custom program error: 0x4001
+  trade by X: Ask 1529 base lots for 945992300 quote lots, fee 331098 quote lots, position after 0
+  builder fee 472830 quote lots from X to Y
+";
+        let s = summarise("r", text);
+        assert_eq!((s.sims_ok, s.sims_failed), (1, 1));
+        assert_eq!(s.fills, 1);
+        assert_eq!(s.builder_fee_quote_lots, 0);
+        assert_eq!(
+            s.failures.iter().collect::<Vec<_>>(),
+            ["TraderCapabilityDenied"]
+        );
+    }
+
+    #[test]
+    fn a_custom_code_another_program_raised_stays_a_number() {
+        let text = "\
+   slot 1, units Some(1), err {\"InstructionError\":[2,{\"Custom\":1}]}
+   Program 11111111111111111111111111111111 failed: custom program error: 0x1
+";
+        let s = summarise("r", text);
+        assert_eq!(s.failures.iter().collect::<Vec<_>>(), ["Custom 1"]);
+    }
+
+    #[test]
     fn the_saved_demo_runs_match_their_own_summary_lines() {
         let dir = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/shadow"));
         let runs = read_dir(dir).unwrap();
@@ -356,6 +408,10 @@ mod tests {
 
         assert_eq!(get("register-page-check-already-builder").builder, "none");
         assert_eq!(get("close-long-M5dSGm").builder, "placeholder");
+
+        let ours_close = get("close-long-78uctj-ours");
+        assert_eq!(ours_close.fills, 1, "only the unwrapped close filled");
+        assert!(ours_close.failures.contains("TraderCapabilityDenied"));
 
         let denied = get("withdraw-denied-78uctj");
         assert_eq!((denied.sims_ok, denied.sims_failed), (1, 2));
