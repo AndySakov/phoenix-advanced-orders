@@ -46,3 +46,4 @@
   `ratchet_bracket`.
 - 19:55 EAT: `shadow bracket` with a keeper rehearsal; three saved runs.
 - 20:00 EAT: `shadow time-exit`; four saved runs.
+- 20:15 EAT: bracket replay test over `sol-btc-600s.det`: a 0.80% trail stops out at 56.36 before a 57.00 take-profit; a 2% trail rides to 57.00.
