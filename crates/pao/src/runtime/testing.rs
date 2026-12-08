@@ -65,6 +65,12 @@ impl Shadow for Fake {
     async fn simulate(&self, _: &TraderInfo, tx: &Tx) -> SimResult {
         self.sims.borrow_mut().push(tx.clone());
         match tx {
+            Tx::PlaceBracket { stop, .. } => SimResult {
+                ok: true,
+                units: Some(52_860),
+                stop_after: Some(*stop),
+                ..SimResult::default()
+            },
             Tx::PlaceStop { trigger, .. } => SimResult {
                 ok: true,
                 units: Some(52_235),

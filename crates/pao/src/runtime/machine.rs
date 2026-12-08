@@ -18,6 +18,9 @@ pub(crate) struct Ctx<'a> {
     pub metadata: &'a PhoenixMetadata,
     pub marks: &'a BTreeMap<String, u64>,
     pub positions: &'a BTreeMap<String, i64>,
+    /// When the mark being handled arrived (Unix milliseconds): the wall clock live, the
+    /// recorded arrival time in a replay.
+    pub now_ms: u64,
 }
 
 impl Ctx<'_> {
@@ -192,10 +195,22 @@ pub(crate) fn build(
         OrderSpec::ScaleOut { levels } => {
             super::scale_out::build(levels, symbol, metadata, lots, order_id)
         }
-        OrderSpec::Bracket { .. }
-        | OrderSpec::TimeExit { .. }
-        | OrderSpec::LiquidationBuffer { .. }
-        | OrderSpec::FundingGuard { .. } => {
+        OrderSpec::Bracket {
+            trail_bps,
+            take_profit_price,
+        } => super::orders::bracket(
+            symbol,
+            side,
+            *trail_bps,
+            *take_profit_price,
+            trader,
+            metadata,
+        ),
+        OrderSpec::TimeExit {
+            at_unix_ms,
+            close_pct,
+        } => super::orders::time_exit(symbol, side, *at_unix_ms, *close_pct, order_id),
+        OrderSpec::LiquidationBuffer { .. } | OrderSpec::FundingGuard { .. } => {
             Err(format!("{} orders aren't in the runtime yet", spec.kind()))
         }
         OrderSpec::DrawdownGuard { .. } => unreachable!("built before the position check"),
@@ -572,6 +587,7 @@ impl Machine for CrossMachine {
                 }
                 out
             }
+            Tx::PlaceBracket { .. } => Vec::new(),
             Tx::PlaceStop { .. } => {
                 if sim.ok {
                     match self.cross.stop_placed(&self.id, self.read_slot, true) {
