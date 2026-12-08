@@ -131,10 +131,10 @@ async fn the_demo_tape_runs_the_trail_the_cross_and_the_backstop_in_order() {
     );
 }
 
-/// With our builder, whose trader account Phoenix hasn't onboarded, every close fails
-/// (`TraderCapabilityDenied`). The saved run over the same tape
-/// (`data/shadow/demo-replay-4jFc9m-ours.txt`) simulated 78 transactions: the ratchet, three
-/// cross closes and 74 backstop retries, one every 20 slots to the end of the tape.
+/// When every close fails. The saved run over the same tape
+/// (`data/shadow/demo-replay-4jFc9m-ours.txt`, from before Phoenix onboarded our builder, when
+/// closes failed `TraderCapabilityDenied`) simulated 78 transactions: the ratchet, three cross
+/// closes and 74 backstop retries, one every 20 slots to the end of the tape.
 #[tokio::test]
 async fn when_closes_fail_the_cross_gives_up_after_three_and_the_backstop_keeps_retrying() {
     let (events, sims) = run_demo_world(Fake::new(false)).await;
@@ -213,10 +213,29 @@ fn events_serialize_to_the_contract_shapes() {
             units: None,
             error: Some("e".into()),
             fill: None,
-            stop_after: None
+            stop_after: None,
+            live: Default::default(),
         })
         .unwrap(),
         r#"{"type":"sim","order_id":"o","ok":false,"units":null,"error":"e","fill":null,"stop_after":null}"#
+    );
+    assert_eq!(
+        serde_json::to_string(&Event::Sim {
+            order_id: "o".into(),
+            ok: true,
+            units: Some(5),
+            error: None,
+            fill: None,
+            stop_after: None,
+            live: LiveView {
+                live: Some(true),
+                signature: Some("sig".into()),
+                status: Some("confirmed".into()),
+                refused: None,
+            },
+        })
+        .unwrap(),
+        r#"{"type":"sim","order_id":"o","ok":true,"units":5,"error":null,"fill":null,"stop_after":null,"live":true,"signature":"sig","status":"confirmed"}"#
     );
 }
 
@@ -932,6 +951,212 @@ async fn a_time_exit_closes_its_share_once_at_its_time() {
             client_order_id: 0x3a2f_e802_871c_e3c1_0ed8_0266_1bd7_da44,
         }]
     );
+}
+
+/// A time exit closing half of `fake`'s 482-lot SOL long; the position the runtime holds after.
+async fn position_after_a_half_close(fake: Fake) -> Option<i64> {
+    let (tx, _rx) = broadcast::channel(1 << 16);
+    let mut world = World::new(
+        Rc::new(fake),
+        metadata(),
+        Publisher {
+            tx,
+            session: None,
+            views: None,
+        },
+        "o",
+    );
+    let exit = OrderSpec::TimeExit {
+        at_unix_ms: TAPE_START_MS + 60_000,
+        close_pct: 50.0,
+    };
+    world
+        .add(
+            NewOrder {
+                trader: DEMO_TRADER.into(),
+                symbol: "SOL".into(),
+                spec: exit,
+            },
+            0,
+        )
+        .await
+        .unwrap();
+    for (arrived, tick) in tape() {
+        world.on_tick(&tick, arrived).await;
+    }
+    world.position(&DEMO_TRADER.parse().unwrap(), "SOL")
+}
+
+#[tokio::test]
+async fn a_live_close_that_lands_takes_the_position_from_chain_not_the_simulated_fill() {
+    // Shadow: the simulated fill of 241 moves the tracked position.
+    assert_eq!(
+        position_after_a_half_close(Fake::new(true)).await,
+        Some(241)
+    );
+    // Live: the simulation said 241 would fill; the chain shows 200 left after the send.
+    let live = Fake {
+        chain_after: Some(200),
+        ..Fake::new(true)
+    };
+    assert_eq!(position_after_a_half_close(live).await, Some(200));
+}
+
+/// A live send that is still landing doesn't hold up the runtime: every later tick is
+/// handled, the trader's other transactions are skipped while it lands, and when the result
+/// arrives the order carries on from the chain's position.
+#[tokio::test]
+async fn a_live_send_lands_off_the_tick_loop_and_its_result_comes_back_as_events() {
+    let (tx, mut rx) = broadcast::channel(1 << 16);
+    let fake = Rc::new(Fake {
+        sending: true,
+        ..Fake::new(true)
+    });
+    let mut world = World::new(
+        fake.clone(),
+        metadata(),
+        Publisher {
+            tx,
+            session: None,
+            views: None,
+        },
+        "o",
+    );
+    for spec in [
+        OrderSpec::TimeExit {
+            at_unix_ms: TAPE_START_MS + 60_000,
+            close_pct: 50.0,
+        },
+        OrderSpec::TimeExit {
+            at_unix_ms: TAPE_START_MS + 120_000,
+            close_pct: 100.0,
+        },
+    ] {
+        world
+            .add(
+                NewOrder {
+                    trader: DEMO_TRADER.into(),
+                    symbol: "SOL".into(),
+                    spec,
+                },
+                0,
+            )
+            .await
+            .unwrap();
+    }
+    let tape = tape();
+    let ticks = tape.len();
+    for (arrived, tick) in &tape {
+        world.on_tick(tick, *arrived).await;
+    }
+    let mut events = Vec::new();
+    while let Ok(p) = rx.try_recv() {
+        events.push(p);
+    }
+    let lines = render(&events);
+    // Ticks kept being handled while the first close was landing: marks right to the end of
+    // the tape come after the `sending` step, and the second order's close was skipped.
+    let sending = events
+        .iter()
+        .position(|p| matches!(&p.event, Event::Step { step, .. } if step == "sending"))
+        .expect("a sending step");
+    let marks_after = events[sending..]
+        .iter()
+        .filter(|p| matches!(p.event, Event::Mark { .. }))
+        .count();
+    assert!(marks_after > 1_000, "{marks_after} of {ticks}");
+    assert!(
+        lines.contains(
+            &"o1 step sending @478300881: sent for real; waiting for confirmation".to_string()
+        ),
+        "{lines:#?}"
+    );
+    assert!(
+        lines.iter().any(|l| l.starts_with("o2 step skipped")
+            && l.ends_with("a live send for this trader is still landing")),
+        "{lines:#?}"
+    );
+    assert_eq!(fake.sims.borrow().len(), 1, "one send, nothing else");
+    assert!(!lines.iter().any(|l| l.starts_with("o1 sim")));
+
+    // The landing finishes: the chain now shows 241 lots, and o1 completes.
+    fake.info.borrow_mut().positions.insert("SOL".into(), 241);
+    world
+        .on_landed(Landing {
+            trader: DEMO_TRADER.parse().unwrap(),
+            sim: SimResult {
+                ok: true,
+                units: Some(60_000),
+                fill: Some(FillLots {
+                    base_lots: 241,
+                    quote_lots: 241 * 6185 * 100,
+                    phoenix_fee: 0,
+                    builder_fee: 0,
+                }),
+                live: Some(crate::live::Outcome {
+                    signature: Some("5ig".into()),
+                    status: Some("confirmed".into()),
+                    refused: None,
+                    error: None,
+                }),
+                ..SimResult::default()
+            },
+        })
+        .await;
+    // The order finishes at its next mark.
+    let (arrived, last) = tape.last().unwrap().clone();
+    let next = MarkTick {
+        slot: last.slot + 1,
+        ..last
+    };
+    world.on_tick(&next, arrived + 400).await;
+    let mut after = Vec::new();
+    while let Ok(p) = rx.try_recv() {
+        after.push(p);
+    }
+    let after = render(&after);
+    assert!(
+        after
+            .iter()
+            .any(|l| l == "o1 sim ok=true fill=Some(241) stop_after=None error=None"),
+        "{after:#?}"
+    );
+    assert!(
+        after.iter().any(|l| l == "o1 order Done: done: closed 50%"),
+        "{after:#?}"
+    );
+    assert_eq!(
+        world.position(&DEMO_TRADER.parse().unwrap(), "SOL"),
+        Some(241)
+    );
+}
+
+#[tokio::test]
+async fn a_demo_session_only_simulates_even_on_a_live_trader() {
+    let fake = Fake {
+        sending: true,
+        ..Fake::new(true)
+    };
+    let shadow = Rc::new(fake);
+    let (tx, _rx) = broadcast::channel(1 << 16);
+    let mut world = World::new(
+        shadow.clone(),
+        metadata(),
+        Publisher {
+            tx,
+            session: Some("demo-1".into()),
+            views: None,
+        },
+        "o",
+    );
+    for order in demo_orders(DEMO_TRADER, 46_100.0) {
+        world.add(order, 0).await.unwrap();
+    }
+    for (arrived, tick) in tape() {
+        world.on_tick(&tick, arrived).await;
+    }
+    assert!(!shadow.sims.borrow().is_empty());
+    assert_eq!(*shadow.executes.borrow(), 0);
 }
 
 #[tokio::test]

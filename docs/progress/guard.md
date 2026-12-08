@@ -23,8 +23,8 @@ a fresh read.
     BTC from the recording; ETH, ZEC, JTO pinned at their live marks), limit 40 USDC, trips
     at slot 478301830 (-41.94). Five closes each fill to 0, then done.
   - `data/shadow/guard-entry-long-jEvUqW-ours.txt`: same with our builder. Every close fails
-    with `TraderCapabilityDenied` (builder not onboarded), and the guard retries it after
-    each settle, one at a time.
+    with `TraderCapabilityDenied` (the builder wasn't onboarded yet), and the guard retries it after
+    each settle, one at a time. Since then our builder was onboarded on 8 Dec (a deposit), and closes through it now pay the builder fee.
 
 - The PnL formula and the account fields match Phoenix's API to the quote lot:
   `/v1/view/trader/jEvUqW…` on 2026-12-08 gave unrealizedPnl -13,870,542,500 quote lots for

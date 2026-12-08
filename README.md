@@ -130,13 +130,13 @@ wallet, at 5 bps.
   builder's trader account is at pda 0.
 - Flight wrapping uses it by default, and placing or ratcheting a stop through it works.
 
-**It can't collect fees yet.**
+**It collects fees since 2026-12-08.**
 - `register_trader` creates a trader account without Phoenix's `CAN_DEPOSIT` capability,
-  which only Phoenix's onboarding sets.
-- So a Flight fill that pays the builder fails in simulation with
-  `Trader(CapabilityDenied)`, at the fee deposit.
-- `shadow` and `pao demo` say so next to the builder. Until Phoenix onboards the account,
-  runs that show the fee pass `--stand-in-builder`. Details are in `PROGRESS.md`.
+  which only Phoenix's onboarding sets. Until then a Flight fill that paid the builder failed
+  in simulation with `Trader(CapabilityDenied)`, at the fee deposit.
+- Phoenix onboarded our builder on 2026-12-08 (a deposit): `pao fees` reads `CAN_DEPOSIT true`, and a
+  close through our builder fills and pays the builder fee in simulation. Details are in
+  `PROGRESS.md`.
 
 ## Signing: production design and the demo key
 
@@ -242,8 +242,8 @@ shadow time-exit <trader_account> <SYMBOL> <now|UNIX_MS> [close_pct]
   that a second clock read doesn't fire it again.
 
 Flight transactions name our builder by default. Add `--stand-in-builder` to any shadow
-command to name someone else's onboarded builder's public key instead: until Phoenix
-onboards ours, that is the way to see a fill pay the builder fee.
+command to name someone else's onboarded builder's public key instead. Before Phoenix
+onboarded ours on 2026-12-08, that was the way to see a fill pay the builder fee.
 
 Examples (traders and positions change; saved outputs are in `data/shadow/`):
 
@@ -330,8 +330,8 @@ Each simulation runs against the account and book as they are now, so record mar
 before a demo: a replay of older marks prices its closes away from the book and shows "no
 fill". The shown position moves by the lots that filled.
 
-`--stand-in-builder` is there because our builder can't collect fees until Phoenix onboards
-its trader account. Two saved runs over `data/marks/sol-btc-fresh-600s.det` (recorded
+`--stand-in-builder` was there because our builder couldn't collect fees until Phoenix
+onboarded its trader account (done 2026-12-08). Two saved runs, from before that, over `data/marks/sol-btc-fresh-600s.det` (recorded
 2026-12-06) show the difference on the same 482-lot long:
 - `data/shadow/demo-replay-4jFc9m-stand-in.txt`: 3 transactions, 0 failed, 482 lots to 0,
   builder fees 0.1487 USDC.
@@ -445,8 +445,8 @@ Not verified:
 - The session exit firing on a real calendar transition: the next one is Friday
   2026-12-11 20:00 ET. Holiday overrides come from the endpoint, not from our own reading of
   the calendar file.
-- Our builder collecting a fee. Its trader account needs Phoenix's onboarding first
-  (`CAN_DEPOSIT`).
+- Our builder collecting a fee on chain. Phoenix onboarded our builder on 2026-12-08 (a deposit), and a close
+  through it pays the fee in simulation; no real fill has paid it yet.
 - Anything live beyond the builder registration, which Temi sent from his own wallet. We
   have sent nothing.
 

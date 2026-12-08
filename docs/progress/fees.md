@@ -25,6 +25,8 @@
 - 2026-12-08 19:55 EAT, `pao fees`: our builder `FcweyJ…` has `builder_state` owned by Flight with
   fee_bps 5, and trader account `27M9Ac…` exists with CAN_DEPOSIT false: not onboarded. The
   stand-in `E32qxm…` reads as onboarded (CAN_DEPOSIT true).
+- Later on 2026-12-08 Phoenix onboarded our builder (a deposit). `pao fees` on 2026-12-09 00:55 EAT:
+  trader account `27M9Ac…` CAN_DEPOSIT true, "onboarded: a fill can pay this builder".
 - The measured close's Phoenix fee (328,360 on 1,042,411,600, about 3.15 bps) is below SOL's
   listed taker fee of 3.5 bps. Trader accounts carry a `taker_fee_override_multiplier`, so the
   calculator says it uses the listed rate and that a trader with an override pays a different

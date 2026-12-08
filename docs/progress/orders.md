@@ -39,7 +39,8 @@
 - Verified in simulation (`shadow time-exit`, 2026-12-08, `data/shadow/time-exit-*.txt`):
   50% of an 83-lot SOL long closes 41 lots and the exit is done at 42; 100% of a 638-lot short
   closes to 0; a second clock read does not fire. With our builder the Flight-wrapped close
-  fails with `TraderCapabilityDenied` (not onboarded), as for every fee-paying close.
+  failed with `TraderCapabilityDenied` (not onboarded yet then), as for every fee-paying close.
+  Since then our builder was onboarded on 8 Dec (a deposit), and closes through it now pay the builder fee.
 
 ## In the runtime (`runtime/orders.rs`, [runtime] #31 is merged)
 - `BracketMachine`: arms at the first mark over the trader's live stop, places

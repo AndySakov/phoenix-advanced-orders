@@ -6,9 +6,9 @@ Until the runtime is wired into `pao app` (PR #46), from a checkout:
 2. First line: a `step` with `"step":"source"` saying the tape is rebased onto today's marks,
    with each market's factor. Then two `order` events (armed), a `step` "trailing stop armed
    at mark 59.xx → native stop …" and a `sim` with `"ok":true` and `stop_after`.
-3. Failure case: the cross order's closes fail `TraderCapabilityDenied` with the plain-language
-   reason (our builder isn't onboarded); the cross ends `"state":"error"` after 3 tries, and
-   the trailing order's backstop stops after 3 closes with `"state":"error"`.
+3. The cross order's closes fill in simulation: our builder was onboarded on 2026-12-08. (Before
+   that they failed `TraderCapabilityDenied` and both orders ended `"state":"error"` after 3
+   tries.)
 
 ## Wired into the app (PR #46)
 1. Demo: `curl -s -XPOST -H 'content-type: application/json' -d '{"speed":32}' http://127.0.0.1:8400/api/demo`,
@@ -30,7 +30,7 @@ Until the runtime is wired into `pao app` (PR #46), from a checkout:
 3. Failure case: an order for a market the trader has no position in still returns 422 "…has no X position".
 ## Live backstops stop retrying
 1. Arm a tight live trailing order: POST `{"trader":"4jFc9mvciEyVPYmtRMkvt9x935i7K75uj55GwngHvMAF","symbol":"SOL","kind":"trailing","params":{"trail_bps":10}}` to `/api/orders` and watch `/api/stream?trader=4jFc9m…`.
-2. When SOL moves 0.1% against it, the stream shows `crossed`, then a `backstop` step and a failed `sim` (TraderCapabilityDenied) every ~8 s.
-3. After the 10th failed close the order goes `error`: "the backstop closed 10 times, 20 slots apart, …: the engine stops retrying". `GET /api/orders?trader=4jFc9m…` shows it `error`. Before this change it retried until restart.
+2. When SOL moves 0.1% against it, the stream shows `crossed`, then a `backstop` step and a `sim`. With our builder onboarded (2026-12-08) the close fills, so the backstop doesn't repeat.
+3. The retry limit applies when closes keep failing for another reason (no liquidity inside the limit): after the 10th failed close the order goes `error`: "the backstop closed 10 times, 20 slots apart, …: the engine stops retrying". That case is pinned by `runtime::tests::a_live_backstop_stops_after_ten_failed_closes`.
 ## Streams that fall behind
 Hard to trigger by hand (the channel holds 8192 events). Check: open `http://127.0.0.1:8400/api/stream?trader=4jFc9m…`, arm and cancel an order; the stream shows its `order` events as before. The lag case is pinned by `a_trader_stream_that_falls_behind_gets_its_orders_state_again`.

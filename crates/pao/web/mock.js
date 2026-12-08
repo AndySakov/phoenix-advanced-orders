@@ -94,7 +94,7 @@ export function createMock() {
   }
 
   const routes = [
-    ["GET", /^\/api\/health$/, () => ({ ok: true, mode: liveTraders.length ? "live" : "shadow", live_traders: liveTraders, app_key: APP_KEY, builder: BUILDER, builder_onboarded: false })],
+    ["GET", /^\/api\/health$/, () => ({ ok: true, mode: liveTraders.length ? "live" : "shadow", live_traders: liveTraders, app_key: APP_KEY, builder: BUILDER, builder_onboarded: true })],
     ["GET", /^\/api\/wallet\/([^/]+)\/traders$/, ([owner]) => {
       if (empty) return [];
       const addr = fakeAddress(`mine${owner}`);
@@ -170,7 +170,7 @@ export function createMock() {
       return { session_id: sid, trader: t.trader };
     }],
     ["GET", /^\/api\/fees$/, (_, __, q) => {
-      const out = { builder: BUILDER, onboarded: false, status: { registered: true, fee_bps: 5, can_deposit: false }, simulated_builder_fees_usdc: fees, fills };
+      const out = { builder: BUILDER, onboarded: true, status: { registered: true, fee_bps: 5, can_deposit: true }, simulated_builder_fees_usdc: fees, fills };
       const v = Number(q.get("volume"));
       if (v > 0) { const pf = v * 0.0004; out.estimate = { volume_usdc: v, phoenix_taker_fee_bps: 4, phoenix_fee_usdc: pf, builder_fee_bps: 5, builder_fee_usdc: (v - pf) * 0.0005 }; }
       return out;
@@ -183,9 +183,13 @@ export function createMock() {
     for (let i = 0; i < 88; i++) out += a[Math.floor(Math.random() * 58)];
     return out;
   }
-  // As the server reports a live send: one sim event, confirmed or (one in five here) failed on the network.
+  // As the server reports a live send: one sim event: confirmed, failed on the network, or sent but not confirmed yet.
   function sendLive(sim) {
     const signature = fakeSig();
+    if (Math.random() < 0.1) {
+      emit({ ...sim, ok: false, fill: null, stop_after: null, error: `Live: ${signature} has no status yet and may still land; not resending`, live: true, signature, status: "sent" });
+      return false;
+    }
     if (Math.random() < 0.2) {
       emit({ ...sim, ok: false, fill: null, stop_after: null, error: `Live: ${signature} landed and failed`, live: true, signature, status: "failed" });
       return false;
@@ -264,7 +268,7 @@ export function createMock() {
         return;
       }
       if (!sendLive(sim)) {
-        o.view.state = "error"; o.view.detail = "the close landed and failed";
+        o.view.state = "error"; o.view.detail = "the close didn't land";
         emit({ type: "order", order: orderView(o) });
         return;
       }

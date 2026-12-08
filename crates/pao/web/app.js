@@ -83,12 +83,14 @@ function liveOf(e) {
   const err = !why && e.ok === false ? String(e.error || "").replace(/^Live:\s*/, "") || null : null;
   return { sig: e.signature || null, status: why ? "refused" : e.status || null, why, err };
 }
-const SEND_STATUS = { confirmed: "Confirmed", finalized: "Final", failed: "Failed", refused: "Not sent" };
+const SEND_STATUS = { sent: "Sent, not confirmed yet", confirmed: "Confirmed", finalized: "Final", failed: "Failed", refused: "Not sent" };
 const REFUSED = [
   [/notional cap: could fill ([\d.]+) USDC, the cap is ([\d.]+)/, (m) => `It could have been worth ${m[1]} USDC, over the ${+m[2]} USDC limit for one live order.`],
   [/notional cap: .*?([\d.]+) USDC, the cap is ([\d.]+)/, (m) => `The test run filled ${m[1]} USDC, over the ${+m[2]} USDC limit for one live order.`],
   [/reduce-only/, () => "It could have opened or grown a position. Live orders may only shrink or close one."],
   [/(\w+) is not a live market \(only ([^)]+)\)/, (m) => `${m[1]} can't be traded live. Live mode trades ${m[2]} only.`],
+  [/an earlier send .* may still land/, () => "An earlier live send may still land. Ratchet sends nothing else on this account until it lands or expires."],
+  [/has no status yet and may still land/, () => "The network hasn't confirmed it yet. Ratchet won't send it again. Check Solscan."],
   [/already in flight/, () => "Another live order on this account was still going through. Ratchet sends one at a time."],
   [/rate limit: (\d+) sends/, (m) => `${m[1]} live sends in the last hour already. Ratchet waits before sending more.`],
   [/is not a live trader/, () => "Live mode is off for this account."],
@@ -716,7 +718,7 @@ function traderView(traderAddr, sessionId) {
       }
       const label = KIND_LABEL[o?.kind] || "Order";
       const live = liveOf(e);
-      if (live && !e.ok) { pushFeed({ kind: "orders", bad: true, live, text: `${label} ${e.order_id}`, symbol: sym }); return; }
+      if (live && !e.ok) { pushFeed({ kind: "orders", bad: live.status !== "sent", live, text: `${label} ${e.order_id}`, symbol: sym }); return; }
       const row = e.fill
         ? { kind: "fills", text: `${label} ${e.order_id} filled`, symbol: sym, size: lotsToSize(sym, e.fill.lots), price: e.fill.avg_price, fee: e.fill.phoenix_fee_usdc, bfee: e.fill.builder_fee_usdc }
         : e.ok ? { kind: "orders", text: e.stop_after != null ? `${label} ${e.order_id}: stop now ${fmt.price(e.stop_after)}` : `${label} ${e.order_id}: transaction succeeded`, symbol: sym, price: e.stop_after }

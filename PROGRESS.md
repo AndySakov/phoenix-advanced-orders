@@ -72,7 +72,7 @@ Other notes:
   ratcheted stops) pay as pending, T+1, and the builder authority must claim them.
 - ~~Not verified: that a freshly registered 1-position builder trader account receives a
   Flight fee.~~ Answered 2026-12-06: it doesn't until Phoenix onboards it (no `CAN_DEPOSIT`;
-  see "Our builder as the default").
+  see "Our builder as the default"). Phoenix onboarded our builder on 2026-12-08 (a deposit).
 
 ## Step 1: workspace, triggers, det, mark feed (done)
 
@@ -716,8 +716,9 @@ changed only in the builder's three accounts (authority, trader account, `builde
   builder, so a demo says why a close fails instead of showing a bare `0x4001`. A test
   pins both accounts' bytes (`data/accounts/`).
 
-BLOCKED: Temi: Phoenix has to onboard the builder trader account `27M9Ac…` (set
-`CAN_DEPOSIT`) before Flight can pay builder fees into it. Signing in to the app didn't do
+~~BLOCKED: Temi: Phoenix has to onboard the builder trader account `27M9Ac…` (set
+`CAN_DEPOSIT`) before Flight can pay builder fees into it.~~ Resolved: Phoenix onboarded our builder on 2026-12-08 (a deposit),
+which set `CAN_DEPOSIT`; closes through our builder now pay the fee. Signing in to the app didn't do
 it (below). Until then, demos that show the fee use `--stand-in-builder`.
 
 **App sign-in (Temi, 2026-12-06 23:19 EAT), checked read-only:** it did **not** grant

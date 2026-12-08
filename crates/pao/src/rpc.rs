@@ -1,5 +1,6 @@
 //! A minimal Solana JSON-RPC client over public RPC: read-only calls and `simulateTransaction`.
-//! There is deliberately no `sendTransaction`.
+//! [`SolanaRpc::call`] refuses `sendTransaction`: live mode sends through `landing`, only
+//! when [`crate::live::Gate::send`] allows it.
 
 use std::time::Duration;
 
@@ -44,5 +45,10 @@ impl SolanaRpc {
             tokio::time::sleep(Duration::from_millis(1500 * (attempt + 1))).await;
         }
         Err(last)
+    }
+
+    /// The RPC endpoint. It may carry an API key: never log it.
+    pub fn url(&self) -> &str {
+        &self.url
     }
 }

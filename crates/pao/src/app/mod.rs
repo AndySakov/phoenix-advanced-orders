@@ -75,6 +75,8 @@ pub struct AppState {
     taker_fees: Arc<BTreeMap<String, f64>>,
     /// Per-trader Privy wallets as delegate keys; `None`: the local key for every trader.
     privy: Option<Arc<crate::privy::Privy>>,
+    /// Live mode: whose transactions are sent for real. `None`: shadow mode for everyone.
+    live: Option<Arc<crate::live::LiveConfig>>,
 }
 
 /// Who may call: the `Host` values this server answers to (anything else is DNS
@@ -155,13 +157,30 @@ impl AppState {
             demos: limit::Slots::new(MAX_DEMOS_PER_CLIENT, MAX_DEMOS),
             streams: limit::Slots::new(MAX_STREAMS_PER_CLIENT, MAX_STREAMS),
             privy: None,
+            live: None,
         }
     }
 
     /// Delegate to each trader's own Privy wallet instead of the local key.
-    pub fn with_privy(mut self, privy: Option<crate::privy::Privy>) -> Self {
-        self.privy = privy.map(Arc::new);
+    pub fn with_privy(self, privy: Option<crate::privy::Privy>) -> Self {
+        self.with_shared_privy(privy.map(Arc::new))
+    }
+
+    pub fn with_shared_privy(mut self, privy: Option<Arc<crate::privy::Privy>>) -> Self {
+        self.privy = privy;
         self
+    }
+
+    /// Reports `live`'s traders as live. The runtime must have been built with the same.
+    pub fn with_live(mut self, live: Option<crate::live::LiveConfig>) -> Self {
+        self.live = live.map(Arc::new);
+        self
+    }
+
+    fn is_live(&self, trader: &str) -> bool {
+        self.live
+            .as_ref()
+            .is_some_and(|l| trader.parse::<Pubkey>().is_ok_and(|t| l.is_live(&t)))
     }
 
     /// The key `trader` delegates to: its Privy wallet if it has one (Privy on), else the
@@ -335,8 +354,21 @@ pub async fn run_cli(mut args: Vec<String>) -> anyhow::Result<()> {
 pub async fn serve(config: Config) -> anyhow::Result<()> {
     let app_key = crate::delegate::delegate_pubkey(std::path::Path::new("keys"))?;
     let access = Access::new(config.bind, config.port, &config.public_hosts);
-    let runtime = crate::runtime::Runtime::mainnet(crate::executor::our_builder())?;
-    let privy = crate::privy::Privy::from_env(std::path::Path::new("keys"))?;
+    let privy = crate::privy::Privy::from_env(std::path::Path::new("keys"))?.map(Arc::new);
+    let live = match (crate::live::LiveConfig::from_env()?, &privy) {
+        (Some(_), None) => {
+            println!(
+                "RATCHET_LIVE_TRADERS is set but Privy isn't (PRIVY_APP_ID, PRIVY_APP_SECRET): \
+                 nothing can sign, so every trader stays in shadow mode"
+            );
+            None
+        }
+        (live, _) => live,
+    };
+    let runtime = crate::runtime::Runtime::mainnet_live(
+        crate::executor::our_builder(),
+        live.clone().zip(privy.clone()),
+    )?;
     match &privy {
         Some(p) => println!(
             "Delegate keys: one Privy wallet per trader (app {})",
@@ -351,7 +383,8 @@ pub async fn serve(config: Config) -> anyhow::Result<()> {
             crate::rpc::SolanaRpc::from_env(),
             &std::fs::read("data/exchange/snapshot.json")?,
         )?
-        .with_privy(privy);
+        .with_shared_privy(privy)
+        .with_live(live.clone());
     // The first sample scan takes about 30 s on public RPC: start it now so it's cached by the
     // time someone opens the read-only demo.
     tokio::spawn(async {
@@ -363,11 +396,25 @@ pub async fn serve(config: Config) -> anyhow::Result<()> {
     let app = router(state, &config.web_dir);
     let addr = SocketAddr::new(config.bind, config.port);
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    println!("Ratchet, smart orders for Phoenix (shadow mode): http://{addr}");
+    println!("Ratchet, smart orders for Phoenix: http://{addr}");
     for h in &config.public_hosts {
         println!("  also answering as https://{h}");
     }
-    println!("Every transaction is simulated against mainnet; nothing is sent from here.");
+    match &live {
+        Some(l) => println!(
+            "LIVE MODE for {} (cap {:.2} USDC a fill, SOL and BTC only, reduce-only); every other \
+             trader is simulated only.",
+            l.traders
+                .iter()
+                .map(Pubkey::to_string)
+                .collect::<Vec<_>>()
+                .join(", "),
+            l.max_usdc
+        ),
+        None => {
+            println!("Every transaction is simulated against mainnet; nothing is sent from here.")
+        }
+    }
     axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
@@ -411,7 +458,11 @@ async fn no_ui() -> Html<&'static str> {
 async fn health(State(state): State<AppState>) -> Json<Health> {
     Json(Health {
         ok: true,
-        mode: "shadow",
+        mode: if state.live.is_some() {
+            "live"
+        } else {
+            "shadow"
+        },
         app_key: state.app_key.clone(),
         builder: crate::executor::our_builder().to_string(),
         builder_onboarded: state.builder.get().await.is_some_and(|s| s.onboarded),
@@ -421,6 +472,11 @@ async fn health(State(state): State<AppState>) -> Json<Health> {
         } else {
             "local"
         },
+        live_traders: state
+            .live
+            .iter()
+            .flat_map(|l| l.traders.iter().map(Pubkey::to_string))
+            .collect(),
     })
 }
 
@@ -449,7 +505,16 @@ async fn wallet_traders(
             v.delegated_to_app = state.app_key_for(v.trader).await == Some(v.position_authority);
         }
     }
-    Ok(Json(views.into_iter().map(Into::into).collect()))
+    Ok(Json(
+        views
+            .into_iter()
+            .map(|v| {
+                let mut v: TraderView = v.into();
+                v.live = state.is_live(&v.trader);
+                v
+            })
+            .collect(),
+    ))
 }
 
 async fn trader(
@@ -462,7 +527,11 @@ async fn trader(
     crate::account::read_trader(&rpc, metadata, trader, state.app_key_for(trader).await)
         .await
         .map_err(upstream)?
-        .map(|v| Json(v.into()))
+        .map(|v| {
+            let mut v: TraderView = v.into();
+            v.live = state.is_live(&v.trader);
+            Json(v)
+        })
         .ok_or_else(|| {
             ApiError(
                 StatusCode::NOT_FOUND,
@@ -593,6 +662,7 @@ async fn create_order(
     Json(mut req): Json<NewOrder>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     req.trader = pubkey(&req.trader, "trader")?.to_string();
+    let live_trader = state.is_live(&req.trader);
     validate(&req.spec).map_err(bad)?;
     req.symbol = req.symbol.trim().to_ascii_uppercase();
     if req.symbol.is_empty() {
@@ -630,7 +700,7 @@ async fn create_order(
     let mut inner = state.inner.lock().expect("unpoisoned");
     inner.placed_by.retain(|id, _| known.contains(id));
     inner.placed_by.insert(id.clone(), client.0.clone());
-    Ok(Json(json!({ "order_id": id })))
+    Ok(Json(json!({ "order_id": id, "live": live_trader })))
 }
 
 #[derive(Deserialize)]
