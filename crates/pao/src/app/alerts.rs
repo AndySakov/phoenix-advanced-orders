@@ -247,9 +247,14 @@ pub struct RegistrationView {
     pub telegram_chat_id: Option<String>,
     pub webhook: Delivery,
     pub telegram: Delivery,
+    /// The registration's secret, returned only by `POST /api/alerts`. Reading, changing,
+    /// removing or test-firing the registration needs it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
 }
 
 struct Registration {
+    token: String,
     webhook_url: Option<reqwest::Url>,
     telegram_chat_id: Option<String>,
     queue: mpsc::Sender<Alert>,
@@ -553,6 +558,33 @@ pub fn parse_webhook(raw: &str, allow_local: bool) -> Result<reqwest::Url, Strin
 struct TopicQuery {
     trader: Option<String>,
     session: Option<String>,
+    token: Option<String>,
+}
+
+fn new_token() -> Result<String, ApiError> {
+    use std::io::Read as _;
+    let mut b = [0u8; 24];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut b))
+        .map_err(|e| {
+            ApiError(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("no randomness: {e}"),
+            )
+        })?;
+    Ok(b.iter().map(|x| format!("{x:02x}")).collect())
+}
+
+fn token_matches(r: &Registration, given: Option<&str>) -> bool {
+    let (a, b) = (r.token.as_bytes(), given.unwrap_or("").as_bytes());
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+fn not_yours() -> ApiError {
+    ApiError(
+        StatusCode::FORBIDDEN,
+        "alerts here were set up from another browser: give its token".into(),
+    )
 }
 
 fn topic(trader: Option<&str>, session: Option<&str>) -> Result<Topic, ApiError> {
@@ -577,6 +609,7 @@ struct RegisterRequest {
     session: Option<String>,
     webhook_url: Option<String>,
     telegram_chat_id: Option<String>,
+    token: Option<String>,
 }
 
 async fn register(
@@ -609,6 +642,7 @@ async fn register(
             Some((alerts.policy.telegram_api.clone(), token.clone(), c.clone()))
         }
     };
+    let token = new_token()?;
     let (tx, rx) = mpsc::channel(QUEUE);
     let status: Arc<Mutex<(Delivery, Delivery)>> = Arc::default();
     let target = Target {
@@ -618,6 +652,11 @@ async fn register(
     };
     {
         let mut regs = alerts.regs.lock().expect("unpoisoned");
+        if let Some(r) = regs.get(&topic)
+            && !token_matches(r, req.token.as_deref())
+        {
+            return Err(not_yours());
+        }
         if !regs.contains_key(&topic) && regs.len() >= MAX_REGISTRATIONS {
             return Err(ApiError(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -627,6 +666,7 @@ async fn register(
         regs.insert(
             topic.clone(),
             Registration {
+                token: token.clone(),
                 webhook_url,
                 telegram_chat_id,
                 queue: tx,
@@ -637,7 +677,9 @@ async fn register(
     }
     tokio::spawn(worker(rx, target, status));
     let regs = alerts.regs.lock().expect("unpoisoned");
-    Ok(Json(view(&topic, &regs[&topic])))
+    let mut v = view(&topic, &regs[&topic]);
+    v.token = Some(token);
+    Ok(Json(v))
 }
 
 fn view(topic: &Topic, r: &Registration) -> RegistrationView {
@@ -653,6 +695,7 @@ fn view(topic: &Topic, r: &Registration) -> RegistrationView {
         telegram_chat_id: r.telegram_chat_id.clone(),
         webhook: s.0.clone(),
         telegram: s.1.clone(),
+        token: None,
     }
 }
 
@@ -662,7 +705,10 @@ async fn list(
 ) -> Result<Json<Option<RegistrationView>>, ApiError> {
     let topic = topic(q.trader.as_deref(), q.session.as_deref())?;
     let regs = alerts.regs.lock().expect("unpoisoned");
-    Ok(Json(regs.get(&topic).map(|r| view(&topic, r))))
+    match regs.get(&topic) {
+        Some(r) if !token_matches(r, q.token.as_deref()) => Err(not_yours()),
+        r => Ok(Json(r.map(|r| view(&topic, r)))),
+    }
 }
 
 async fn unregister(
@@ -670,12 +716,13 @@ async fn unregister(
     Query(q): Query<TopicQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let topic = topic(q.trader.as_deref(), q.session.as_deref())?;
-    let removed = alerts
-        .regs
-        .lock()
-        .expect("unpoisoned")
-        .remove(&topic)
-        .is_some();
+    let mut regs = alerts.regs.lock().expect("unpoisoned");
+    if let Some(r) = regs.get(&topic)
+        && !token_matches(r, q.token.as_deref())
+    {
+        return Err(not_yours());
+    }
+    let removed = regs.remove(&topic).is_some();
     Ok(Json(serde_json::json!({ "removed": removed })))
 }
 
@@ -690,9 +737,11 @@ struct TestResult {
 struct TestRequest {
     trader: Option<String>,
     session: Option<String>,
+    token: Option<String>,
 }
 
-/// Sends a test alert to the browser stream and, if registered, the webhook and Telegram now.
+/// Sends a test alert to the browser stream and, to the registration's holder, the webhook and
+/// Telegram now.
 async fn test_alert(
     State(alerts): State<Alerts>,
     Json(req): Json<TestRequest>,
@@ -707,7 +756,7 @@ async fn test_alert(
     let target = {
         let mut regs = alerts.regs.lock().expect("unpoisoned");
         match regs.get_mut(&topic) {
-            Some(r) => {
+            Some(r) if token_matches(r, req.token.as_deref()) => {
                 let now = now_ms();
                 if now.saturating_sub(r.last_test_ms) < TEST_GAP_MS {
                     return Err(ApiError(
@@ -731,7 +780,7 @@ async fn test_alert(
                     r.status.clone(),
                 ))
             }
-            None => None,
+            _ => None,
         }
     };
     let _ = alerts.out.send(alert.clone());

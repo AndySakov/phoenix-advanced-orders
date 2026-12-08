@@ -235,6 +235,8 @@ async fn order_events_reach_the_registered_webhook_in_order() {
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["webhook_url"], url);
+    let token = body["token"].as_str().unwrap().to_string();
+    assert_eq!(token.len(), 48);
 
     let live = |trader: &str, event| Published {
         trader: Some(trader.into()),
@@ -261,34 +263,49 @@ async fn order_events_reach_the_registered_webhook_in_order() {
     assert_eq!(got[1]["title"], "SOL trailing stop fired");
 
     tokio::time::sleep(Duration::from_millis(50)).await;
-    let (_, body) = call(&app, "GET", &format!("/api/alerts?trader={TRADER}"), None).await;
+    let mine = format!("/api/alerts?trader={TRADER}&token={token}");
+    let (_, body) = call(&app, "GET", &mine, None).await;
     assert_eq!(body["webhook"]["delivered"], 2);
     assert_eq!(body["webhook"]["failed"], 0);
+    assert_eq!(body.get("token"), None);
 
-    let (_, body) = call(
-        &app,
-        "DELETE",
-        &format!("/api/alerts?trader={TRADER}"),
-        None,
-    )
-    .await;
+    let (_, body) = call(&app, "DELETE", &mine, None).await;
     assert_eq!(body["removed"], true);
     let (_, body) = call(&app, "GET", &format!("/api/alerts?trader={TRADER}"), None).await;
     assert_eq!(body, Value::Null);
 }
 
 #[tokio::test]
-async fn test_alert_retries_server_errors_and_reports_the_outcome() {
-    let (url, got) = receiver(vec![500, 503]).await;
+async fn only_the_token_holder_can_read_change_remove_or_test_fire_a_webhook() {
+    let (url, got) = receiver(vec![]).await;
     let (events, _) = broadcast::channel::<Published>(64);
     let app: Router = router(events.subscribe(), local_policy());
-    call(
+    let (_, reg) = call(
         &app,
         "POST",
         "/api/alerts",
         Some(json!({ "trader": TRADER, "webhook_url": url })),
     )
     .await;
+    let forbidden = "alerts here were set up from another browser: give its token";
+    for (method, uri) in [
+        ("GET", format!("/api/alerts?trader={TRADER}")),
+        ("GET", format!("/api/alerts?trader={TRADER}&token=wrong")),
+        ("DELETE", format!("/api/alerts?trader={TRADER}")),
+    ] {
+        let (status, body) = call(&app, method, &uri, None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {uri}");
+        assert_eq!(body["error"], forbidden);
+    }
+    let (status, _) = call(
+        &app,
+        "POST",
+        "/api/alerts",
+        Some(json!({ "trader": TRADER, "webhook_url": "http://127.0.0.1:9/evil" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
     let (status, body) = call(
         &app,
         "POST",
@@ -296,6 +313,36 @@ async fn test_alert_retries_server_errors_and_reports_the_outcome() {
         Some(json!({ "trader": TRADER })),
     )
     .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["webhook"], Value::Null);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(got.lock().unwrap().len(), 0);
+
+    let (status, body) = call(
+        &app,
+        "POST",
+        "/api/alerts",
+        Some(json!({ "trader": TRADER, "webhook_url": url, "token": reg["token"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_ne!(body["token"], reg["token"]);
+}
+
+#[tokio::test]
+async fn test_alert_retries_server_errors_and_reports_the_outcome() {
+    let (url, got) = receiver(vec![500, 503]).await;
+    let (events, _) = broadcast::channel::<Published>(64);
+    let app: Router = router(events.subscribe(), local_policy());
+    let (_, reg) = call(
+        &app,
+        "POST",
+        "/api/alerts",
+        Some(json!({ "trader": TRADER, "webhook_url": url })),
+    )
+    .await;
+    let test = json!({ "trader": TRADER, "token": reg["token"] });
+    let (status, body) = call(&app, "POST", "/api/alerts/test", Some(test.clone())).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["alert"]["event"], "test");
     assert_eq!(body["webhook"]["ok"], true);
@@ -304,13 +351,7 @@ async fn test_alert_retries_server_errors_and_reports_the_outcome() {
     assert_eq!(body["telegram"], Value::Null);
     assert_eq!(got.lock().unwrap().len(), 3);
 
-    let (status, _) = call(
-        &app,
-        "POST",
-        "/api/alerts/test",
-        Some(json!({ "trader": TRADER })),
-    )
-    .await;
+    let (status, _) = call(&app, "POST", "/api/alerts/test", Some(test)).await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
 }
 
@@ -319,7 +360,7 @@ async fn a_client_error_is_not_retried() {
     let (url, got) = receiver(vec![404]).await;
     let (events, _) = broadcast::channel::<Published>(64);
     let app: Router = router(events.subscribe(), local_policy());
-    call(
+    let (_, reg) = call(
         &app,
         "POST",
         "/api/alerts",
@@ -330,7 +371,7 @@ async fn a_client_error_is_not_retried() {
         &app,
         "POST",
         "/api/alerts/test",
-        Some(json!({ "session": "s123" })),
+        Some(json!({ "session": "s123", "token": reg["token"] })),
     )
     .await;
     assert_eq!(body["webhook"]["ok"], false);
