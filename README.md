@@ -312,7 +312,7 @@ pao app [--port 8400] [--bind 127.0.0.1] [--web DIR] [--public-host NAME]...
 ```
 
 By default it answers only to `127.0.0.1:<port>` and `localhost:<port>`. Behind a
-Cloudflare Tunnel, pass the public name: `pao app --public-host app.ratchet.teminife.com`. Pages
+Cloudflare Tunnel, pass the public name: `pao app --public-host ratchet-app.teminife.com`. Pages
 on `https://ratchet.teminife.com`, `https://andysakov.github.io`, each public host and localhost
 may call it from a browser; a state-changing request from any other site is refused. Public
 clients (by `CF-Connecting-IP`) get 600 reads a minute and 60 changes, streams or chain

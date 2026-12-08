@@ -6,7 +6,7 @@ use tower::ServiceExt as _;
 use super::*;
 
 const TRADER: &str = "EqnDH7VgPmY4bbtgUkCirb4cy3DzfuX41W5r3dBdTurU";
-const PUBLIC: &str = "app.ratchet.teminife.com";
+const PUBLIC: &str = "ratchet-app.teminife.com";
 const APP_KEY: &str = "FcweyJuwZBfkPfvvwu7gGi2LzvebgJZKvCAKnDEWaUA8";
 
 fn tick(symbol: &str, slot: u64, price: f64) -> MarkTick {
@@ -273,16 +273,16 @@ async fn cors_allows_the_sites_and_localhost_only() {
     let a = Access::new([127, 0, 0, 1].into(), 8400, &[PUBLIC.into()]);
     assert!(a.origin_ok("https://andysakov.github.io"));
     assert!(a.origin_ok("https://ratchet.teminife.com"));
-    assert!(a.origin_ok("https://app.ratchet.teminife.com"));
+    assert!(a.origin_ok("https://ratchet-app.teminife.com"));
     assert!(a.origin_ok("http://127.0.0.1:8400"));
     assert!(a.origin_ok("http://localhost:5173"));
-    assert!(!a.origin_ok("http://app.ratchet.teminife.com"));
-    assert!(!a.origin_ok("https://evil.ratchet.teminife.com"));
+    assert!(!a.origin_ok("http://ratchet-app.teminife.com"));
+    assert!(!a.origin_ok("https://evil-ratchet-app.teminife.com"));
     assert!(!a.origin_ok("http://127.0.0.1.evil.com:80"));
     assert!(!a.origin_ok("https://evil.example"));
     let strict = Access::new([127, 0, 0, 1].into(), 8400, &[]);
     assert!(!strict.host_ok(PUBLIC));
-    assert!(!strict.origin_ok("https://app.ratchet.teminife.com"));
+    assert!(!strict.origin_ok("https://ratchet-app.teminife.com"));
     let res = app()
         .oneshot(
             Request::builder()
@@ -448,17 +448,17 @@ fn a_server_answers_to_loopback_names_its_own_address_and_public_hosts() {
             "127.0.0.1:8400",
             "localhost:8400",
             "192.168.1.5:8400",
-            "app.ratchet.teminife.com"
+            "ratchet-app.teminife.com"
         ]
     );
 }
 
 #[test]
 fn a_public_host_is_a_bare_name() {
-    assert_eq!(public_host(" App.Ratchet.Teminife.com ").unwrap(), PUBLIC);
+    assert_eq!(public_host(" Ratchet-App.Teminife.com ").unwrap(), PUBLIC);
     for bad in [
-        "https://app.ratchet.teminife.com",
-        "app.ratchet.teminife.com/",
+        "https://ratchet-app.teminife.com",
+        "ratchet-app.teminife.com/",
         "localhost",
         "a..b",
         "",

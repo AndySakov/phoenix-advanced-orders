@@ -132,7 +132,7 @@ pub fn public_host(s: &str) -> anyhow::Result<String> {
             && h.split('.').count() >= 2
             && h.split('.')
                 .all(|l| !l.is_empty() && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')),
-        "--public-host takes a bare name like app.ratchet.teminife.com, got {s:?}"
+        "--public-host takes a bare name like ratchet-app.teminife.com, got {s:?}"
     );
     Ok(h)
 }
