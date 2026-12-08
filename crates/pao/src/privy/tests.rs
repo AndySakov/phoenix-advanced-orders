@@ -334,24 +334,26 @@ fn config_debug_hides_the_secret() {
 }
 
 #[tokio::test]
-async fn a_changed_policy_moves_existing_wallets_onto_it() {
+async fn a_wallet_found_on_another_policy_is_moved_onto_ours() {
     let dir = tmp("repolicy");
     let (f, p) = fake_privy(&dir).await;
     let a = p.wallet_for(trader()).await.unwrap();
-    {
-        let mut s = p.store.lock().await;
-        s.policy = Some(serde_json::json!({"old": true}));
-    }
+    let mut other = policy_body();
+    other["name"] = serde_json::json!("an older policy");
+    let older = p.client().create_policy(&other).await.unwrap();
+    p.client().set_policy(&a.wallet_id, &older).await.unwrap();
+    p.store.lock().await.wallets.clear();
+
     let b = p.wallet_for(trader()).await.unwrap();
-    assert_eq!(a.address, b.address);
-    assert_ne!(a.policy_id, b.policy_id);
+    assert_eq!(b.wallet_id, a.wallet_id);
+    assert_eq!(b.policy_id, a.policy_id);
     assert_eq!(
         p.client()
             .get_wallet(&b.wallet_id)
             .await
             .unwrap()
             .policy_ids,
-        [b.policy_id]
+        [a.policy_id]
     );
     assert_eq!(f.wallet_count(), 1);
 }
@@ -368,5 +370,54 @@ async fn wallet_creation_stops_at_the_cap_but_known_traders_still_work() {
         .to_string();
     assert!(e.contains("quota"), "{e}");
     assert_eq!(p.wallet_for(trader()).await.unwrap().wallet_id, a.wallet_id);
+    assert_eq!(f.wallet_count(), 1);
+}
+
+/// The live bug: a second server (its own store, so its own policy id) asked Privy for the
+/// same trader's wallet with the same idempotency key and a new body, and Privy refused it.
+#[tokio::test]
+async fn a_second_server_with_its_own_store_reuses_the_traders_wallet() {
+    let f = fake::Fake::new("app-test", "secret-test");
+    let url = f.spawn().await.unwrap();
+    let config = Config::new("app-test".into(), "secret-test".into(), url);
+    let first = Privy::new(config.clone(), &tmp("server-a")).unwrap();
+    let a = first.wallet_for(trader()).await.unwrap();
+
+    let second = Privy::new(config, &tmp("server-b")).unwrap();
+    {
+        // Another server may hold a policy created from a different body.
+        let mut s = second.store.lock().await;
+        s.policy = Some(serde_json::json!({"older": true}));
+        s.policy_id = Some("fake-policy-elsewhere".into());
+    }
+    let b = second.wallet_for(trader()).await.unwrap();
+    assert_eq!(b.wallet_id, a.wallet_id);
+    assert_eq!(b.address, a.address);
+    assert_eq!(f.wallet_count(), 1);
+    assert_eq!(
+        second.wallet_for(trader()).await.unwrap().wallet_id,
+        a.wallet_id
+    );
+}
+
+#[tokio::test]
+async fn an_adopted_older_wallet_is_reused_instead_of_a_second_one() {
+    let f = fake::Fake::new("app-test", "secret-test");
+    let url = f.spawn().await.unwrap();
+    let config = Config::new("app-test".into(), "secret-test".into(), url);
+    let older = f.wallet_without_external_id();
+    let p = Privy::new(config.clone(), &tmp("adopt-a")).unwrap();
+    let w = p.adopt(trader(), &older).await.unwrap();
+    assert_eq!(
+        w.external_id.as_deref(),
+        Some(external_id(trader()).as_str())
+    );
+    // Adopting again is a no-op; adopting it for another trader is refused.
+    p.adopt(trader(), &older).await.unwrap();
+    assert!(p.adopt(Pubkey::new_unique(), &older).await.is_err());
+
+    let elsewhere = Privy::new(config, &tmp("adopt-b")).unwrap();
+    let v = elsewhere.wallet_for(trader()).await.unwrap();
+    assert_eq!(v.wallet_id, older);
     assert_eq!(f.wallet_count(), 1);
 }
