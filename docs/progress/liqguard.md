@@ -28,3 +28,7 @@
 
 ## Next
 - Wire both kinds into the runtime once #31 lands (they are accepted by `POST /api/orders` and shown in the UI).
+
+## Next
+- Wire both kinds into the runtime once #31 lands (they are accepted by `POST /api/orders` and shown in the UI).
+- Shadow runs against real traders, saved under data/shadow.
