@@ -304,12 +304,20 @@ pub enum Tx {
         mark: u64,
         client_order_id: u128,
     },
+    /// Native take-profit legs, one per (trigger ticks, base lots), in one transaction.
+    PlaceTakeProfits {
+        symbol: String,
+        side: PositionSide,
+        legs: Vec<(u64, u64)>,
+    },
 }
 
 impl Tx {
     pub fn symbol(&self) -> &str {
         match self {
-            Tx::PlaceStop { symbol, .. } | Tx::Close { symbol, .. } => symbol,
+            Tx::PlaceStop { symbol, .. }
+            | Tx::Close { symbol, .. }
+            | Tx::PlaceTakeProfits { symbol, .. } => symbol,
         }
     }
 }
