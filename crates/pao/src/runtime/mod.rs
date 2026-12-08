@@ -261,23 +261,41 @@ pub struct Subscription {
     rx: broadcast::Receiver<Published>,
     filter: Filter,
     ended: bool,
+    views: Views,
+    resync: std::collections::VecDeque<Event>,
 }
 
 impl Subscription {
-    /// The next matching event; `None` once the runtime is gone. A subscriber that falls
-    /// behind skips what it missed.
+    /// The next matching event; `None` once the runtime is gone. A trader subscriber that
+    /// falls behind gets an `order` event with the current state of each of the trader's
+    /// orders, then carries on; a demo session's skips what it missed.
     /// A demo session's subscription ends after its `end` step.
     pub async fn recv(&mut self) -> Option<Event> {
         if self.ended {
             return None;
         }
         loop {
+            if let Some(e) = self.resync.pop_front() {
+                return Some(e);
+            }
             match self.rx.recv().await {
                 Ok(p) if self.filter.matches(&p) => {
                     self.ended = p.session.is_some() && is_demo_end(&p.event);
                     return Some(p.event);
                 }
-                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Ok(_) => continue,
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    if let Filter::Trader(t) = &self.filter {
+                        let views = self.views.lock().expect("views lock");
+                        let mut orders: Vec<&OrderView> =
+                            views.values().filter(|o| &o.trader == t).collect();
+                        orders.sort_by_key(|o| o.created_ms);
+                        self.resync = orders
+                            .into_iter()
+                            .map(|o| Event::Order { order: o.clone() })
+                            .collect();
+                    }
+                }
                 Err(broadcast::error::RecvError::Closed) => return None,
             }
         }
@@ -534,6 +552,8 @@ impl Runtime {
             rx: self.events.subscribe(),
             filter,
             ended: false,
+            views: self.views.clone(),
+            resync: Default::default(),
         }
     }
 

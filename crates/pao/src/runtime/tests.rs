@@ -220,6 +220,50 @@ fn events_serialize_to_the_contract_shapes() {
     );
 }
 
+/// A trader stream that falls behind gets the current state of the trader's orders again
+/// before the events it can still read, so a missed `order` change can't stay on screen.
+#[tokio::test]
+async fn a_trader_stream_that_falls_behind_gets_its_orders_state_again() {
+    let (tx, rx) = broadcast::channel(2);
+    let order: OrderView = serde_json::from_str(&format!(
+        r#"{{"order_id":"ord-1","trader":"{DEMO_TRADER}","symbol":"SOL","kind":"trailing","params":{{"trail_bps":20}},"state":"fired","detail":"stop crossed","created_ms":5}}"#
+    ))
+    .unwrap();
+    let other: OrderView = serde_json::from_str(
+        r#"{"order_id":"ord-2","trader":"someone-else","symbol":"SOL","kind":"trailing","params":{"trail_bps":20},"state":"armed","detail":"","created_ms":6}"#,
+    )
+    .unwrap();
+    let views: Views = Arc::new(Mutex::new(BTreeMap::from([
+        ("ord-1".to_string(), order.clone()),
+        ("ord-2".to_string(), other),
+    ])));
+    let mut sub = Subscription {
+        rx,
+        filter: Filter::Trader(DEMO_TRADER.into()),
+        ended: false,
+        views,
+        resync: Default::default(),
+    };
+    for slot in 1..=4 {
+        tx.send(Published {
+            trader: None,
+            session: None,
+            event: Event::Mark {
+                symbol: "SOL".into(),
+                price: 59.0,
+                slot,
+                ts: 0,
+            },
+        })
+        .unwrap();
+    }
+    assert_eq!(sub.recv().await, Some(Event::Order { order }));
+    let Some(Event::Mark { slot, .. }) = sub.recv().await else {
+        panic!("expected a mark");
+    };
+    assert_eq!(slot, 3);
+}
+
 #[test]
 fn filters_split_live_traders_from_demo_sessions() {
     let mark = |trader: Option<&str>, session: Option<&str>| Published {
