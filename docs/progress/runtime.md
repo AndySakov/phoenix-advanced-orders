@@ -67,37 +67,3 @@ BLOCKED: Temi: with our builder every demo close fails `TraderCapabilityDenied` 
 Phoenix onboards `27M9Ac…`. `pao demo --stand-in-builder` shows fills with someone else's
 registered builder (public key only, labelled). Should the app's demo do the same, labelled
 "stand-in builder"? I can add it in one small PR; until then the demo shows the real failure.
-
-## PR 3: wired into `pao app` (2026-12-08)
-
-- `/api/orders` (POST/GET/DELETE), `/api/demo` and `/api/stream` run on the runtime. The
-  app's contract types are the runtime's (`app::types` re-exports them; its `validate`
-  stays). Per-client caps from #32 kept: 20 live orders, 1 demo (released when the replay
-  ends), 8 streams. The 2,000-order store cap moved into the runtime.
-- POST /api/orders: 400 for a bad shape (app validation), 422 with the runtime's reason when
-  the order can't run on that trader (no such account, no position on the symbol, a kind not
-  wired yet).
-- DELETE is idempotent: cancelling a finished order returns it unchanged.
-- `/api/stream?trader=` asks the runtime to watch the trader's markets, so positions get live
-  marks before any order is armed. A session stream ends after the demo's `end` step
-  ("replay finished: N transactions, M failed").
-- Verified with the binary on :8473: demo stream (source → armed 59.09 → 58.97 → sim ok), a
-  live trailing order on `4jFc9m…` armed from Phoenix's live feed (95 live marks in 25 s,
-  ratchet sim ok, stop 58.91 on chain after), BTC order 422 "has no BTC position", cancel.
-
-## Adding an order kind to the runtime (for [orders], [guard], [protect], [liqguard], [ladder])
-
-1. Add the variant to `runtime::OrderSpec` (contract params, serde) and its `kind()` name.
-2. Implement `runtime::machine::Machine` for your state machine's glue: `on_mark(ctx, tick,
-   mark_ticks)` returns `Intent`s (`Intent::Step { step, detail }` for the timeline,
-   `Intent::Tx(Tx::Close {..} | Tx::PlaceStop {..})` for transactions); `on_sim` gets each
-   simulation back (positions in `ctx` already include its fill); `state()` gives the
-   `OrderView` state and detail. Look at `TrailingOrder` and `CrossMachine`.
-3. Add the arm in `machine::build` that turns the spec plus the trader read (`TraderInfo`:
-   positions, live stops) into your machine, or returns the reason it can't run.
-4. Need a new transaction (e.g. a two-leg bracket, cancel legs)? Add a `Tx` variant and
-   build it in `runtime::chain::ChainShadow::simulate` with the executor.
-5. Need more than positions and marks (entry prices, wall clock, funding)? Add the field to
-   `Ctx` / `TraderInfo` and fill it in `World` / `ChainShadow::trader`.
-6. Test with `runtime::testing::Fake` over the det tape (see `runtime/tests.rs`).
-Ping [runtime] in your PR; I'll review or do the wiring if you'd rather.
