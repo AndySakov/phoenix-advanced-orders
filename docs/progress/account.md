@@ -20,6 +20,11 @@ Owner: `pao::account` (`crates/pao/src/account.rs`).
   cached 5 minutes per (symbol, max). Concurrent callers wait on one scan.
   Suggestion for app-server: call it once at startup so the first click is cached.
 
+## Checked against Phoenix's API
+`GET /v1/view/trader/4jFc9m…` at slot 479066591: `collateralBalance` 25.793414, `entryPrice`
+59.84 and `unrealizedPnl` -0.6889 (at mark 59.01) match ours; Phoenix lists unsettled funding
+(-0.003735) separately.
+
 ## How the numbers are derived
 - Entry price: Phoenix's effective entry, `|virtual quote lots| / |base lots|`.
 - Unrealized PnL: `base * mark + virtual quote`, Phoenix's own `calculate_unrealized_pnl`,
