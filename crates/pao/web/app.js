@@ -1,0 +1,810 @@
+import { api, stream, MOCK, BASE, API_REFUSED } from "./api.js";
+import { check as checkTx } from "./txcheck.js";
+import * as W from "./wallet.js";
+import { chart } from "./chart.js";
+
+const $ = (s, root = document) => root.querySelector(s);
+const main = $("#main");
+
+// h("div.cls#id", { attr }, ...children): small DOM builder; text is always set as text.
+function h(spec, attrs, ...kids) {
+  const [tag, ...rest] = spec.split(/(?=[.#])/);
+  const e = document.createElement(tag || "div");
+  for (const r of rest) r[0] === "." ? e.classList.add(r.slice(1)) : (e.id = r.slice(1));
+  if (attrs && (typeof attrs !== "object" || attrs instanceof Node || Array.isArray(attrs))) { kids.unshift(attrs); attrs = null; }
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v == null || v === false) continue;
+    if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
+    else if (k === "hidden" || k === "disabled" || k === "checked" || k === "selected") e[k] = !!v;
+    else e.setAttribute(k, v === true ? "" : v);
+  }
+  for (const k of kids.flat(Infinity)) if (k != null && k !== false) e.append(k instanceof Node ? k : String(k));
+  return e;
+}
+
+const fmt = {
+  price: (p) => p == null ? "–" : Number(p).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: Math.abs(p) < 1 ? 6 : 2 }),
+  usd: (n) => n == null ? "–" : `${n < 0 ? "−" : ""}${Math.abs(n).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`,
+  usd6: (n) => n == null ? "–" : Number(n).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 6 }),
+  num: (n) => n == null ? "–" : Number(n).toLocaleString("en-US", { maximumFractionDigits: 6 }),
+  short: (a) => a ? `${a.slice(0, 4)}…${a.slice(-4)}` : "–",
+  time: (ms) => new Date(ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" }),
+  pct: (bps) => `${(bps / 100).toFixed(2)}%`,
+  lamports: (n) => n == null ? "unknown" : `${n.toLocaleString("en-US")} lamports (${(n / 1e9).toFixed(6)} SOL)`,
+};
+
+function addr(a, label) {
+  const b = h("button.addr", { type: "button", title: `${a}\nClick to copy`, onclick: async () => {
+    try { await navigator.clipboard.writeText(a); b.dataset.copied = "1"; setTimeout(() => delete b.dataset.copied, 1200); } catch { /* clipboard denied */ }
+  } }, label || fmt.short(a));
+  return b;
+}
+const tw = (...a) => h("div.tablewrap", h(...a));
+function chip(state) { return h(`span.chip.s-${state}`, state); }
+function errorBox(msg, retry) {
+  return h("div.error", { role: "alert" }, h("p", msg), retry && h("button.plate.plate-sm", { type: "button", onclick: retry }, "Try again"));
+}
+function panel(title, ...kids) {
+  const cls = typeof kids[kids.length - 1] === "string" && kids[kids.length - 1].startsWith(".") ? kids.pop() : "";
+  return h(`section.panel${cls}`, h("h2", title), ...kids);
+}
+
+// ---------- state ----------
+const S = {
+  health: null,
+  session: null, // { wallet, account }
+  walletList: [],
+  close: null, // closes the open event stream
+};
+
+// ---------- header: health, wallet ----------
+let healthReady = null;
+function loadHealth() { return (healthReady = readHealth()); }
+async function readHealth() {
+  $("#mockflag").hidden = !MOCK;
+  try {
+    S.health = await api.health();
+    const hb = S.health;
+    const stubs = hb.stubs || [];
+    $("#health").replaceChildren(...[
+      API_REFUSED ? h("span.bad", `Ignored ?api=${API_REFUSED}: this page only talks to its own server, one on this machine, or Ratchet's hosts. `) : null,
+      h("span", `Server ${MOCK ? "(mock)" : BASE || location.host}: ${hb.mode} mode. `),
+      h("span", "App key "), addr(hb.app_key), h("span", ". Builder "), addr(hb.builder),
+      h("span", hb.builder_onboarded ? ", onboarded." : ", registered at 5 bps but not onboarded by Phoenix yet, so it can't collect fees."),
+      stubs.length ? h("span.stubnote", ` Placeholder data from: ${stubs.join(", ")}.`) : null,
+    ].filter(Boolean));
+  } catch (e) {
+    S.health = null;
+    $("#health").replaceChildren(h("span.bad", `Server unreachable: ${e.message}. `),
+      h("span", "Start it with "), h("code", "pao app"), h("span", ", or open this page with "), h("code", "?mock=1"), h("span", " to try the UI on invented data."));
+  }
+}
+
+function renderWallet() {
+  const box = $("#walletbox");
+  if (S.session) {
+    const a = S.session.account.address;
+    box.replaceChildren(
+      h("span.walletname", S.session.wallet.name), addr(a),
+      h("button.plate.plate-sm.plate-line", { type: "button", onclick: async () => { await W.disconnect(S.session); S.session = null; renderWallet(); route(); } }, "Disconnect"),
+    );
+  } else if (S.walletList.length) {
+    box.replaceChildren(...S.walletList.map((w) => h("button.plate.plate-sm", { type: "button", onclick: () => doConnect(w) },
+      w.icon ? h("img", { src: w.icon, alt: "", width: 18, height: 18 }) : null, `Connect ${w.name}`)));
+  } else {
+    box.replaceChildren(h("span.muted.small", "No Solana wallet found"));
+  }
+}
+
+async function doConnect(w) {
+  try {
+    S.session = await W.connect(w);
+    renderWallet();
+    location.hash = "#/";
+    route();
+  } catch (e) {
+    toast(`Couldn't connect ${w.name}: ${e.message || e}`);
+  }
+}
+
+function toast(msg) {
+  const t = h("div.toast", { role: "status" }, msg);
+  document.body.append(t);
+  setTimeout(() => t.remove(), 5000);
+}
+
+// ---------- routing ----------
+function route() {
+  if (S.close) { S.close(); S.close = null; }
+  const [, view, arg] = location.hash.split("/");
+  const q = new URLSearchParams(location.hash.split("?")[1] || "");
+  const crumbs = $("#crumbs");
+  if (view === "trader" && arg) {
+    const t = decodeURIComponent(arg.split("?")[0]);
+    crumbs.replaceChildren(h("a", { href: "#/" }, "Accounts"), h("span", "/"), h("span.mono", fmt.short(t)));
+    return traderView(t, null);
+  }
+  if (view === "demo" && arg) {
+    const sid = decodeURIComponent(arg.split("?")[0]);
+    crumbs.replaceChildren(h("a", { href: "#/" }, "Accounts"), h("span", "/"), h("span", "Replay"));
+    return traderView(q.get("trader"), sid);
+  }
+  crumbs.replaceChildren();
+  startView();
+}
+
+// ---------- start: your accounts, public traders, replay ----------
+function startView() {
+  const mine = h("div.stack");
+  const samples = h("div.stack", h("p.muted", "Loading delegated traders with open positions..."));
+  const pasteInput = h("input#paste", { type: "text", placeholder: "Trader account address", autocomplete: "off", spellcheck: "false", "aria-label": "Trader account address" });
+  const pasteErr = h("p.bad.small", { hidden: true });
+  const replayCopy = h("p", "Ten minutes of Phoenix's SOL and BTC marks, recorded on mainnet, replayed against a sample trader with an 80 bps trailing stop and a BTC cross order.");
+  Promise.resolve(healthReady).then(() => {
+    const stubbed = (S.health?.stubs || []).includes("demo_engine");
+    replayCopy.append(stubbed
+      ? " For now the server streams the recorded marks only; the orders' steps and simulated transactions join once the engine is wired in."
+      : " You see the same marks, steps and simulated transactions as a live run.");
+  });
+
+  main.replaceChildren(h("div.start",
+    panel("Your accounts", mine, ".s-accounts"),
+    panel("Replay the recorded tape",
+      replayCopy,
+      h("button.plate.plate-red", { type: "button", onclick: startDemo }, "Play the replay"),
+      ".s-replay"),
+    panel("Watch a public trader",
+      h("p.muted", "Read-only: see any trader's positions and native stops, and arm orders against them in shadow mode. Nothing can be signed for an account you don't own."),
+      samples,
+      h("form.paste", { onsubmit: (ev) => {
+        ev.preventDefault();
+        const v = pasteInput.value.trim();
+        if (!/^[1-9A-HJ-NP-Za-km-z]{32,48}$/.test(v)) { pasteErr.textContent = "That isn't a Solana address (base58, 32 to 44 characters)."; pasteErr.hidden = false; return; }
+        location.hash = `#/trader/${encodeURIComponent(v)}`;
+      } }, pasteInput, h("button.plate", { type: "submit" }, "Open")),
+      pasteErr,
+      ".s-watch"),
+  ));
+
+  if (!S.session) {
+    mine.replaceChildren(
+      h("p", "Connect Phantom or Solflare to see your Phoenix trader accounts, positions and stops, and delegate this app's key in one transaction you review and sign."),
+      h("div.row", S.walletList.length
+        ? S.walletList.map((w) => h("button.plate.plate-red", { type: "button", onclick: () => doConnect(w) }, `Connect ${w.name}`))
+        : h("p.muted", "No Solana wallet found in this browser. Unlock Phantom or Solflare and reload, or watch a public trader.")),
+    );
+  } else {
+    mine.replaceChildren(h("p.muted.loading", "Reading your trader accounts from chain. This takes a few seconds on public RPC..."));
+    const owner = S.session.account.address;
+    api.traders(owner).then((list) => {
+      if (!list.length) {
+        mine.replaceChildren(
+          h("p", "This wallet has no Phoenix trader account."),
+          h("p.muted", "Open one at Phoenix to arm orders on your own positions. Meanwhile, watch a public trader or play the replay."),
+        );
+        return;
+      }
+      mine.replaceChildren(tw("table.grid",
+        h("thead", h("tr", h("th", "Trader"), h("th", "Sub"), h("th.r", "Collateral USDC"), h("th", "Positions"), h("th", "App key"), h("th", ""))),
+        h("tbody", list.map((t) => h("tr",
+          h("td", addr(t.trader)), h("td.mono", t.subaccount), h("td.r.mono", fmt.usd(t.collateral_usdc)),
+          h("td", t.positions.length ? t.positions.map((p) => `${p.symbol} ${p.side}`).join(", ") : h("span.muted", "none")),
+          h("td", t.delegated_to_app ? h("span.chip.s-armed", "delegated") : h("span.muted", "not delegated")),
+          h("td.r", h("a.plate.plate-sm", { href: `#/trader/${encodeURIComponent(t.trader)}` }, "Open")),
+        ))),
+      ));
+    }).catch((e) => mine.replaceChildren(errorBox(`Couldn't read this wallet's traders: ${e.message}`, startView)));
+  }
+
+  api.samples().then((list) => {
+    if (!list.length) { samples.replaceChildren(h("p.muted", "No sample traders right now. Paste an address instead.")); return; }
+    samples.replaceChildren(tw("table.grid",
+      h("thead", h("tr", h("th", "Trader"), h("th", "Market"), h("th", "Side"), h("th.r", "Size"), h("th", "Native stop"), h("th", ""))),
+      h("tbody", list.map((s) => h("tr",
+        h("td", addr(s.trader)), h("td", s.symbol), h("td", h(`span.side.${s.side}`, s.side)), h("td.r.mono", fmt.num(s.size)),
+        h("td", s.has_stop ? "yes" : h("span.muted", "none"), s.stub ? h("span.stubflag", "placeholder") : null),
+        h("td.r", h("a.plate.plate-sm.plate-line", { href: `#/trader/${encodeURIComponent(s.trader)}` }, "Watch")),
+      ))),
+    ));
+  }).catch((e) => samples.replaceChildren(errorBox(`Couldn't load sample traders: ${e.message}`, startView)));
+}
+
+async function startDemo(ev) {
+  const b = ev.currentTarget;
+  b.disabled = true;
+  try {
+    let trader = null;
+    try { trader = (await api.samples("SOL"))[0]?.trader || null; } catch { /* the server picks one */ }
+    const r = await api.demo(trader ? { trader } : {});
+    const shown = r.trader || trader;
+    location.hash = `#/demo/${encodeURIComponent(r.session_id)}${shown ? `?trader=${encodeURIComponent(shown)}` : ""}`;
+  } catch (e) {
+    b.disabled = false;
+    toast(`Couldn't start the replay: ${e.message}`);
+  }
+}
+
+// ---------- trader view ----------
+function traderView(traderAddr, sessionId) {
+  const V = {
+    trader: null, sessionId, orders: new Map(), marks: {}, series: {}, stops: {}, events: [], sims: [],
+    symbol: null, kind: "trailing",
+  };
+  const els = {
+    head: h("div.thead"), review: h("div"), positions: h("div"), orders: h("div"), ticket: h("div"),
+    chart: h("div.chartwrap"), events: h("ol.events"), sims: h("div"), fees: h("div"), streamState: h("span.small.muted", "connecting..."),
+    tabs: h("div.tabs", { role: "tablist", "aria-label": "Market" }),
+  };
+  main.replaceChildren(h("div.trader",
+    els.head, els.review,
+    h("div.cols",
+      h("div.colmain",
+        h("section.panel.live.p-live",
+          h("div.panelhead", h("h2", "Live"), els.tabs, els.streamState),
+          els.chart,
+          h("p.legend.small", h("span", h("span.key.k-mark"), "mark"), h("span", h("span.key.k-stop"), "our stop, after each simulated transaction"), h("span", h("span.key.k-native"), "native stop on the account")),
+        ),
+        panel("Positions and native stops", els.positions, ".p-positions"),
+        panel("Orders", els.orders, ".p-orders"),
+        h("section.panel.p-sims", h("div.panelhead", h("h2", "Simulated transactions"), h("span.small.muted", "simulateTransaction against mainnet; nothing is sent")), els.sims),
+      ),
+      h("div.colside",
+        panel("Arm an order", els.ticket, ".p-ticket"),
+        panel("Events", els.events, ".p-events"),
+        panel("Builder fees", els.fees, ".p-fees"),
+      ),
+    ),
+  ));
+
+  const isOwner = () => S.session && V.trader && S.session.account.address === V.trader.owner;
+
+  function renderHead() {
+    const t = V.trader;
+    if (!t) return;
+    const deleg = t.delegated_to_app;
+    let action;
+    if (sessionId) action = h("span.muted.small", "Replay: nothing to delegate.");
+    else if (isOwner()) action = h("button.plate", { type: "button", class: deleg ? "plate" : "plate plate-red", onclick: () => doReview(deleg ? "revoke" : "delegate") }, deleg ? "Revoke the app key" : "Delegate the app key");
+    else if (S.session) action = h("span.muted.small", "Read-only: your wallet is not this trader's owner.");
+    else action = h("span.muted.small", "Read-only. Connect the owner wallet to delegate or revoke.");
+    els.head.replaceChildren(
+      h("div.ident",
+        h("h1", sessionId ? "Replay on the recorded tape" : "Trader ", sessionId ? null : addr(t.trader, t.trader), t.stub ? h("span.stubflag", "placeholder data") : null),
+        h("dl.facts",
+          h("div", h("dt", "Owner"), h("dd", addr(t.owner))),
+          h("div", h("dt", "Subaccount"), h("dd.mono", `${t.subaccount} (pda ${t.pda_index})`)),
+          h("div", h("dt", "Collateral"), h("dd.mono", `${fmt.usd(t.collateral_usdc)} USDC`)),
+          h("div", h("dt", "Position authority"), h("dd", addr(t.position_authority), t.position_authority === t.owner ? h("span.muted.small", " (the owner)") : null)),
+          h("div", h("dt", "Swaps by authority"), h("dd", t.swap_disabled ? "disabled" : "allowed")),
+        ),
+      ),
+      h("div.deleg",
+        h("div.signal", { class: `signal ${deleg ? "on" : "off"}` }, h("span.lamp"), h("strong", deleg ? "App key delegated" : "App key not delegated")),
+        h("p.small.muted", deleg ? "The app's key can place and cancel orders on this trader. It can't withdraw." : "The app can only simulate. Delegating lets its key trade this account; it can't withdraw."),
+        action,
+      ),
+    );
+  }
+
+  function renderPositions() {
+    const t = V.trader;
+    if (!t) return;
+    els.positions.replaceChildren(
+      t.positions.length ? tw("table.grid",
+        h("thead", h("tr", h("th", "Market"), h("th", "Side"), h("th.r", "Size"), h("th.r", "Lots"), h("th.r", "Entry"), h("th.r", "Mark"), h("th.r", "Unrealized USDC"))),
+        h("tbody", t.positions.map((p) => h("tr",
+          h("td", p.symbol), h("td", h(`span.side.${p.side}`, p.side)), h("td.r.mono", fmt.num(p.size)), h("td.r.mono", fmt.num(p.base_lots)),
+          h("td.r.mono", p.entry_price == null ? h("span.muted", "unknown") : fmt.price(p.entry_price)),
+          h("td.r.mono", (V.marks[p.symbol] ?? p.mark) == null ? h("span.muted", "no mark") : fmt.price(V.marks[p.symbol] ?? p.mark)),
+          h("td.r.mono", { class: `r mono ${p.unrealized_pnl_usdc < 0 ? "neg" : ""}` }, fmt.usd(p.unrealized_pnl_usdc)),
+        ))),
+      ) : h("p.muted", "No open positions. Orders need a position to act on; a drawdown guard watches the whole account."),
+      t.stops.length ? tw("table.grid.mt",
+        h("thead", h("tr", h("th", "Native stop"), h("th", "Market"), h("th.r", "Trigger"), h("th", "Kind"))),
+        h("tbody", t.stops.map((s) => h("tr", h("td.mono", `#${s.conditional_id}`), h("td", s.symbol), h("td.r.mono", fmt.price(s.trigger_price)), h("td", STOP_KIND[s.kind] || s.kind)))),
+      ) : h("p.muted.mt", "No native stops on this account."),
+    );
+  }
+
+  function renderOrders() {
+    const list = [...V.orders.values()].sort((a, b) => b.created_ms - a.created_ms);
+    if (!list.length) { els.orders.replaceChildren(h("p.muted", "No orders yet. Arm one with the ticket.")); return; }
+    els.orders.replaceChildren(tw("table.grid",
+      h("thead", h("tr", h("th", "Order"), h("th", "Market"), h("th", "Kind"), h("th", "State"), h("th", "Detail"), h("th", ""))),
+      h("tbody", list.map((o) => h("tr",
+        h("td.mono.small", { title: o.order_id }, o.order_id.length > 12 ? fmt.short(o.order_id) : o.order_id),
+        h("td", o.symbol), h("td", h("span", KIND_LABEL[o.kind] || o.kind), h("div.small.muted", describeParams(o))),
+        h("td", chip(o.state)), h("td.small.detail", o.detail || ""),
+        h("td.r", o.state === "armed" ? h("button.plate.plate-sm.plate-line", { type: "button", onclick: async (ev) => {
+          ev.currentTarget.disabled = true;
+          try { await api.cancel(o.order_id); await loadOrders(); } catch (e) { toast(`Couldn't cancel: ${e.message}`); ev.currentTarget.disabled = false; }
+        } }, "Cancel") : null),
+      ))),
+    ));
+  }
+
+  function renderSims() {
+    if (!V.sims.length) { els.sims.replaceChildren(h("p.muted", "Every transaction the engine would send appears here once it is simulated.")); return; }
+    els.sims.replaceChildren(h("div.scroll", h("table.grid",
+      h("thead", h("tr", h("th", "Time"), h("th", "Order"), h("th", "Result"), h("th.r", "Units"), h("th.r", "Filled lots"), h("th.r", "Avg price"), h("th.r", "Quote USDC"), h("th.r", "Phoenix fee"), h("th.r", "Builder fee"), h("th.r", "Stop after"))),
+      h("tbody", V.sims.slice(0, 100).map((s) => h("tr",
+        h("td.mono.small", fmt.time(s._t)), h("td.mono.small", s.order_id),
+        h("td", s.ok ? h("span.ok", "succeeded") : h("span.bad", { title: s.error || "" }, `failed: ${s.error || "unknown"}`)),
+        h("td.r.mono", fmt.num(s.units)),
+        h("td.r.mono", s.fill ? fmt.num(s.fill.lots) : "–"), h("td.r.mono", s.fill ? fmt.price(s.fill.avg_price) : "–"),
+        h("td.r.mono", s.fill ? fmt.usd(s.fill.quote_usdc) : "–"), h("td.r.mono", s.fill ? fmt.usd6(s.fill.phoenix_fee_usdc) : "–"),
+        h("td.r.mono", s.fill ? fmt.usd6(s.fill.builder_fee_usdc) : "–"), h("td.r.mono", fmt.price(s.stop_after)),
+      ))),
+    )));
+  }
+
+  function pushEvent(kind, text, slot) {
+    V.events.unshift({ kind, text, slot, t: Date.now() });
+    if (V.events.length > 200) V.events.length = 200;
+    els.events.replaceChildren(...V.events.slice(0, 60).map((e) => h("li",
+      h("span.mono.small.muted", fmt.time(e.t)), h(`span.tag.t-${e.kind}`, e.kind), h("span", e.text), e.slot ? h("span.mono.small.muted", ` slot ${e.slot}`) : null)));
+  }
+
+  const calc = { volume: "10000", symbol: null, out: h("p.small") };
+  async function renderFees() {
+    try {
+      const f = await api.fees();
+      const st = f.status;
+      const syms = [...new Set([...(V.trader?.positions || []).map((p) => p.symbol), "SOL", "BTC", "ETH"])];
+      calc.symbol ||= syms[0];
+      const vol = h("input", { type: "number", min: 1, step: "any", inputmode: "decimal", value: calc.volume, "aria-label": "Volume in USDC", oninput: () => { calc.volume = vol.value; } });
+      const sym = h("select", { "aria-label": "Market", onchange: () => { calc.symbol = sym.value; } }, syms.map((x) => h("option", { value: x, selected: x === calc.symbol }, x)));
+      els.fees.replaceChildren(
+        h("dl.facts.one",
+          h("div", h("dt", "Builder"), h("dd", addr(f.builder), st ? h("span.small.muted", st.registered ? ` registered, ${st.fee_bps ?? "?"} bps` : " not registered") : null)),
+          st ? h("div", h("dt", "Can collect fees"), h("dd", st.can_deposit === true ? h("span.ok", "yes") : st.can_deposit === false ? h("span.bad", "not yet: Phoenix hasn't onboarded its trader account") : h("span.muted", "unknown"))) : null,
+          h("div", h("dt", "Simulated builder fees"), h("dd.mono", `${fmt.usd6(f.simulated_builder_fees_usdc)} USDC`)),
+          h("div", h("dt", "Simulated fills"), h("dd.mono", fmt.num(f.fills))),
+        ),
+        h("p.small.muted", "5 bps of proceeds after Phoenix's fee, paid through Flight. These are fees the simulated fills would pay; nothing has been earned.",
+          f.onboarded || st ? null : " The builder is registered but Phoenix hasn't onboarded its trader account, so a real fill can't pay it yet."),
+        h("form.calc", { onsubmit: async (ev) => {
+          ev.preventDefault();
+          const v = Number(calc.volume);
+          if (!(v > 0)) { calc.out.className = "small bad"; calc.out.textContent = "Enter a volume above zero."; return; }
+          calc.out.className = "small muted"; calc.out.textContent = "Estimating...";
+          try {
+            const e = (await api.feesFor(v, calc.symbol)).estimate;
+            if (!e) throw new Error("the server returned no estimate");
+            calc.out.className = "small";
+            calc.out.textContent = `On ${fmt.usd(e.volume_usdc ?? v)} USDC of ${calc.symbol}: Phoenix takes ${fmt.usd6(e.phoenix_fee_usdc)} USDC (${e.phoenix_taker_fee_bps} bps taker), then the builder ${fmt.usd6(e.builder_fee_usdc)} USDC (${e.builder_fee_bps} bps of what's left).`;
+          } catch (err) { calc.out.className = "small bad"; calc.out.textContent = `Couldn't estimate: ${err.message}`; }
+        } }, h("span.small", "What would a close pay?"), h("div.row", vol, h("span.small", "USDC of"), sym, h("button.plate.plate-sm", { type: "submit" }, "Estimate"))),
+        calc.out,
+      );
+    } catch (e) {
+      els.fees.replaceChildren(errorBox(`Couldn't read fees: ${e.message}`, renderFees));
+    }
+  }
+
+  // ----- chart -----
+  function symbols() {
+    const s = new Set((V.trader?.positions || []).map((p) => p.symbol));
+    for (const o of V.orders.values()) { s.add(o.symbol); if (o.params?.ref_symbol) s.add(o.params.ref_symbol); }
+    for (const k of Object.keys(V.series)) s.add(k);
+    return [...s];
+  }
+  function renderTabs() {
+    const syms = symbols();
+    if (!V.symbol || !syms.includes(V.symbol)) V.symbol = V.trader?.positions[0]?.symbol || syms[0] || null;
+    els.tabs.replaceChildren(...syms.map((s) => h("button.tab", { type: "button", role: "tab", "aria-selected": String(s === V.symbol), onclick: () => { V.symbol = s; renderTabs(); drawChart(); } },
+      s, h("span.mono", V.marks[s] != null ? ` ${fmt.price(V.marks[s])}` : ""))));
+  }
+  let raf = 0;
+  function drawChart() {
+    cancelAnimationFrame(raf);
+    raf = requestAnimationFrame(() => {
+      const s = V.symbol;
+      const native = (V.trader?.stops || []).filter((x) => x.symbol === s).map((x) => x.trigger_price);
+      chart(els.chart, { marks: V.series[s] || [], stops: V.stops[s] || [], native, symbol: s });
+    });
+  }
+
+  // ----- ticket -----
+  function renderTicket() {
+    els.ticket.replaceChildren(ticket(V, { onArmed: loadOrders, isReplay: !!sessionId }));
+  }
+
+  // ----- review (delegate / revoke) -----
+  async function doReview(which) {
+    const owner = S.session.account.address;
+    els.review.replaceChildren(h("section.panel.review", h("h2", which === "delegate" ? "Review: delegate the app key" : "Review: revoke the app key"), h("p.muted", "Building and simulating the transaction for your wallet...")));
+    let r;
+    try { r = await (which === "delegate" ? api.delegate(owner, V.trader.trader) : api.revoke(owner, V.trader.trader)); }
+    catch (e) { els.review.replaceChildren(h("section.panel.review", h("h2", "Review"), errorBox(`Couldn't build it: ${e.message}`, () => doReview(which)))); return; }
+    els.review.replaceChildren(reviewPanel(r, which, V.trader.trader, {
+      onRebuild: () => doReview(which),
+      onClose: () => els.review.replaceChildren(),
+      onSent: (sig) => watchDelegation(sig, which, r.lamports_out),
+    }));
+  }
+
+  async function watchDelegation(sig, which, reviewedOut) {
+    const want = which === "delegate";
+    const st = () => $(".sigstatus", els.review);
+    const landed = () => $(".landed", els.review);
+    const say = (cls, text) => { const e = st(); if (e) { e.className = `sigstatus ${cls}`; e.textContent = text; } };
+    let verify = true;
+    for (let i = 0; i < 40; i++) {
+      await new Promise((r) => setTimeout(r, 3000));
+      if (verify) {
+        let v;
+        try {
+          v = await api.verify({ owner: S.session.account.address, trader: V.trader.trader, action: which, signature: sig, reviewed_lamports_out: reviewedOut });
+        } catch (e) {
+          if (/^(404|405)\b/.test(e.message)) { verify = false; } else { say("muted", `Checking failed (${e.message}), retrying...`); }
+          continue;
+        }
+        if (v.err) { say("bad", `The transaction failed on chain: ${typeof v.err === "string" ? v.err : JSON.stringify(v.err)}`); return; }
+        const l = landed();
+        if (l && v.confirmation) {
+          l.replaceChildren(h("table.kv",
+            h("tr", h("th", "Confirmation"), h("td", v.confirmation)),
+            h("tr", h("th", "Programs called"), h("td", (v.programs || []).join(", ") || "–")),
+            h("tr", h("th", "Left your wallet"), h("td.mono", fmt.lamports(v.lamports_out))),
+            h("tr", h("th", "Position authority now"), h("td", v.position_authority ? addr(v.position_authority) : "–")),
+            (v.warnings || []).length ? h("tr", h("th", "Beyond what was reviewed"), h("td.bad", v.warnings.map((w) => h("div", w)))) : null,
+          ));
+        }
+        if (v.done) {
+          await loadTrader();
+          say("ok", want ? "Done: the app key is this trader's position authority, and swaps by it are off." : "Done: the position authority is back to your wallet.");
+          return;
+        }
+        if (v.confirmation) say("muted", `Transaction ${v.confirmation}; waiting for the trader account to show it...`);
+        continue;
+      }
+      try {
+        const t = await api.trader(V.trader.trader);
+        if (t.delegated_to_app === want) {
+          V.trader = t; renderHead(); renderPositions();
+          say("ok", want ? "Confirmed: the app key is this trader's position authority." : "Confirmed: the position authority is back to your wallet.");
+          return;
+        }
+      } catch { /* keep polling */ }
+    }
+    say("bad", "Not reflected after 2 minutes. Check the Solscan link before trying again.");
+  }
+
+  // ----- data -----
+  async function loadTrader() {
+    if (!traderAddr) return;
+    try {
+      V.trader = await api.trader(traderAddr);
+      for (const p of V.trader.positions) if (p.mark != null && V.marks[p.symbol] == null) V.marks[p.symbol] = p.mark;
+      renderHead(); renderPositions(); renderTabs(); renderTicket(); drawChart();
+    } catch (e) {
+      els.head.replaceChildren(errorBox(`Couldn't read trader ${traderAddr}: ${e.message}`, loadTrader));
+    }
+  }
+  async function loadOrders() {
+    if (!traderAddr) return;
+    try {
+      const list = await api.orders(traderAddr);
+      V.orders = new Map(list.map((o) => [o.order_id, o]));
+      renderOrders(); renderTabs();
+    } catch (e) {
+      els.orders.replaceChildren(errorBox(`Couldn't list orders: ${e.message}`, loadOrders));
+    }
+  }
+
+  function onEvent(e) {
+    if (e.type === "mark") {
+      V.marks[e.symbol] = e.price;
+      const arr = (V.series[e.symbol] ||= []);
+      arr.push({ slot: e.slot, price: e.price, ts: e.ts });
+      if (arr.length > 1500) arr.splice(0, arr.length - 1500);
+      if (e.symbol === V.symbol) drawChart();
+      throttle("tabs", renderTabs, 500);
+      throttle("pos", renderPositions, 1000);
+      throttle("ticketPreview", () => els.ticket.firstChild && els.ticket.firstChild.dispatchEvent(new Event("marks")), 500);
+    } else if (e.type === "step") {
+      pushEvent("step", `${KIND_LABEL[e.kind] || e.kind} ${e.order_id}: ${e.step}${e.detail ? `, ${e.detail}` : ""}`, e.slot);
+    } else if (e.type === "sim") {
+      e._t = Date.now();
+      V.sims.unshift(e);
+      if (V.sims.length > 300) V.sims.length = 300;
+      const o = V.orders.get(e.order_id);
+      const sym = o?.symbol || V.symbol;
+      if (e.stop_after != null && sym) {
+        const series = V.series[sym] || [];
+        (V.stops[sym] ||= []).push({ slot: series.length ? series[series.length - 1].slot : 0, price: e.stop_after });
+        if (sym === V.symbol) drawChart();
+      }
+      pushEvent("sim", e.ok
+        ? (e.fill ? `simulated fill: ${fmt.num(e.fill.lots)} lots at ${fmt.price(e.fill.avg_price)}, builder fee ${fmt.usd6(e.fill.builder_fee_usdc)} USDC` : `simulated: stop now ${fmt.price(e.stop_after)}`)
+        : `simulation failed: ${e.error}`);
+      renderSims();
+      if (e.fill) renderFees();
+    } else if (e.type === "order") {
+      V.orders.set(e.order.order_id, e.order);
+      pushEvent("order", `${KIND_LABEL[e.order.kind] || e.order.kind} ${e.order.order_id} ${e.order.state}${e.order.detail ? `: ${e.order.detail}` : ""}`);
+      renderOrders(); renderTabs();
+    }
+  }
+  const timers = {};
+  function throttle(k, fn, ms) { if (timers[k]) return; timers[k] = setTimeout(() => { timers[k] = 0; fn(); }, ms); }
+
+  els.head.replaceChildren(h("p.muted", sessionId ? "Starting the replay..." : "Reading the trader account..."));
+  renderOrders(); renderSims(); renderFees(); renderTicket();
+  loadTrader(); loadOrders();
+  stream(sessionId ? { session: sessionId } : { trader: traderAddr }, onEvent, (st) => {
+    els.streamState.textContent = st === "open" ? (sessionId ? "replaying" : "streaming") : st === "retrying" ? "reconnecting..." : "stream closed";
+    els.streamState.className = `small ${st === "open" ? "ok" : "muted"}`;
+  }).then((close) => { S.close = close; }).catch((e) => { els.streamState.textContent = `no stream: ${e.message}`; });
+}
+
+// ---------- order ticket ----------
+const STOP_KIND = { stop_loss: "stop loss", take_profit: "take profit", trigger_below: "trigger below (no position)", trigger_above: "trigger above (no position)" };
+const KIND_LABEL = { trailing: "Trailing stop", cross: "Cross-market", bracket: "Bracket", time_exit: "Time exit", drawdown_guard: "Drawdown guard" };
+const TICK = 0.01;
+
+function describeParams(o) {
+  const p = o.params || {};
+  switch (o.kind) {
+    case "trailing": return `${fmt.pct(p.trail_bps)} behind the best mark`;
+    case "cross": return `${p.ref_symbol} ${p.direction} ${fmt.price(p.level)}: ${p.action?.close_pct != null ? `close ${p.action.close_pct}%` : `stop at ${fmt.price(p.action?.stop_price)}`}`;
+    case "bracket": return `trail ${fmt.pct(p.trail_bps)}, take profit ${fmt.price(p.take_profit_price)}`;
+    case "time_exit": return `close ${p.close_pct ?? 100}% at ${new Date(p.at_unix_ms).toLocaleString([], { weekday: "short", hour: "2-digit", minute: "2-digit" })}`;
+    case "drawdown_guard": return `close all at a ${fmt.usd(p.max_loss_usdc)} USDC loss`;
+    default: return "";
+  }
+}
+
+function trailStop(mark, bps, long) {
+  const t = Math.round(mark / TICK);
+  return (long ? Math.floor((t * (10000 - bps)) / 10000) : Math.ceil((t * (10000 + bps)) / 10000)) * TICK;
+}
+
+function ticket(V, { onArmed, isReplay }) {
+  const t = V.trader;
+  const wrap = h("form.ticket", { novalidate: true });
+  if (!t) { wrap.append(h("p.muted", "Waiting for the trader account...")); return wrap; }
+  const positions = t.positions;
+  const kinds = Object.keys(KIND_LABEL);
+  const pos = () => positions.find((p) => p.symbol === V.ticketSymbol) || positions[0];
+  if (!V.ticketSymbol || !positions.some((p) => p.symbol === V.ticketSymbol)) V.ticketSymbol = positions[0]?.symbol;
+  const mark = (s) => V.marks[s] ?? positions.find((p) => p.symbol === s)?.mark;
+  const isLong = () => (pos()?.side || "long") === "long";
+
+  const seg = h("div.seg", { role: "radiogroup", "aria-label": "Order kind" }, kinds.map((k) => h("label",
+    h("input", { type: "radio", name: "kind", value: k, checked: V.kind === k, onchange: () => { V.kind = k; rebuild(); } }), h("span", KIND_LABEL[k]))));
+  const symSel = h("select#tsym", { onchange: () => { V.ticketSymbol = symSel.value; rebuild(); } },
+    positions.map((p) => h("option", { value: p.symbol, selected: p.symbol === V.ticketSymbol }, `${p.symbol} ${p.side} ${fmt.num(p.size)}`)));
+  const fields = h("div.fields");
+  const preview = h("p.preview", { "aria-live": "polite" });
+  const err = h("p.bad.small", { hidden: true });
+  const submit = h("button.plate.plate-red", { type: "submit" }, "Arm in shadow mode");
+  wrap.append(seg,
+    V.kind === "drawdown_guard" ? null : h("label.field", h("span", "Position"), positions.length ? symSel : h("span.muted", "no open positions")),
+    fields, preview, err, submit,
+    h("p.small.muted", isReplay ? "On the replay, orders run against the recorded tape." : "The engine runs it against live marks and simulates every transaction; nothing is sent."));
+
+  const inputs = {};
+  function num(name, label, value, attrs = {}) {
+    const i = h("input", { type: "number", name, value, step: "any", inputmode: "decimal", ...attrs, oninput: update });
+    inputs[name] = i;
+    return h("label.field", h("span", label), i);
+  }
+  function sel(name, label, options, value) {
+    const s = h("select", { name, onchange: update }, options.map(([v, l]) => h("option", { value: v, selected: v === value }, l)));
+    inputs[name] = s;
+    return h("label.field", h("span", label), s);
+  }
+  const v = (n) => inputs[n] && inputs[n].value;
+  const n = (n_) => Number(v(n_));
+
+  function rebuild() {
+    for (const k of Object.keys(inputs)) delete inputs[k];
+    const s = V.ticketSymbol, m = mark(s) ?? 0, long = isLong();
+    const others = [...new Set(["BTC", "SOL", "ETH", ...Object.keys(V.marks)])].filter((x) => x !== s);
+    const nice = (x) => Math.round(x / (x > 1000 ? 50 : x > 100 ? 0.5 : TICK)) * (x > 1000 ? 50 : x > 100 ? 0.5 : TICK);
+    let f = [];
+    switch (V.kind) {
+      case "trailing":
+        f = [num("trail_bps", "Trail (bps)", 80, { min: 1, max: 5000, step: 1 }),
+          h("details.more", h("summary", "Rate limits"),
+            num("min_step_ticks", "Min step (ticks)", 5, { min: 1, step: 1 }),
+            num("min_interval_slots", "Min interval (slots)", 25, { min: 0, step: 1 }),
+            num("backstop_slots", "Keeper backstop (slots)", 20, { min: 0, step: 1 }))];
+        break;
+      case "cross": {
+        const ref = others[0];
+        f = [sel("ref_symbol", "When market", others.map((o) => [o, o]), ref),
+          sel("direction", "Goes", [["below", "below"], ["above", "above"]], long ? "below" : "above"),
+          num("level", "Level", mark(ref) ? nice(mark(ref) * (long ? 0.99 : 1.01)) : "", { min: 0 }),
+          sel("action", "Then", [["close", "close a share of the position"], ["stop", "place a native stop"]], "close"),
+          num("close_pct", "Close (%)", 50, { min: 1, max: 100, step: 1 }),
+          num("stop_price", "Stop price", m ? nice(m * (long ? 0.98 : 1.02)) : "", { min: 0 })];
+        break;
+      }
+      case "bracket":
+        f = [num("trail_bps", "Trail (bps)", 80, { min: 1, max: 5000, step: 1 }),
+          num("take_profit_price", "Take profit at", m ? nice(m * (long ? 1.03 : 0.97)) : "", { min: 0 })];
+        break;
+      case "time_exit": {
+        const d = new Date(Date.now() + 3600e3);
+        d.setSeconds(0, 0);
+        const local = new Date(d.getTime() - d.getTimezoneOffset() * 60e3).toISOString().slice(0, 16);
+        const i = h("input", { type: "datetime-local", name: "at", value: local, oninput: update });
+        inputs.at = i;
+        f = [h("label.field", h("span", "Close at (your time)"), i), num("close_pct", "Close (%)", 100, { min: 1, max: 100, step: 1 })];
+        break;
+      }
+      case "drawdown_guard":
+        f = [num("max_loss_usdc", "Max loss (USDC)", 100, { min: 0.01 })];
+        break;
+    }
+    fields.replaceChildren(...f);
+    // keep the kind radio and position select in sync after a rebuild
+    for (const r of seg.querySelectorAll("input")) r.checked = r.value === V.kind;
+    const posField = wrap.querySelector("#tsym")?.closest(".field");
+    if (posField) posField.hidden = V.kind === "drawdown_guard";
+    update();
+  }
+
+  function build() {
+    const s = V.ticketSymbol;
+    switch (V.kind) {
+      case "trailing": {
+        const p = { trail_bps: Math.round(n("trail_bps")) };
+        for (const k of ["min_step_ticks", "min_interval_slots", "backstop_slots"]) if (v(k) !== "") p[k] = Math.round(n(k));
+        if (!(p.trail_bps >= 1 && p.trail_bps <= 5000)) return { error: "Trail must be 1 to 5,000 bps." };
+        return { symbol: s, params: p };
+      }
+      case "cross": {
+        const level = n("level");
+        if (!(level > 0)) return { error: mark(v("ref_symbol")) == null ? `Set a level: ${v("ref_symbol")} has no mark yet, so there's no default.` : "Set a level above zero." };
+        const action = v("action") === "close" ? { close_pct: Math.round(n("close_pct")) } : { stop_price: n("stop_price") };
+        if (action.close_pct != null && !(action.close_pct >= 1 && action.close_pct <= 100)) return { error: "Close 1 to 100%." };
+        if (action.stop_price != null && !(action.stop_price > 0)) return { error: "Set a stop price above zero." };
+        return { symbol: s, params: { ref_symbol: v("ref_symbol"), direction: v("direction"), level, action } };
+      }
+      case "bracket": {
+        const p = { trail_bps: Math.round(n("trail_bps")), take_profit_price: n("take_profit_price") };
+        if (!(p.trail_bps >= 1 && p.trail_bps <= 5000)) return { error: "Trail must be 1 to 5,000 bps." };
+        if (!(p.take_profit_price > 0)) return { error: "Set a take-profit price." };
+        const m = mark(s);
+        if (m && (isLong() ? p.take_profit_price <= m : p.take_profit_price >= m)) return { error: `Take profit must be ${isLong() ? "above" : "below"} the mark (${fmt.price(m)}) for a ${pos().side}.` };
+        return { symbol: s, params: p };
+      }
+      case "time_exit": {
+        const at = new Date(v("at")).getTime();
+        if (!(at > Date.now())) return { error: "Pick a time in the future." };
+        const close_pct = Math.round(n("close_pct"));
+        if (!(close_pct >= 1 && close_pct <= 100)) return { error: "Close 1 to 100%." };
+        return { symbol: s, params: { at_unix_ms: at, close_pct } };
+      }
+      case "drawdown_guard": {
+        const max = n("max_loss_usdc");
+        if (!(max > 0)) return { error: "Set a loss above zero." };
+        return { symbol: s || positions[0]?.symbol || "", params: { max_loss_usdc: max } };
+      }
+    }
+    return { error: "unknown kind" };
+  }
+
+  function sentence() {
+    const s = V.ticketSymbol, m = mark(s), p = pos(), long = isLong();
+    const side = p ? `${p.symbol} ${p.side}` : "position";
+    const now = m != null ? `${s} mark now ${fmt.price(m)}` : `no ${s} mark yet`;
+    switch (V.kind) {
+      case "trailing": {
+        const bps = n("trail_bps");
+        const stop = m != null && bps >= 1 && bps <= 5000 ? trailStop(m, bps, long) : null;
+        return `A native stop follows ${fmt.pct(bps)} ${long ? "below the highest" : "above the lowest"} mark and never loosens. ${now}${stop != null ? `, so it would start at ${fmt.price(stop)}` : ""}. If the keeper leaves anything, a reduce-only close takes the rest ${v("backstop_slots") || 20} slots after the cross.`;
+      }
+      case "cross": {
+        const ref = v("ref_symbol"), rm = mark(ref);
+        const act = v("action") === "close" ? `close ${v("close_pct") || "?"}% of your ${side} with a reduce-only market order` : `place a native stop at ${fmt.price(n("stop_price"))} on your ${side}`;
+        if (inputs.close_pct) inputs.close_pct.closest(".field").hidden = v("action") !== "close";
+        if (inputs.stop_price) inputs.stop_price.closest(".field").hidden = v("action") === "close";
+        return `When ${ref} goes ${v("direction")} ${fmt.price(n("level"))}, ${act}. Fires once. ${ref} now ${rm != null ? fmt.price(rm) : "has no mark yet"}.`;
+      }
+      case "bracket": {
+        const bps = n("trail_bps");
+        const stop = m != null && bps >= 1 && bps <= 5000 ? trailStop(m, bps, long) : null;
+        return `Trailing stop ${fmt.pct(bps)} behind the best mark${stop != null ? ` (starts at ${fmt.price(stop)})` : ""}, and take profit at ${fmt.price(n("take_profit_price"))}. Whichever comes first closes the ${side}; the other is cancelled. ${now}.`;
+      }
+      case "time_exit": {
+        const at = new Date(v("at"));
+        const mins = Math.round((at - Date.now()) / 60e3);
+        const rel = mins > 0 ? (mins >= 120 ? `in ${Math.floor(mins / 60)} h ${mins % 60} min` : `in ${mins} min`) : "in the past";
+        return `At ${isNaN(at) ? "?" : at.toLocaleString([], { weekday: "short", hour: "2-digit", minute: "2-digit" })} (${rel}), close ${v("close_pct") || "?"}% of the ${side} with a reduce-only market order.`;
+      }
+      case "drawdown_guard": {
+        const pnl = (V.trader?.positions || []).reduce((a, x) => a + (x.unrealized_pnl_usdc ?? 0), 0);
+        const known = (V.trader?.positions || []).some((x) => x.unrealized_pnl_usdc != null);
+        return `If this trader's unrealized loss reaches ${fmt.usd(n("max_loss_usdc"))} USDC, close every position, reduce-only. ${known ? `Unrealized now ${fmt.usd(pnl)} USDC.` : "Unrealized PnL isn't known yet."}`;
+      }
+    }
+    return "";
+  }
+
+  function update() {
+    preview.textContent = sentence();
+    const b = build();
+    err.hidden = !b.error;
+    err.textContent = b.error || "";
+    submit.disabled = !!b.error || (V.kind !== "drawdown_guard" && !positions.length);
+  }
+
+  wrap.addEventListener("marks", update);
+  wrap.addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const b = build();
+    if (b.error) return;
+    submit.disabled = true;
+    submit.textContent = "Arming...";
+    try {
+      const r = await api.arm(t.trader, b.symbol, V.kind, b.params);
+      toast(`Armed ${KIND_LABEL[V.kind].toLowerCase()} ${r.order_id} in shadow mode.`);
+      onArmed();
+    } catch (e) {
+      err.textContent = `The server refused it: ${e.message}`;
+      err.hidden = false;
+    } finally {
+      submit.textContent = "Arm in shadow mode";
+      submit.disabled = false;
+    }
+  });
+  rebuild();
+  return wrap;
+}
+
+// ---------- review panel for delegate / revoke ----------
+function checkLine(c) {
+  return h("div", h(c.ok ? "span.ok" : "span.bad", c.ok ? "pass " : "fail "), h("strong", c.name), c.detail ? h("span.muted", ` ${c.detail}`) : null);
+}
+function reviewPanel(r, which, trader, { onRebuild, onClose, onSent }) {
+  const sim = r.simulation || {};
+  const failed = (r.checks || []).filter((c) => !c.ok);
+  const mine = r.tx_base64 && S.session
+    ? checkTx(r.tx_base64, { payer: S.session.account.address, trader, appKey: S.health && S.health.app_key, which })
+    : [];
+  const mineFailed = mine.filter((c) => !c.ok);
+  const canSign = !!(r.signable && r.tx_base64 && !failed.length && !mineFailed.length && sim.ok && S.session);
+  const note = h("p.small.muted", "Your wallet shows the transaction again before you approve. It may add a priority fee (ComputeBudget) or, in Phantom, Lighthouse guard instructions; anything else is not part of this review. A blockhash lasts about a minute: if the wallet says it expired, rebuild.");
+  const status = h("div");
+  const sign = h("button.plate.plate-red", { type: "button", hidden: !canSign, onclick: async () => {
+    sign.disabled = true;
+    try {
+      const sig = await W.signAndSend(S.session, r.tx_base64);
+      status.replaceChildren(h("p", "Sent by your wallet. Signature ", h("code", sig), " ", h("a", { href: `https://solscan.io/tx/${sig}`, target: "_blank", rel: "noopener noreferrer" }, "View on Solscan")),
+        h("p.sigstatus.muted", "Waiting for confirmation..."), h("div.landed"));
+      onSent(sig);
+    } catch (e) {
+      status.replaceChildren(h("p.bad", `The wallet didn't send it: ${e.message || e}`));
+      sign.disabled = false;
+    }
+  } }, "Sign and send with your wallet");
+  return h("section.panel.review",
+    h("div.panelhead", h("h2", which === "delegate" ? "Review: delegate the app key" : "Review: revoke the app key"),
+      h("button.plate.plate-sm.plate-line", { type: "button", onclick: onClose }, "Close")),
+    h("table.kv",
+      h("tr", h("th", "Instructions"), h("td", (r.instructions || []).map((i) => h("div", h("strong", i.program), ` ${i.name}`, i.detail ? h("span.muted", `: ${i.detail}`) : null)))),
+      h("tr", h("th", "Server checks"), h("td", (r.checks || []).map(checkLine))),
+      h("tr", h("th", "This page decoded the bytes"), h("td", mine.length ? mine.map(checkLine) : h("span.muted", r.tx_base64 ? "connect the owner wallet to check" : "no transaction to decode"))),
+      h("tr", h("th", "Leaves your wallet"), h("td", h("span.mono", fmt.lamports(r.lamports_out)), r.network_fee != null ? h("span.muted.small", `, of which network fee ${fmt.lamports(r.network_fee)}`) : null)),
+      h("tr", h("th", "Simulation"), h("td", sim.ok ? h("span.ok", "succeeded") : h("span.bad", `failed: ${sim.error || "unknown"}`), sim.units != null ? h("span.muted", ` ${fmt.num(sim.units)} compute units`) : null)),
+    ),
+    h("details", h("summary.small.muted", "Simulation logs"), h("pre", (sim.logs || []).join("\n"))),
+    r.stub ? h("p.bad", "Placeholder review from a stub: there is nothing real to sign.") : null,
+    canSign ? null : h("p.bad", !S.session ? "Connect the owner wallet to sign." : "Signing is not offered: a check or the simulation failed."),
+    h("div.row", sign, h("button.plate.plate-line", { type: "button", onclick: onRebuild }, "Rebuild with a fresh blockhash")),
+    canSign ? note : null,
+    status,
+  );
+}
+
+// ---------- boot ----------
+loadHealth();
+W.onWallets((list) => { S.walletList = list; renderWallet(); if (!location.hash || location.hash === "#/") route(); });
+window.addEventListener("hashchange", route);
+renderWallet();
+route();
