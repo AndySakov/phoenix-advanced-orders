@@ -500,7 +500,12 @@ impl<S: Shadow> World<S> {
         }
         let event = self.sim_event(order_id.clone(), &tx, &l.sim);
         self.out.send(Some(&l.trader), event);
-        let Some(i) = self.orders.iter().position(|e| e.view.order_id == order_id) else {
+        // A cancelled or finished order only hears the result.
+        let Some(i) = self
+            .orders
+            .iter()
+            .position(|e| e.view.order_id == order_id && !e.view.state.is_terminal())
+        else {
             return;
         };
         let more = {
