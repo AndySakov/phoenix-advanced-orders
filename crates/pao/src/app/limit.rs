@@ -6,7 +6,7 @@
 //! address, whatever it claims. A loopback request without the header is "direct".
 
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -17,10 +17,24 @@ pub struct Client(pub String);
 impl Client {
     /// `peer` is `None` only when a test drives the router without a socket.
     pub fn of(peer: Option<SocketAddr>, cf_connecting_ip: Option<&str>) -> Self {
-        Self(match peer {
-            Some(p) if !p.ip().is_loopback() => p.ip().to_string(),
-            _ => cf_connecting_ip.unwrap_or("direct").to_string(),
+        Self(match peer.map(|p| p.ip().to_canonical()) {
+            Some(ip) if !ip.is_loopback() => key(ip),
+            _ => match cf_connecting_ip {
+                Some(h) => h.trim().parse().map_or_else(|_| "unparsed".into(), key),
+                None => "direct".into(),
+            },
         })
+    }
+}
+
+/// An IPv4 address, or an IPv6 address's /64: one subscriber usually holds a whole /64.
+fn key(ip: IpAddr) -> String {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => v4.to_string(),
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            format!("{:x}:{:x}:{:x}:{:x}::/64", s[0], s[1], s[2], s[3])
+        }
     }
 }
 
@@ -239,6 +253,20 @@ mod tests {
         );
         assert_eq!(Client::of(Some(local), None).0, "direct");
         assert_eq!(Client::of(Some(lan), Some("203.0.113.9")).0, "192.168.1.9");
+        let mapped: SocketAddr = "[::ffff:127.0.0.1]:50000".parse().unwrap();
+        assert_eq!(
+            Client::of(Some(mapped), Some("203.0.113.9")).0,
+            "203.0.113.9"
+        );
+        assert_eq!(
+            Client::of(Some(local), Some("2001:db8:1:2:aaaa::1")).0,
+            "2001:db8:1:2::/64"
+        );
+        assert_eq!(
+            Client::of(Some(local), Some("2001:db8:1:2:bbbb::9")).0,
+            "2001:db8:1:2::/64"
+        );
+        assert_eq!(Client::of(Some(local), Some("junk")).0, "unparsed");
     }
 
     #[test]
