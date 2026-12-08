@@ -13,6 +13,10 @@ repo root (read-only, public RPC):
   in the same conditional order (`conditional_id` 1).
 - `cargo run --bin pao -- account wallet 88ouqzB3LZH5i7w7Gb9azqKh8dF5GVr31jLCe9mx9iUk`:
   that owner's trader accounts, sorted by pda index then subaccount.
+- `cargo run --bin pao -- account samples SOL`: about 30 s the first time, then cached for
+  5 minutes: 10 delegated traders with a SOL position (trader, side, size), those with a
+  live native stop listed first (`has_stop: true`). `account samples NOPE` prints
+  `unknown market NOPE`.
 - Failure case: `cargo run --bin pao -- account trader 11111111111111111111111111111111`
   prints `no Phoenix trader account at 1111…`.
 
