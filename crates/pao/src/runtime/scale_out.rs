@@ -238,7 +238,7 @@ impl Machine for ScaleOutMachine {
                 out.push(Intent::Step {
                     step: "crossed",
                     detail: format!(
-                        "Phoenix's keeper fills the native leg for level {} (not simulated); backstop due at slot {due}",
+                        "live, Phoenix's keeper would fill the native leg for level {} (not simulated); backstop due at slot {due}",
                         level + 1
                     ),
                 });
@@ -298,13 +298,16 @@ impl Machine for ScaleOutMachine {
                     self.native = Native::Placed(levels);
                     if self.state == OrderState::Armed {
                         self.detail = format!(
-                            "{} native take-profit leg(s) on chain; Phoenix's keeper fills each at its level",
+                            "{} native take-profit leg(s) placed in simulation (shadow mode: nothing sent); live, Phoenix's keeper would fill each at its level",
                             legs.len()
                         );
                     }
                     vec![Intent::Step {
                         step: "placed",
-                        detail: format!("{} native take-profit leg(s) placed", legs.len()),
+                        detail: format!(
+                            "{} native take-profit leg(s) placed in simulation; nothing sent",
+                            legs.len()
+                        ),
                     }]
                 } else {
                     // A level that crossed while the placement was out has no leg: its lots
