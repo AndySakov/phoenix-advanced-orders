@@ -320,7 +320,7 @@ caption { text-align: left; font-weight: 700; padding-bottom: 12px; font-size: 1
 .tx dl div:last-child { border-bottom: 0; }
 .tx dt { font-weight: 600; }
 .tx dd { margin: 0; color: var(--ink-2); }
-.tx dd.n { font: 500 1.05rem var(--mono); color: var(--red-deep); text-align: right; }
+.tx dd.n { font: 500 1.05rem var(--mono); color: var(--ink); text-align: right; }
 .tx-note { padding: 10px 16px 12px; font-size: 0.82rem; color: var(--ink-2); border-top: 1.5px solid var(--ink); }
 
 /* Why */
