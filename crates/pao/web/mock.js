@@ -82,7 +82,7 @@ export function createMock() {
       const t = traders.get(b.trader);
       if (!t) throw new Error("unknown trader");
       if (b.kind !== "drawdown_guard" && !t.positions.some((p) => p.symbol === b.symbol)) throw new Error(`no ${b.symbol} position on this trader`);
-      if (b.kind === "trailing" && !(b.params.trail_bps > 0 && b.params.trail_bps < 10000)) throw new Error("trail_bps must be between 1 and 9999");
+      if ((b.kind === "trailing" || b.kind === "bracket") && !(b.params.trail_bps >= 1 && b.params.trail_bps <= 5000)) throw new Error("trail_bps must be between 1 and 5000");
       const id = `ord-${++seq}`;
       const o = { view: { order_id: id, trader: b.trader, symbol: b.symbol, kind: b.kind, params: b.params, state: "armed", detail: "armed in shadow mode", created_ms: Date.now() }, high: null, stop: null, last: 0 };
       orders.set(id, o);
@@ -104,7 +104,12 @@ export function createMock() {
       routes.find((r) => r[0] === "POST" && String(r[1]).includes("orders"))[2]([], { trader: t.trader, symbol: "SOL", kind: "cross", params: { ref_symbol: "BTC", direction: "below", level: round(marks.BTC * 0.995), action: { close_pct: 50 } } });
       return { session_id: sid, trader: t.trader };
     }],
-    ["GET", /^\/api\/fees$/, () => ({ builder: BUILDER, onboarded: false, simulated_builder_fees_usdc: fees, fills })],
+    ["GET", /^\/api\/fees$/, (_, __, q) => {
+      const out = { builder: BUILDER, onboarded: false, status: { registered: true, fee_bps: 5, can_deposit: false }, simulated_builder_fees_usdc: fees, fills };
+      const v = Number(q.get("volume"));
+      if (v > 0) { const pf = v * 0.0004; out.estimate = { volume_usdc: v, phoenix_taker_fee_bps: 4, phoenix_fee_usdc: pf, builder_fee_bps: 5, builder_fee_usdc: (v - pf) * 0.0005 }; }
+      return out;
+    }],
   ];
 
   function step() {
