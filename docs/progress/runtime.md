@@ -47,3 +47,23 @@ Findings:
 Not verified:
 - The live feed path in the runtime against Phoenix's WebSocket (the subscription code is
   `feed::subscribe`, already used by `pao demo --live`).
+
+## PR 2: the demo at today's prices (2026-12-08)
+
+- The demo rebases the tape onto each market's mark now (a 5 s read of Phoenix's mark feed
+  at `start_demo`): every mark is scaled by `mark now / first recorded mark` and rounded to
+  the tick, and the cross level with BTC's factor. A `source` step (kind `demo`,
+  order_id = session id) says so first, with each market's factor. If no live mark comes,
+  it replays as recorded and says closes may not fill.
+- Before: SOL 59.02 now vs 61.87 on the tape, so every close was limited ~4.5% above today's
+  bids: "no fill", a demo artefact. After (mainnet run): the ratchet simulates OK (stop 58.92
+  on chain after) and closes reach Phoenix's matching, where they fail with
+  `TraderCapabilityDenied`: our builder's trader account isn't onboarded. The sim error now
+  says that in plain words.
+- A demo stops each backstop after 3 closes that leave the position open (state `error`,
+  detail says a live order keeps retrying). Live orders are unchanged.
+
+BLOCKED: Temi: with our builder every demo close fails `TraderCapabilityDenied` until
+Phoenix onboards `27M9Ac…`. `pao demo --stand-in-builder` shows fills with someone else's
+registered builder (public key only, labelled). Should the app's demo do the same, labelled
+"stand-in builder"? I can add it in one small PR; until then the demo shows the real failure.
