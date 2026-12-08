@@ -18,6 +18,8 @@ pub(crate) struct Ctx<'a> {
     pub metadata: &'a PhoenixMetadata,
     pub marks: &'a BTreeMap<String, u64>,
     pub positions: &'a BTreeMap<String, i64>,
+    /// Phoenix's margin and funding for the trader, for kinds that act on them.
+    pub health: Option<&'a super::HealthRead>,
     /// When the mark being handled arrived (Unix milliseconds): the wall clock live, the
     /// recorded arrival time in a replay.
     pub now_ms: u64,
@@ -217,9 +219,26 @@ pub(crate) fn build(
             at_unix_ms,
             close_pct,
         } => super::orders::time_exit(symbol, side, *at_unix_ms, *close_pct, order_id),
-        OrderSpec::LiquidationBuffer { .. } | OrderSpec::FundingGuard { .. } => {
-            Err(format!("{} orders aren't in the runtime yet", spec.kind()))
-        }
+        OrderSpec::LiquidationBuffer {
+            min_margin_ratio,
+            trim_pct,
+        } => Ok(Box::new(super::health::BufferOrder::new(
+            symbol,
+            order_id,
+            *min_margin_ratio,
+            *trim_pct,
+        )?)),
+        OrderSpec::FundingGuard {
+            max_funding_bps_per_hour,
+            sustain_minutes,
+            close_pct,
+        } => Ok(Box::new(super::health::FundingOrder::new(
+            symbol,
+            order_id,
+            *max_funding_bps_per_hour,
+            *sustain_minutes,
+            *close_pct,
+        )?)),
         OrderSpec::DrawdownGuard { .. } => unreachable!("built before the position check"),
     }
 }
