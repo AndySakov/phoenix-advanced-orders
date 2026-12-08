@@ -162,38 +162,49 @@ pub struct OrderFees {
     pub builder_fee_usdc: f64,
 }
 
-/// Every simulated fill, in the order recorded. Nothing here was sent: each fill is what a
-/// `simulateTransaction` against mainnet reported.
+/// The simulated fills, totalled overall and per order, keeping the last [`Ledger::KEPT`] for
+/// display. Nothing here was sent: each fill is what a `simulateTransaction` against mainnet
+/// reported.
 #[derive(Clone, Debug, Default)]
 pub struct Ledger {
-    entries: Vec<LedgerEntry>,
+    recent: std::collections::VecDeque<LedgerEntry>,
+    fills: usize,
+    builder_fees_usdc: f64,
+    by_order: BTreeMap<String, OrderFees>,
 }
 
 impl Ledger {
+    pub const KEPT: usize = 500;
+
     pub fn record(&mut self, entry: LedgerEntry) {
-        self.entries.push(entry);
+        self.fills += 1;
+        self.builder_fees_usdc += entry.fill.builder_fee_usdc;
+        let o = self.by_order.entry(entry.order_id.clone()).or_default();
+        o.fills += 1;
+        o.quote_usdc += entry.fill.quote_usdc;
+        o.phoenix_fee_usdc += entry.fill.phoenix_fee_usdc;
+        o.builder_fee_usdc += entry.fill.builder_fee_usdc;
+        if self.recent.len() == Self::KEPT {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(entry);
     }
 
-    pub fn entries(&self) -> &[LedgerEntry] {
-        &self.entries
+    /// The last [`Ledger::KEPT`] fills, oldest first.
+    pub fn entries(&self) -> impl Iterator<Item = &LedgerEntry> {
+        self.recent.iter()
+    }
+
+    pub fn fills(&self) -> usize {
+        self.fills
     }
 
     pub fn simulated_builder_fees_usdc(&self) -> f64 {
-        self.entries
-            .iter()
-            .fold(0.0, |total, e| total + e.fill.builder_fee_usdc)
+        self.builder_fees_usdc
     }
 
-    pub fn by_order(&self) -> BTreeMap<String, OrderFees> {
-        let mut out: BTreeMap<String, OrderFees> = BTreeMap::new();
-        for e in &self.entries {
-            let o = out.entry(e.order_id.clone()).or_default();
-            o.fills += 1;
-            o.quote_usdc += e.fill.quote_usdc;
-            o.phoenix_fee_usdc += e.fill.phoenix_fee_usdc;
-            o.builder_fee_usdc += e.fill.builder_fee_usdc;
-        }
-        out
+    pub fn by_order(&self) -> &BTreeMap<String, OrderFees> {
+        &self.by_order
     }
 }
 
@@ -303,9 +314,9 @@ impl FeesView {
             onboarded: status.as_ref().is_some_and(|s| s.onboarded),
             status,
             simulated_builder_fees_usdc: ledger.simulated_builder_fees_usdc(),
-            fills: ledger.entries().len(),
-            by_order: ledger.by_order(),
-            entries: ledger.entries().to_vec(),
+            fills: ledger.fills(),
+            by_order: ledger.by_order().clone(),
+            entries: ledger.entries().cloned().collect(),
             estimate: None,
         }
     }
@@ -337,7 +348,14 @@ impl StatusCache {
                 return status.clone();
             }
         }
-        let status = builder_status(rpc, self.builder).await.ok();
+        // The RPC client retries for up to about a minute: don't hold the API that long.
+        let status = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            builder_status(rpc, self.builder),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok);
         *last = Some((std::time::Instant::now(), status.clone()));
         status
     }
@@ -615,6 +633,19 @@ mod tests {
             ts_ms: 2,
             fill: fill(builder),
         }
+    }
+
+    #[test]
+    fn the_ledger_keeps_the_last_entries_and_totals_them_all() {
+        let mut l = Ledger::default();
+        for i in 0..=Ledger::KEPT {
+            l.record(entry(&format!("o{}", i % 2), 0.5));
+        }
+        assert_eq!(l.fills(), 501);
+        assert_eq!(l.simulated_builder_fees_usdc(), 250.5);
+        assert_eq!(l.by_order()["o0"].fills, 251);
+        assert_eq!(l.entries().count(), 500);
+        assert_eq!(l.entries().next().unwrap().order_id, "o1");
     }
 
     #[test]
