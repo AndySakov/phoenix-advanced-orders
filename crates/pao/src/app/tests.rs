@@ -391,16 +391,44 @@ async fn a_foreign_page_cant_change_anything() {
 }
 
 #[tokio::test]
-async fn a_demo_needs_a_json_body_and_at_most_four_run_at_once() {
+async fn a_demo_needs_a_json_body_and_runs_one_per_client_four_in_all() {
     let app = app();
     let (status, _) = call(&app, "POST", "/api/demo", None).await;
     assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    let ip = |i: u8| format!("203.0.113.{i}");
     for i in 1..=4 {
-        let (status, body) = call(&app, "POST", "/api/demo", Some(json!({}))).await;
+        let (status, body) = call_with(
+            &app,
+            "POST",
+            "/api/demo",
+            Some(json!({})),
+            &[("cf-connecting-ip", &ip(i))],
+        )
+        .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["session_id"], format!("s{i}"));
     }
-    let (status, body) = call(&app, "POST", "/api/demo", Some(json!({ "speed": 4 }))).await;
+    let (status, body) = call_with(
+        &app,
+        "POST",
+        "/api/demo",
+        Some(json!({})),
+        &[("cf-connecting-ip", &ip(1))],
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        body["error"],
+        "your demo is still running: watch it or wait for it to end"
+    );
+    let (status, body) = call_with(
+        &app,
+        "POST",
+        "/api/demo",
+        Some(json!({})),
+        &[("cf-connecting-ip", &ip(5))],
+    )
+    .await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(
         body["error"],
@@ -476,27 +504,32 @@ async fn a_public_client_over_its_rate_is_told_when_to_retry() {
 }
 
 #[tokio::test]
-async fn a_trader_holds_at_most_twenty_live_orders() {
+async fn a_client_holds_at_most_twenty_live_orders() {
     let app = app();
     let order = json!({ "trader": TRADER, "symbol": "SOL", "kind": "drawdown_guard", "params": { "max_loss_usdc": 10.0 } });
-    for i in 0..20 {
-        // Spread over clients so the rate limit isn't what refuses.
-        let ip = format!("198.51.100.{i}");
-        let (status, _) = call_with(
-            &app,
-            "POST",
-            "/api/orders",
-            Some(order.clone()),
-            &[("cf-connecting-ip", &ip)],
-        )
-        .await;
+    let me = [("cf-connecting-ip", "198.51.100.1")];
+    for _ in 0..20 {
+        let (status, _) = call_with(&app, "POST", "/api/orders", Some(order.clone()), &me).await;
         assert_eq!(status, StatusCode::OK);
     }
-    let (status, body) = call(&app, "POST", "/api/orders", Some(order.clone())).await;
+    // The rate limit's burst is spent too: wait for a token so the cap is what refuses.
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    let (status, body) = call_with(&app, "POST", "/api/orders", Some(order.clone()), &me).await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
-    assert_eq!(body["error"], "20 orders are already live on this trader");
+    assert_eq!(
+        body["error"],
+        "you have 20 live orders: cancel one to arm another"
+    );
     let (status, _) = call(&app, "DELETE", "/api/orders/o1", None).await;
     assert_eq!(status, StatusCode::OK);
-    let (status, _) = call(&app, "POST", "/api/orders", Some(order)).await;
+    // Someone else can still arm on the same trader.
+    let (status, _) = call_with(
+        &app,
+        "POST",
+        "/api/orders",
+        Some(order),
+        &[("cf-connecting-ip", "198.51.100.2")],
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
 }

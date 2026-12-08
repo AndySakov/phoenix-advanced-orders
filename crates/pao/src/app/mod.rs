@@ -13,7 +13,6 @@ use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -22,7 +21,7 @@ use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{delete, get, post};
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use futures::Stream;
 use serde::Deserialize;
 use serde_json::json;
@@ -40,9 +39,11 @@ pub const GH_PAGES_ORIGIN: &str = "https://andysakov.github.io";
 pub const LANDING_ORIGIN: &str = "https://ratchet.teminife.com";
 const MAX_BODY: usize = 16 * 1024;
 const MAX_DEMOS: usize = 4;
+const MAX_DEMOS_PER_CLIENT: usize = 1;
 const MAX_STREAMS: usize = 200;
+const MAX_STREAMS_PER_CLIENT: usize = 8;
 const MAX_ORDERS: usize = 2_000;
-const MAX_LIVE_ORDERS_PER_TRADER: usize = 20;
+const MAX_LIVE_ORDERS_PER_CLIENT: usize = 20;
 const TAPE: &str = "data/marks/sol-btc-fresh-600s.det";
 
 pub struct Config {
@@ -80,8 +81,8 @@ pub struct AppState {
     app_key: String,
     access: Arc<Access>,
     limiter: Arc<limit::Limiter>,
-    demos: Arc<AtomicUsize>,
-    streams: Arc<AtomicUsize>,
+    demos: Arc<limit::Slots>,
+    streams: Arc<limit::Slots>,
 }
 
 /// Who may call: the `Host` values this server answers to (anything else is DNS
@@ -139,6 +140,8 @@ pub fn public_host(s: &str) -> anyhow::Result<String> {
 #[derive(Default)]
 struct Inner {
     orders: BTreeMap<String, OrderView>,
+    /// Who placed each order, for the per-client cap.
+    placed_by: BTreeMap<String, String>,
     next_id: u64,
     next_session: u64,
 }
@@ -161,8 +164,8 @@ impl AppState {
             app_key: app_key.to_string(),
             access: Arc::new(access),
             limiter: Arc::default(),
-            demos: Arc::default(),
-            streams: Arc::default(),
+            demos: limit::Slots::new(MAX_DEMOS_PER_CLIENT, MAX_DEMOS),
+            streams: limit::Slots::new(MAX_STREAMS_PER_CLIENT, MAX_STREAMS),
         }
     }
 
@@ -214,13 +217,20 @@ pub fn router(state: AppState, web_dir: &std::path::Path) -> Router {
 /// a page, so it passes), and a client over its rate.
 async fn guard(
     State(state): State<AppState>,
-    req: axum::extract::Request,
+    mut req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
-    if let Err(refused) = check(&state, req.method(), req.uri().path(), req.headers()) {
-        return refused.into_response();
+    let peer = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<SocketAddr>>()
+        .map(|c| c.0);
+    match check(&state, req.method(), req.uri().path(), req.headers(), peer) {
+        Ok(client) => {
+            req.extensions_mut().insert(client);
+            next.run(req).await
+        }
+        Err(refused) => refused,
     }
-    next.run(req).await
 }
 
 fn check(
@@ -228,7 +238,8 @@ fn check(
     method: &Method,
     path: &str,
     headers: &axum::http::HeaderMap,
-) -> Result<(), Response> {
+    peer: Option<SocketAddr>,
+) -> Result<limit::Client, Response> {
     let header = |name| headers.get(name).and_then(|v| v.to_str().ok());
     let mut host = headers.get_all(header::HOST).iter();
     let one_host = match (host.next(), host.next()) {
@@ -246,10 +257,12 @@ fn check(
     if changes && header(header::ORIGIN).is_some_and(|o| !state.access.origin_ok(o)) {
         return Err(ApiError(StatusCode::FORBIDDEN, "forbidden origin".into()).into_response());
     }
-    let client =
-        header(axum::http::HeaderName::from_static("cf-connecting-ip")).unwrap_or("direct");
+    let client = limit::Client::of(
+        peer,
+        header(axum::http::HeaderName::from_static("cf-connecting-ip")),
+    );
     if let Err(secs) = state.limiter.take(
-        client,
+        &client.0,
         limit::Class::of(method, path),
         std::time::Instant::now(),
     ) {
@@ -262,7 +275,7 @@ fn check(
             .insert(header::RETRY_AFTER, HeaderValue::from(secs));
         return Err(r);
     }
-    Ok(())
+    Ok(client)
 }
 
 fn cors(access: Arc<Access>) -> CorsLayer {
@@ -318,7 +331,11 @@ pub async fn serve(config: Config) -> anyhow::Result<()> {
         println!("  also answering as https://{h}");
     }
     println!("Every transaction is simulated against mainnet; nothing is sent from here.");
-    axum::serve(listener, app).await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await?;
     Ok(())
 }
 
@@ -399,6 +416,7 @@ async fn revoke(Json(req): Json<OwnerTrader>) -> Result<Json<Review>, ApiError> 
 
 async fn create_order(
     State(state): State<AppState>,
+    Extension(client): Extension<limit::Client>,
     Json(req): Json<NewOrder>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let trader = pubkey(&req.trader, "trader")?.to_string();
@@ -410,16 +428,17 @@ async fn create_order(
     let order = {
         let mut inner = state.inner.lock().expect("unpoisoned");
         let live = |o: &OrderView| matches!(o.state, OrderState::Armed | OrderState::Fired);
-        if inner
-            .orders
-            .values()
-            .filter(|o| o.trader == trader && live(o))
-            .count()
-            >= MAX_LIVE_ORDERS_PER_TRADER
-        {
+        let mine = inner
+            .placed_by
+            .iter()
+            .filter(|(id, c)| **c == client.0 && inner.orders.get(*id).is_some_and(live))
+            .count();
+        if mine >= MAX_LIVE_ORDERS_PER_CLIENT {
             return Err(ApiError(
                 StatusCode::TOO_MANY_REQUESTS,
-                format!("{MAX_LIVE_ORDERS_PER_TRADER} orders are already live on this trader"),
+                format!(
+                    "you have {MAX_LIVE_ORDERS_PER_CLIENT} live orders: cancel one to arm another"
+                ),
             ));
         }
         if inner.orders.len() >= MAX_ORDERS {
@@ -434,6 +453,7 @@ async fn create_order(
                     ApiError(StatusCode::SERVICE_UNAVAILABLE, "order book is full".into())
                 })?;
             inner.orders.remove(&oldest);
+            inner.placed_by.remove(&oldest);
         }
         inner.next_id += 1;
         let order = OrderView {
@@ -446,6 +466,9 @@ async fn create_order(
             created_ms: now_ms(),
         };
         inner.orders.insert(order.order_id.clone(), order.clone());
+        inner
+            .placed_by
+            .insert(order.order_id.clone(), client.0.clone());
         order
     };
     let id = order.order_id.clone();
@@ -500,6 +523,7 @@ async fn cancel_order(
 
 async fn demo(
     State(state): State<AppState>,
+    Extension(client): Extension<limit::Client>,
     Json(req): Json<DemoRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     if let Some(t) = &req.trader {
@@ -509,14 +533,19 @@ async fn demo(
     if !(speed.is_finite() && (0.5..=64.0).contains(&speed)) {
         return Err(bad("speed must be 0.5..=64"));
     }
-    let running = state.demos.fetch_add(1, Ordering::SeqCst);
-    if running >= MAX_DEMOS {
-        state.demos.fetch_sub(1, Ordering::SeqCst);
-        return Err(ApiError(
+    let slot = state.demos.take(&client).map_err(|r| {
+        ApiError(
             StatusCode::TOO_MANY_REQUESTS,
-            format!("{MAX_DEMOS} demos are already running: wait for one to finish"),
-        ));
-    }
+            match r {
+                limit::Refused::Client => {
+                    "your demo is still running: watch it or wait for it to end".into()
+                }
+                limit::Refused::Everyone => {
+                    format!("{MAX_DEMOS} demos are already running: wait for one to finish")
+                }
+            },
+        )
+    })?;
     let session_id = {
         let mut inner = state.inner.lock().expect("unpoisoned");
         inner.next_session += 1;
@@ -524,8 +553,8 @@ async fn demo(
     };
     let (s, id) = (state.clone(), session_id.clone());
     tokio::spawn(async move {
-        stub::replay_marks(s.clone(), id, speed).await;
-        s.demos.fetch_sub(1, Ordering::SeqCst);
+        stub::replay_marks(s, id, speed).await;
+        drop(slot);
     });
     Ok(Json(json!({ "session_id": session_id })))
 }
@@ -538,6 +567,7 @@ struct StreamQuery {
 
 async fn stream(
     State(state): State<AppState>,
+    Extension(client): Extension<limit::Client>,
     Query(q): Query<StreamQuery>,
 ) -> Result<Sse<impl Stream<Item = Result<SseEvent, Infallible>>>, ApiError> {
     let topic = match (q.trader, q.session) {
@@ -545,11 +575,15 @@ async fn stream(
         (None, Some(s)) => Topic::Session(s),
         _ => return Err(bad("give one of trader= or session=")),
     };
-    let slot = StreamSlot::take(&state.streams).ok_or_else(|| {
-        ApiError(
+    let slot = state.streams.take(&client).map_err(|r| match r {
+        limit::Refused::Client => ApiError(
+            StatusCode::TOO_MANY_REQUESTS,
+            format!("you have {MAX_STREAMS_PER_CLIENT} streams open: close one"),
+        ),
+        limit::Refused::Everyone => ApiError(
             StatusCode::SERVICE_UNAVAILABLE,
             format!("{MAX_STREAMS} streams are open: try again shortly"),
-        )
+        ),
     })?;
     let rx = state.events.subscribe();
     let ticker = matches!(topic, Topic::Trader(_)).then(|| {
@@ -580,25 +614,6 @@ async fn stream(
         },
     );
     Ok(Sse::new(s).keep_alive(KeepAlive::default()))
-}
-
-/// One open stream, counted against [`MAX_STREAMS`] until dropped.
-struct StreamSlot(Arc<AtomicUsize>);
-
-impl StreamSlot {
-    fn take(open: &Arc<AtomicUsize>) -> Option<Self> {
-        if open.fetch_add(1, Ordering::SeqCst) >= MAX_STREAMS {
-            open.fetch_sub(1, Ordering::SeqCst);
-            return None;
-        }
-        Some(Self(open.clone()))
-    }
-}
-
-impl Drop for StreamSlot {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
-    }
 }
 
 async fn fees() -> Json<Fees> {
