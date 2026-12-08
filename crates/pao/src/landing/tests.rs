@@ -325,14 +325,99 @@ async fn fee_is_the_75th_percentile_of_fees_on_the_writable_accounts() {
         &[(H1, 150)],
         vec![Plan::lands_after(0, status(1, Confirmation::Confirmed))],
     )
-    .with(|f| f.fees = vec![100, 0, 50, 30, 20, 10, 90, 80, 70, 60, 40]);
+    .with(|f| {
+        f.fees = vec![
+            100_000, 0, 50_000, 30_000, 20_000, 10_000, 90_000, 80_000, 70_000, 60_000, 40_000,
+        ]
+    });
     let signer = FakeSigner::default();
     land_with(&rpc, &signer, build, fast()).await.unwrap();
-    assert_eq!(price_of(&signer.signed()[0]), vec![80]);
+    assert_eq!(price_of(&signer.signed()[0]), vec![80_000]);
     assert_eq!(
         rpc.0.lock().unwrap().fee_queries,
         vec![vec![PAYER, WRITABLE]]
     );
+}
+
+#[test]
+fn fee_never_goes_under_the_floor() {
+    assert_eq!(pick_price(&[]), 10_000);
+    assert_eq!(pick_price(&[0; 150]), 10_000);
+    assert_eq!(pick_price(&[0, 0, 0, 9_999]), 10_000);
+    assert_eq!(pick_price(&[0, 0, 0, 10_001]), 10_000);
+    assert_eq!(pick_price(&[0, 0, 10_001, 10_001]), 10_001);
+}
+
+#[tokio::test]
+async fn an_idle_market_still_pays_the_floor() {
+    let rpc = FakeRpc::new(
+        &[(H1, 150)],
+        vec![Plan::lands_after(0, status(1, Confirmation::Confirmed))],
+    )
+    .with(|f| f.fees = vec![0; 150]);
+    let signer = FakeSigner::default();
+    land_with(&rpc, &signer, build, fast()).await.unwrap();
+    // 10_000 micro-lamports per CU * 200_000 CU = 2_000 lamports.
+    assert_eq!(price_of(&signer.signed()[0]), vec![10_000]);
+}
+
+#[test]
+fn the_cap_wins_over_the_floor() {
+    assert_eq!(cap_price(pick_price(&[]), 100_000_000), 5_000);
+}
+
+#[tokio::test]
+async fn the_signer_gets_the_exact_transaction_that_is_sent() {
+    let rpc = FakeRpc::new(
+        &[(H1, 150)],
+        vec![Plan::lands_after(0, status(1, Confirmation::Confirmed))],
+    )
+    .with(|f| f.fees = vec![25_000]);
+    let seen = Mutex::new(Vec::new());
+    let signer = Seeing(&seen, FakeSigner::default());
+    land_with(&rpc, &signer, build, fast()).await.unwrap();
+    let seen = seen.into_inner().unwrap();
+    assert_eq!(seen.len(), 1);
+    let sent = from_wire(&rpc.sent()[0]).unwrap();
+    assert_eq!(seen[0].message, sent.message);
+    assert_eq!(*seen[0].message.recent_blockhash(), H1);
+    assert_eq!(price_of(&seen[0]), vec![25_000]);
+    assert_eq!(compute_limit(&seen[0].message), 200_000);
+}
+
+#[tokio::test]
+async fn a_signer_that_refuses_ends_landing_with_nothing_sent() {
+    let rpc = FakeRpc::new(&[(H1, 150), (H2, 300)], vec![]);
+    let err = land_with(&rpc, &Refusing, build, fast()).await.unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "simulation of the final transaction failed"
+    );
+    assert!(err.downcast_ref::<LandError>().is_none());
+    assert!(rpc.sent().is_empty());
+    assert_eq!(rpc.log(), vec!["blockhash 150".to_string()]);
+}
+
+/// Records what it is asked to sign, then signs like [`FakeSigner`].
+struct Seeing<'a>(&'a Mutex<Vec<VersionedTransaction>>, FakeSigner);
+
+impl LiveSigner for Seeing<'_> {
+    fn sign(
+        &self,
+        tx: VersionedTransaction,
+    ) -> BoxFuture<'_, anyhow::Result<VersionedTransaction>> {
+        self.0.lock().unwrap().push(tx.clone());
+        self.1.sign(tx)
+    }
+}
+
+/// Refuses as a signer does when its simulation of the final transaction fails.
+struct Refusing;
+
+impl LiveSigner for Refusing {
+    fn sign(&self, _: VersionedTransaction) -> BoxFuture<'_, anyhow::Result<VersionedTransaction>> {
+        Box::pin(async { anyhow::bail!("simulation of the final transaction failed") })
+    }
 }
 
 #[tokio::test]
