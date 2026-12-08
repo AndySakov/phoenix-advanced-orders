@@ -14,7 +14,7 @@ Static UI in `crates/pao/web/` (index.html, app.css, app.js, api.js, wallet.js, 
 
 ## Safety
 - `?api=` accepts only the page's own origin, loopback (127.0.0.1, localhost, [::1]) or https `*.ratchet.teminife.com`; anything else is ignored and the footer says so.
-- Before offering Sign, the page decodes `tx_base64` itself (`txcheck.js`) and requires: no lookup tables, the connected wallet is the only signer and pays, only Phoenix and ComputeBudget programs, every Phoenix instruction names the trader, and exactly one `delegate_trader` whose new authority (account 5) is the health `app_key` for delegate or the wallet for revoke. Tests: `node --test crates/pao/web-tests/`.
+- Before offering Sign, the page decodes `tx_base64` itself (`txcheck.js`) and requires the exact pinned instructions: legacy, no lookup tables, no trailing bytes, the wallet the only signer and payer, Phoenix `delegate_trader` with every account in its slot (new authority = health `app_key` for delegate, the wallet for revoke), plus `update_trader_preference_bits` with the swap-off toggle on a delegate, and nothing else (no ComputeBudget: the wallet adds and shows its own fee). The app key comes from the server, which generates it per instance, so it cannot be pinned in the page; the Review names it as the key that will trade. Tests: `node --test crates/pao/web-tests/`.
 - Stub data from the server (`stub: true`, `health.stubs`) is labeled "placeholder" in the UI.
 
 ## Open

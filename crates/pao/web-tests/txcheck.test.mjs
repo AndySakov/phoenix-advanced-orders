@@ -1,38 +1,85 @@
-globalThis.window = { addEventListener() {}, dispatchEvent() {} };
-globalThis.CustomEvent = class { constructor(n, o) { this.detail = o?.detail; } };
 import test from "node:test";
 import assert from "node:assert/strict";
-const { check } = await import("../web/txcheck.js");
+
+globalThis.window = { addEventListener() {}, dispatchEvent() {} };
+globalThis.CustomEvent = class { constructor(n, o) { this.detail = o?.detail; } };
+const { check, expected, PHOENIX } = await import("../web/txcheck.js");
+
 const A = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
-const dec = (s) => { let n = 0n; for (const c of s) n = n * 58n + BigInt(A.indexOf(c)); const out = []; while (n > 0n) { out.unshift(Number(n & 255n)); n >>= 8n; } for (const c of s) { if (c === "1") out.unshift(0); else break; } while (out.length < 32) out.unshift(0); return out; };
-const PHX = "EtrnLzgbS7nMMy5fbD42kXiUzGg8XQzJ972Xtk1cjWih";
-const payer = "FcweyJuwZBfkPfvvwu7gGi2LzvebgJZKvCAKnDEWaUA8", trader = "2zskx2iyCvb6Stg7RBZkt1f6MrF4dpYtMG3yMvKwqtUZ", app = "GdxfTLSsdSY37G6fZoYtdGDSfgFnbT2EmRpuePZxWShS", log = "8nccjm9jfLCCLvwEsuWy9N6Afanv32FkCBSvryuZeQc5", cfg = "L2TExMFKdjpN9kozasaurPirfHy9P8sbXoAN1qA3S95";
-function tx(newAuth, extraProgram) {
-  const keys = [payer, trader, PHX, log, cfg, newAuth, ...(extraProgram ? [extraProgram] : [])];
-  const b = [1, ...Array(64).fill(0), 1, 0, keys.length - 2, keys.length, ...keys.flatMap(dec), ...Array(32).fill(7)];
-  const ixs = [[2, [2, 3, 4, 0, 1, 5], [0x03, 0xa4, 0xc0, 0x6a, 0x77, 0x5b, 0x7a, 0xe0]]];
-  if (extraProgram) ixs.push([6, [0], [1]]);
-  b.push(ixs.length);
-  for (const [p, a, d] of ixs) b.push(p, a.length, ...a, d.length, ...d);
+function b58decode(s) {
+  let n = 0n;
+  for (const c of s) n = n * 58n + BigInt(A.indexOf(c));
+  const out = [];
+  while (n > 0n) { out.unshift(Number(n & 255n)); n >>= 8n; }
+  for (const c of s) { if (c === "1") out.unshift(0); else break; }
+  while (out.length < 32) out.unshift(0);
+  return out;
+}
+
+const payer = "FcweyJuwZBfkPfvvwu7gGi2LzvebgJZKvCAKnDEWaUA8";
+const trader = "EqnDH7VgPmY4bbtgUkCirb4cy3DzfuX41W5r3dBdTurU";
+const appKey = "HSqmFVWx9YtLjgw9VSZCJB9HPD5vpMNi3Cdgqgj9WBmb";
+const other = "F1ightu9cujFYo34k9CabifLrJT8qzfDVM2Q7BqhJn2W";
+
+// A legacy transaction with one zeroed signature, payer first, from instruction specs.
+function build(ixs, { signers = 1, extra = [] } = {}) {
+  const keys = [payer];
+  const idx = (k) => { let i = keys.indexOf(k); if (i < 0) { keys.push(k); i = keys.length - 1; } return i; };
+  const enc = ixs.map((ix) => [idx(ix.program), ix.accounts.map(idx), ix.data]);
+  const b = [signers, ...Array(64 * signers).fill(0), signers, 0, 0, keys.length, ...keys.flatMap(b58decode), ...Array(32).fill(7), enc.length];
+  for (const [p, a, d] of enc) b.push(p, a.length, ...a, d.length, ...d);
+  b.push(...extra);
   return Buffer.from(b).toString("base64");
 }
+const pinned = (which, auth = appKey) => expected({ payer, trader, appKey: auth, which }).map((e) => ({ program: PHOENIX, ...e }));
 const failed = (r) => r.filter((c) => !c.ok).map((c) => c.name);
+const want = (which) => ({ payer, trader, appKey, which });
 
-test("a delegate to the app key passes every check", () => {
-  assert.deepEqual(failed(check(tx(app), { payer, trader, appKey: app, which: "delegate" })), []);
+test("the pinned delegate passes every check", () => {
+  assert.deepEqual(failed(check(build(pinned("delegate")), want("delegate"))), []);
 });
-test("a revoke back to the owner passes every check", () => {
-  assert.deepEqual(failed(check(tx(payer), { payer, trader, appKey: app, which: "revoke" })), []);
+
+test("the pinned revoke passes every check", () => {
+  assert.deepEqual(failed(check(build(pinned("revoke")), want("revoke"))), []);
 });
+
 test("a delegate to any other key fails", () => {
-  assert.deepEqual(failed(check(tx(log), { payer, trader, appKey: app, which: "delegate" })), ["sets the position authority to the app key"]);
+  assert.deepEqual(failed(check(build(pinned("delegate", other)), want("delegate"))), ["Phoenix delegate_trader"]);
 });
-test("a call to another program fails", () => {
-  assert.deepEqual(failed(check(tx(app, "11111111111111111111111111111111"), { payer, trader, appKey: app, which: "delegate" })), ["only Phoenix and ComputeBudget"]);
+
+test("a delegate without turning swaps off fails", () => {
+  assert.deepEqual(failed(check(build(pinned("delegate").slice(0, 1)), want("delegate"))),
+    ["exactly 2 instruction(s)", "Phoenix update_trader_preference_bits (swaps off)"]);
 });
+
+test("an extra instruction from another program fails", () => {
+  const ixs = [...pinned("revoke"), { program: "11111111111111111111111111111111", accounts: [payer, other], data: [2, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0] }];
+  assert.deepEqual(failed(check(build(ixs), want("revoke"))), ["exactly 1 instruction(s)"]);
+});
+
+test("a compute-budget instruction from the server fails", () => {
+  const ixs = [{ program: "ComputeBudget111111111111111111111111111111", accounts: [], data: [3, 1, 0, 0, 0, 0, 0, 0, 0] }, ...pinned("revoke")];
+  assert.deepEqual(failed(check(build(ixs), want("revoke"))), ["exactly 1 instruction(s)", "Phoenix delegate_trader"]);
+});
+
+test("changed instruction data fails", () => {
+  const ixs = pinned("delegate");
+  ixs[1] = { ...ixs[1], data: [...ixs[1].data.slice(0, -1), 1] };
+  assert.deepEqual(failed(check(build(ixs), want("delegate"))), ["Phoenix update_trader_preference_bits (swaps off)"]);
+});
+
+test("trailing bytes fail", () => {
+  assert.deepEqual(failed(check(build(pinned("revoke"), { extra: [0] }), want("revoke"))), ["nothing after the message"]);
+});
+
+test("a second signer fails", () => {
+  assert.deepEqual(failed(check(build(pinned("revoke"), { signers: 2 }), want("revoke"))), ["your wallet is the only signer and pays"]);
+});
+
 test("a transaction another wallet pays for fails", () => {
-  assert.deepEqual(failed(check(tx(app), { payer: app, trader, appKey: app, which: "delegate" })), ["your wallet pays and signs"]);
+  assert.ok(failed(check(build(pinned("revoke")), { ...want("revoke"), payer: other })).includes("your wallet is the only signer and pays"));
 });
+
 test("bytes that don't decode fail", () => {
-  assert.deepEqual(failed(check("AAAA", { payer, trader, appKey: app, which: "delegate" })), ["decodes"]);
+  assert.deepEqual(failed(check("AAAA", want("delegate"))), ["decodes"]);
 });
