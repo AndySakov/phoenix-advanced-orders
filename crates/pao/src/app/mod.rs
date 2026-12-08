@@ -161,7 +161,10 @@ pub fn router(state: AppState, web_dir: &std::path::Path) -> Router {
         .route("/api/demo", post(demo))
         .route("/api/stream", get(stream))
         .route("/api/fees", get(fees))
-        .merge(alerts::router(&state.events, alerts::Policy::from_env()))
+        .merge(alerts::router(
+            state.runtime.published(),
+            alerts::Policy::from_env(),
+        ))
         .layer(RequestBodyLimitLayer::new(MAX_BODY))
         .layer(cors(state.access.clone()));
     let app = if web_dir.join("index.html").is_file() {
