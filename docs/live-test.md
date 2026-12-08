@@ -32,3 +32,8 @@ Until `pao app` serves the UI: `python3 -m http.server 8411 --bind 127.0.0.1 -d 
 - `curl -XPOST -H 'content-type: application/json' -d '{"speed":16}' http://127.0.0.1:8400/api/demo`
   returns a `session_id`; open `/api/stream?session=<id>` to see the tape's SOL and BTC marks.
 - http://127.0.0.1:8400/api/trader/not-a-key: 400 `trader is not a Solana address`.
+- Tunnel mode: `curl -H 'Host: app.pao.teminife.com' http://127.0.0.1:8400/api/health` is 403
+  unless the server runs with `--public-host app.pao.teminife.com`, then 200. Any other Host
+  is 403. A POST with `-H 'Origin: https://evil.example'` is 403 `forbidden origin`.
+- Rate limit: 21 quick `curl -H 'CF-Connecting-IP: 203.0.113.9' http://127.0.0.1:8400/api/trader/EqnDH7VgPmY4bbtgUkCirb4cy3DzfuX41W5r3dBdTurU`
+  calls: the 21st is 429 with `Retry-After`.

@@ -12,8 +12,14 @@ with `tower::ServiceExt::oneshot`). Dispatch in `bin/pao.rs` is one line.
   now) plus that trader's order events.
 - `/api/demo`: replays `data/marks/sol-btc-fresh-600s.det` marks to `?session=`, paced by
   arrival over `speed` (default 8). No engine steps yet.
-- CORS: `https://andysakov.github.io` and `http://127.0.0.1:<port>` / `http://localhost:<port>`.
-- Body limit 16 KiB.
+- Access (`Access` in `app/mod.rs`): Host must be `127.0.0.1:<port>`, `localhost:<port>`, the
+  `--bind` address, or a `--public-host` (exactly one Host header). POST/DELETE with an
+  `Origin` must come from `https://pao.teminife.com`, `https://andysakov.github.io`,
+  `https://<public-host>` or `http://127.0.0.1|localhost:<port>`. CORS allows the same.
+- Public traffic: rate limits per `CF-Connecting-IP` (`app/limit.rs`): light 120 burst /
+  600 per min, heavy (non-GET, stream, chain reads) 20 burst / 60 per min, 429 with
+  Retry-After. At most 4 demos, 200 streams, 20 live orders per trader, 2,000 stored orders
+  (oldest finished evicted). Body limit 16 KiB. Nothing in the server signs or sends.
 
 ## Contract notes for app-ui
 - `Review.tx_base64` is `null` when nothing was built (stub, or a check refused).
@@ -24,4 +30,5 @@ with `tower::ServiceExt::oneshot`). Dispatch in `bin/pao.rs` is one line.
 ## Next
 1. Replace stubs as account / delegation / runtime / fees merge.
 2. `/api/demo` running the engine (trailing + cross) with sim events.
-3. Host/Origin checks for local mode (like `register_page.rs`).
+3. Follow-up: anyone can cancel any order by id (no ownership: shadow mode, but griefable
+   in public). Bind cancel to the wallet once wallet auth exists.
