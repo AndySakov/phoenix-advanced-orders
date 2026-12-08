@@ -47,3 +47,9 @@ Until the app shows margin health, from `~/Code/rust/pao-live`:
   Set the floor to 1 -> "The floor must be above 1.00×" and Arm disabled.
 - Ticket -> "Funding guard" -> the sentence shows what the position pays now.
 - Failure: `curl http://127.0.0.1:8400/api/trader/notakey/health` -> 400 "trader is not a Solana address".
+- Shadow runs (from `~/Code/rust/pao-live`), floor set above the live ratio so a trim fires:
+  `cargo run -q --bin pao -- liqguard buffer 4jFc9mvciEyVPYmtRMkvt9x935i7K75uj55GwngHvMAF SOL 30 25 --stand-in-builder`
+  -> trim 1 of 21 lots simulates `err none`, then "ratio 34.x" from Phoenix's view_margin after it, "no further trim".
+  `... liqguard funding 4jFc9m... SOL 0.1 0 50 --stand-in-builder --reads 1` -> close 42 lots, `err none`, `Done`.
+- Failure: drop `--stand-in-builder` -> `Trader(CapabilityDenied)` (our builder isn't onboarded by Phoenix);
+  `... liqguard funding 4jFc9m... SOL 1 0 50` -> "no step" (it pays about 0.17 bps/h, under 1).

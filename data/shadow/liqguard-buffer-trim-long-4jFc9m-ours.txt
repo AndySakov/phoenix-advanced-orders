@@ -1,0 +1,10 @@
+builder: ours FcweyJuwZBfkPfvvwu7gGi2LzvebgJZKvCAKnDEWaUA8 (registered, 5 bps)
+liquidation buffer: trim the SOL position while effective collateral / maintenance margin < 30 (Phoenix can liquidate under 1.0)
+read slot 479074235: effective collateral 25.241215 USDC, maintenance margin 0.982388 USDC, ratio 25.6937, SOL base lots 83
+  step: trim 1, 21 base lots of the Long (sized from slot 479074235)
+  simulated: reduce-only IOC Ask 21 lots, limit 58.5882 (mark 59.1800), Flight-wrapped, builder FcweyJuwZBfkPfvvwu7gGi2LzvebgJZKvCAKnDEWaUA8, signer the position authority GQXd1bi9cQzBogjPxXGfc1PMWEDfEBmhwRCoTSDHeW1d: slot 479074239, units Some(194213), err {"InstructionError":[1,{"Custom":16385}]}
+    Program log: Ensure selected trader capability failed: Trader(CapabilityDenied)
+    Program log: deposit_and_validate_margin_state_change for TransferCollateralRegular: failed to deposit collateral
+    Program EtrnLzgbS7nMMy5fbD42kXiUzGg8XQzJ972Xtk1cjWih failed: custom program error: 0x4001
+    Program F1ightu9cujFYo34k9CabifLrJT8qzfDVM2Q7BqhJn2W failed: custom program error: 0x4001
+  the trim failed in simulation; the order stays armed and retries from a fresh read
