@@ -19,3 +19,10 @@ Static UI in `crates/pao/web/` (index.html, app.css, app.js, api.js, wallet.js, 
 
 ## Open
 - Where app.ratchet.teminife.com gets its API: same origin if `pao app` is hosted there, else `?api=http://127.0.0.1:8400` to a local server (allowed). The server's CORS must then allow that origin.
+
+## Status (20:15 EAT)
+- Merged: #28 (the app), #39 (trail range, replay copy from `health.stubs`, no mark, stop kinds, fee estimate).
+- Open: #41 (replay "About this replay" note from the runtime's `demo`/`source` step, full sim errors, txcheck tests on real `pao delegation` bytes).
+- Held: branch `ui/scale-out`, the ticket for `scale_out` (#40). PR once `POST /api/orders` accepts the kind.
+- Checked in headless Chrome with a fake Wallet Standard wallet on the mock: connect, accounts list, owner view, delegate Review with server and page checks, signing withheld when a check fails.
+- Not verified: the Sign button with a real wallet and a real signable Review (needs the delegation routes wired into `pao app`, and only Temi signs).
