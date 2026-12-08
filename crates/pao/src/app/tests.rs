@@ -521,3 +521,71 @@ async fn only_whoever_placed_an_order_can_cancel_it() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["state"], "cancelled");
 }
+
+#[tokio::test]
+async fn the_alerts_bridge_tags_events_by_trader_or_session_and_drops_marks() {
+    use crate::runtime::Published;
+    let (tx, rx) = broadcast::channel(16);
+    let (out, mut got) = broadcast::channel(16);
+    let task = tokio::spawn(bridge(rx, out));
+    let step = |id: &str| Event::Step {
+        order_id: id.into(),
+        kind: "trailing".into(),
+        step: "armed".into(),
+        slot: 1,
+        detail: String::new(),
+    };
+    let mark = Event::Mark {
+        symbol: "SOL".into(),
+        price: 61.8,
+        slot: 1,
+        ts: 2,
+    };
+    for (trader, session, event) in [
+        (None, None, mark),
+        (Some(TRADER.to_string()), None, step("ord-1")),
+        (
+            Some(TRADER.to_string()),
+            Some("demo-1".to_string()),
+            step("demo-trail"),
+        ),
+    ] {
+        tx.send(Published {
+            trader,
+            session,
+            event,
+        })
+        .unwrap();
+    }
+    drop(tx);
+    task.await.unwrap();
+    assert_eq!(got.recv().await.unwrap().0, Topic::Trader(TRADER.into()));
+    assert_eq!(got.recv().await.unwrap().0, Topic::Session("demo-1".into()));
+    assert!(got.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn a_scale_out_with_impossible_levels_is_refused() {
+    let app = app();
+    for (levels, error) in [
+        (json!([]), "scale_out needs 1 to 10 levels"),
+        (
+            json!([{ "price": 0.0, "pct": 50 }]),
+            "each level needs a positive price",
+        ),
+        (
+            json!([{ "price": 63.0, "pct": 0 }]),
+            "each level's pct must be 1..=100",
+        ),
+    ] {
+        let (status, body) = call(
+            &app,
+            "POST",
+            "/api/orders",
+            Some(json!({ "trader": TRADER, "symbol": "SOL", "kind": "scale_out", "params": { "levels": levels } })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{levels}");
+        assert_eq!(body["error"], error);
+    }
+}

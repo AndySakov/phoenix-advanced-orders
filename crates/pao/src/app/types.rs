@@ -120,6 +120,20 @@ pub fn validate(spec: &OrderSpec) -> Result<(), String> {
         OrderSpec::DrawdownGuard { max_loss_usdc } => {
             positive(*max_loss_usdc).ok_or("max_loss_usdc must be positive")?
         }
+        // Shape only: the runtime refuses levels that can't run when it arms the order.
+        OrderSpec::ScaleOut { levels } => {
+            (1..=10)
+                .contains(&levels.len())
+                .then_some(())
+                .ok_or("scale_out needs 1 to 10 levels")?;
+            for l in levels {
+                positive(l.price).ok_or("each level needs a positive price")?;
+                (1..=100)
+                    .contains(&l.pct)
+                    .then_some(())
+                    .ok_or("each level's pct must be 1..=100")?;
+            }
+        }
     }
     Ok(())
 }
