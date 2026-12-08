@@ -3,12 +3,14 @@
 The live instance runs origin/main at http://127.0.0.1:8400.
 
 ## [delegation]
-Until `pao app` serves `/api/delegate`, from `~/Code/rust/pao-live`:
-- `cargo run -q --bin pao -- delegation delegate 4oHE2SqJ4udbdGFWodYpBPFbb9GKa9icqT92h4f3zYMZ PFaQCgKcY7Zq46Svam4GPveopudgUUD8cTvTXjjpibG --app-key 11111111111111111111111111111112`
-  -> `"signable": true`, two Phoenix instructions, every check `ok: true`, `lamports_out` 5000.
-- Same with `revoke` (no `--app-key`) -> one instruction, signable.
-- Failure: replace the owner with `GWK6bHRKQvkdTMip9h4Lr2fvX3cwYwyhiZG2UddyUAWN` -> `"signable": false`,
-  `tx_base64: null`, check "connected wallet owns the trader" false, "not simulated".
+- `curl -s -XPOST -H 'content-type: application/json' http://127.0.0.1:8400/api/delegate -d '{"owner":"4oHE2SqJ4udbdGFWodYpBPFbb9GKa9icqT92h4f3zYMZ","trader":"PFaQCgKcY7Zq46Svam4GPveopudgUUD8cTvTXjjpibG"}'`
+  -> `"signable": true`, two Phoenix instructions, every check `ok: true`, `lamports_out` 5000, a `tx_base64`.
+- Same at `/api/revoke` -> one instruction, signable.
+- Failure: owner `GWK6bHRKQvkdTMip9h4Lr2fvX3cwYwyhiZG2UddyUAWN` -> `"signable": false`, `tx_base64: null`,
+  "connected wallet owns the trader" false. Owner `nope` -> 400.
+- `POST /api/delegate/verify` with `{"owner":"HjWoAyZGTbPZz8NfdnB3dvYT8GACiPeVXt2nEb27Zj1e","trader":"27M9AcPRL32UngegXPuCDvW72m3dx43xRK42X4S9BpUh","action":"delegate","signature":"5d44ZY1PvNQ5EzoH38J4AxpgbqV4vKYsrrbe8HNrBTdXaqWSR87tyswc8Q696MFkcfLUppFFFvbReosqYHBGSe1v"}`
+  -> finalized, two warnings (ComputeBudget, Lighthouse), `swap_disabled: false`, `done: false` (Phoenix's own app left swaps on).
+- CLI, same review: `cargo run -q --bin pao -- delegation delegate|revoke <owner> <trader>`.
 
 ## app-ui (Ratchet app)
 Until `pao app` serves the UI: `python3 -m http.server 8411 --bind 127.0.0.1 -d crates/pao/web`, then use http://127.0.0.1:8411/?mock=1 (invented data, yellow "Mock API" flag in the banner). Once the server merges, use http://127.0.0.1:8400/ with no `?mock`.
@@ -46,23 +48,12 @@ repo root (read-only, public RPC):
   in the same conditional order (`conditional_id` 1).
 - `cargo run --bin pao -- account wallet 88ouqzB3LZH5i7w7Gb9azqKh8dF5GVr31jLCe9mx9iUk`:
   that owner's trader accounts, sorted by pda index then subaccount.
+- `cargo run --bin pao -- account samples SOL`: about 30 s the first time, then cached for
+  5 minutes: 10 delegated traders with a SOL position (trader, side, size), those with a
+  live native stop listed first (`has_stop: true`). `account samples NOPE` prints
+  `unknown market NOPE`.
 - Failure case: `cargo run --bin pao -- account trader 11111111111111111111111111111111`
   prints `no Phoenix trader account at 1111…`.
 
 Positions held when these were written (8 Dec 2026, about 20:00 EAT) can change; the
 fixtures in `data/accounts/trader-*.b64` keep that snapshot for the tests.
-
-## [protect]
-- http://127.0.0.1:8400/api/templates -> 5 presets: "Protect my gains" (auto_protect, trail_bps 150,
-  scope account), "Weekend mode" (auto_protect, 75), "Breakeven after +2%" (breakeven,
-  trigger_profit_pct 2.0, scope position), "Trailing stop 1%" (trailing, 100), "Cap my loss at $100"
-  (drawdown_guard, 100).
-- `curl -XPOST -H 'content-type: application/json' -d '{"trader":"4jFc9mvciEyVPYmtRMkvt9x935i7K75uj55GwngHvMAF","symbol":"SOL","kind":"auto_protect","params":{"trail_bps":150}}' http://127.0.0.1:8400/api/orders`
-  -> an `order_id`; it shows in /api/orders as a stub until the runtime runs it.
-- Failure: same with `"kind":"breakeven","params":{"trigger_profit_pct":0}` -> 400
-  `trigger_profit_pct must be over 0 and under 100`.
-- Shadow runs (terminal, from `~/Code/rust/pao-live`; simulated only):
-  `cargo run -q --bin shadow -- protect aABWRcogguMZm6HQWbhstYDbTehVj3iWtf58M9W2zrB 150` -> 4 positions planned,
-  3 stops simulated `err none`, ZEC `KeptLive`.
-  `cargo run -q --bin shadow -- breakeven 4jFc9mvciEyVPYmtRMkvt9x935i7K75uj55GwngHvMAF SOL 2 61.10` -> `Moved`,
-  stop after `[(1, 5984)]`. With `live` instead of 61.10: "hasn't reached the trigger".
