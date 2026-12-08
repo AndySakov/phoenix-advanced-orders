@@ -424,6 +424,7 @@ async fn runtime(
     let mut sub = rt.subscribe(Filter::Trader(trader.to_string()));
     let id = rt
         .add_order(NewOrder {
+            simulate: false,
             trader: trader.to_string(),
             symbol: symbol.to_ascii_uppercase(),
             spec,

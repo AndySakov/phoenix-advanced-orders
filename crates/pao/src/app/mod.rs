@@ -6,6 +6,7 @@
 //! unsigned transaction for the user's own wallet, after checks and a simulation.
 
 pub mod alerts;
+pub mod auth;
 pub mod events;
 mod health;
 mod limit;
@@ -18,7 +19,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderValue, Method, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{delete, get, post};
@@ -74,6 +75,8 @@ pub struct AppState {
     ledger: Arc<Mutex<crate::fees::Ledger>>,
     /// Each trader's last events, for a page that loads after them.
     history: Arc<Mutex<events::History>>,
+    /// Owner sign-in: what changes a trader's orders or alerts needs its owner's session.
+    auth: Arc<auth::Auth>,
     builder: Arc<crate::fees::StatusCache>,
     taker_fees: Arc<BTreeMap<String, f64>>,
     /// Per-trader Privy wallets as delegate keys; `None`: the local key for every trader.
@@ -151,6 +154,7 @@ impl AppState {
             inner: Arc::default(),
             ledger,
             history,
+            auth: Arc::new(auth::Auth::mainnet()),
             builder: Arc::new(crate::fees::StatusCache::new(
                 None,
                 crate::executor::our_builder(),
@@ -165,6 +169,12 @@ impl AppState {
             privy: None,
             live: None,
         }
+    }
+
+    /// Checks owners with `auth` instead of reading them from mainnet.
+    pub fn with_auth(mut self, auth: Arc<auth::Auth>) -> Self {
+        self.auth = auth;
+        self
     }
 
     /// Delegate to each trader's own Privy wallet instead of the local key.
@@ -234,7 +244,9 @@ pub fn router(state: AppState, web_dir: &std::path::Path) -> Router {
         .merge(alerts::router(
             state.runtime.published(),
             alerts::Policy::from_env(),
+            state.auth.clone(),
         ))
+        .merge(auth::router(state.auth.clone()))
         .layer(RequestBodyLimitLayer::new(MAX_BODY))
         .layer(cors(state.access.clone()));
     let app = if web_dir.join("index.html").is_file() {
@@ -324,6 +336,7 @@ fn cors(access: Arc<Access>) -> CorsLayer {
         .allow_headers([
             header::CONTENT_TYPE,
             header::HeaderName::from_static(alerts::TOKEN_HEADER),
+            header::HeaderName::from_static(auth::SESSION_HEADER),
         ])
 }
 
@@ -484,6 +497,7 @@ async fn health(State(state): State<AppState>) -> Json<Health> {
             .iter()
             .flat_map(|l| l.traders.iter().map(Pubkey::to_string))
             .collect(),
+        live_all: state.live.as_ref().is_some_and(|l| l.all),
     })
 }
 
@@ -666,10 +680,18 @@ fn rpc_failed(e: anyhow::Error) -> ApiError {
 async fn create_order(
     State(state): State<AppState>,
     Extension(client): Extension<limit::Client>,
+    headers: HeaderMap,
     Json(mut req): Json<NewOrder>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     req.trader = pubkey(&req.trader, "trader")?.to_string();
-    let live_trader = state.is_live(&req.trader);
+    // Every trader, live or simulated: nobody arms on an account they can't sign for.
+    state.auth.require(&headers, &req.trader)?;
+    // Until a trader is live (RATCHET_LIVE_TRADERS, or RATCHET_LIVE_ALL), its orders are
+    // simulated whatever the request says.
+    if !state.is_live(&req.trader) {
+        req.simulate = true;
+    }
+    let sends = !req.simulate;
     validate(&req.spec).map_err(bad)?;
     req.symbol = req.symbol.trim().to_ascii_uppercase();
     if req.symbol.is_empty() {
@@ -707,7 +729,9 @@ async fn create_order(
     let mut inner = state.inner.lock().expect("unpoisoned");
     inner.placed_by.retain(|id, _| known.contains(id));
     inner.placed_by.insert(id.clone(), client.0.clone());
-    Ok(Json(json!({ "order_id": id, "live": live_trader })))
+    Ok(Json(
+        json!({ "order_id": id, "live": sends, "simulate": !sends }),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -724,24 +748,17 @@ async fn list_orders(
 
 async fn cancel_order(
     State(state): State<AppState>,
-    Extension(client): Extension<limit::Client>,
+    headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<OrderView>, ApiError> {
-    // Only whoever placed an order may cancel it (until wallet sign-in exists, "whoever"
-    // is the client: the visitor's IP behind the tunnel).
-    if state
-        .inner
-        .lock()
-        .expect("unpoisoned")
-        .placed_by
-        .get(&id)
-        .is_some_and(|c| *c != client.0)
-    {
-        return Err(ApiError(
-            StatusCode::FORBIDDEN,
-            format!("order {id} was placed by someone else"),
-        ));
-    }
+    // The trader's owner may cancel, from any device; nobody else.
+    let order = state
+        .runtime
+        .list_orders(None)
+        .into_iter()
+        .find(|o| o.order_id == id)
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("no order {id}")))?;
+    state.auth.require(&headers, &order.trader)?;
     state
         .runtime
         .cancel_order(&id)

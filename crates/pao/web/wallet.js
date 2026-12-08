@@ -42,6 +42,14 @@ export async function signAndSend(session, txBase64) {
   return bs58(out.signature);
 }
 
+// Signs `text` (UTF-8) with the connected account: a sign-in message, not a transaction. Returns the signature, base58.
+export async function signMessage(session, text) {
+  const f = session.wallet.features["solana:signMessage"];
+  if (!f) throw new Error(`${session.wallet.name} can't sign messages, so it can't sign in here`);
+  const [out] = await f.signMessage({ account: session.account, message: new TextEncoder().encode(text) });
+  return bs58(out.signature);
+}
+
 const ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 export function bs58(bytes) {
   const digits = [0];

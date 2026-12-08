@@ -45,6 +45,23 @@ async function request(method, path, body, headers = {}) {
 }
 
 const enc = encodeURIComponent;
+
+// The owner's sign-in session for a trader (`POST /api/auth/session`), kept for this tab only and sent on every request
+// that arms, cancels or changes that trader's orders or alerts.
+const sessionKey = (trader) => `ratchet.session.${trader}`;
+export function ownerSession(trader) {
+  try {
+    const s = JSON.parse(sessionStorage.getItem(sessionKey(trader)));
+    return s && s.token && s.expires_ms > Date.now() + 10_000 ? s : null;
+  } catch { return null; }
+}
+export function saveOwnerSession(s) { sessionStorage.setItem(sessionKey(s.trader), JSON.stringify(s)); }
+export function dropOwnerSession(trader) { sessionStorage.removeItem(sessionKey(trader)); }
+export function dropOwnerSessions() {
+  for (const k of Object.keys(sessionStorage)) if (k.startsWith("ratchet.session.")) sessionStorage.removeItem(k);
+}
+const asOwner = (trader) => { const s = trader && ownerSession(trader); return s ? { "x-ratchet-session": s.token } : {}; };
+
 export const api = {
   health: () => request("GET", "/api/health"),
   traders: (owner) => request("GET", `/api/wallet/${enc(owner)}/traders`),
@@ -54,10 +71,13 @@ export const api = {
   delegate: (owner, trader) => request("POST", "/api/delegate", { owner, trader }),
   revoke: (owner, trader) => request("POST", "/api/revoke", { owner, trader }),
   verify: (body) => request("POST", "/api/delegate/verify", body),
-  arm: (trader, symbol, kind, params) => request("POST", "/api/orders", { trader, symbol, kind, params }),
+  arm: (trader, symbol, kind, params, simulate = false) => request("POST", "/api/orders", { trader, symbol, kind, params, simulate }, asOwner(trader)),
   orders: (trader) => request("GET", `/api/orders?trader=${enc(trader)}`),
   events: (trader) => request("GET", `/api/events?trader=${enc(trader)}`),
-  cancel: (id) => request("DELETE", `/api/orders/${enc(id)}`),
+  cancel: (id, trader) => request("DELETE", `/api/orders/${enc(id)}`, null, asOwner(trader)),
+  challenge: (owner, trader) => request("POST", "/api/auth/challenge", { owner, trader }),
+  signIn: (nonce, signature) => request("POST", "/api/auth/session", { nonce, signature }),
+  signOut: (trader) => request("DELETE", "/api/auth/session", null, asOwner(trader)),
   demo: (body) => request("POST", "/api/demo", body || {}),
   fees: () => request("GET", "/api/fees"),
   templates: () => request("GET", "/api/templates"),
@@ -65,9 +85,9 @@ export const api = {
   // `topic` carries the registration's token when this browser holds one. It goes in a header or the body, never
   // the URL, so it stays out of browser history and proxy logs.
   alerts: (topic) => request("GET", `/api/alerts?${alertWhere(topic)}`, null, alertToken(topic)),
-  alertRegister: (topic, webhook_url) => request("POST", "/api/alerts", { ...topic, webhook_url }),
-  alertRemove: (topic) => request("DELETE", `/api/alerts?${alertWhere(topic)}`, null, alertToken(topic)),
-  alertTest: (topic) => request("POST", "/api/alerts/test", topic),
+  alertRegister: (topic, webhook_url) => request("POST", "/api/alerts", { ...topic, webhook_url }, asOwner(topic.trader)),
+  alertRemove: (topic) => request("DELETE", `/api/alerts?${alertWhere(topic)}`, null, { ...alertToken(topic), ...asOwner(topic.trader) }),
+  alertTest: (topic) => request("POST", "/api/alerts/test", topic, asOwner(topic.trader)),
 };
 
 // Alerts only (armed, ratcheted, fired, filled, closed, cancelled, error, test), as the webhook gets them.

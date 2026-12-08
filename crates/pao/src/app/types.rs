@@ -16,6 +16,8 @@ pub struct Health {
     pub delegate_signer: &'static str,
     /// Trader accounts whose transactions are sent for real; empty in shadow mode.
     pub live_traders: Vec<String>,
+    /// `RATCHET_LIVE_ALL=1`: every trader is live.
+    pub live_all: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]

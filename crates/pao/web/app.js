@@ -1,4 +1,4 @@
-import { api, stream, alertStream, MOCK, BASE, API_REFUSED } from "./api.js";
+import { api, stream, alertStream, MOCK, BASE, API_REFUSED, ownerSession, saveOwnerSession, dropOwnerSession, dropOwnerSessions } from "./api.js";
 import { check as checkTx } from "./txcheck.js";
 import * as W from "./wallet.js";
 import { chart } from "./chart.js";
@@ -65,17 +65,8 @@ const PLAIN = [
   [/\s+([,;:.])/g, "$1"],
 ];
 const plain = (t) => (t == null ? t : PLAIN.reduce((a, [re, to]) => a.replace(re, to), String(t)).trim());
-// Live mode: a live trader's orders are sent for real. Everything else stays a simulation.
-const SIM_TIP = "Ratchet follows live prices and shows what it would do. Nothing happens on Phoenix unless you sign it in your own wallet.";
-const LIVE_TIP = "Live: when an order on this account triggers, Ratchet sends it for real from this account. It can only shrink or close a position.";
+// A trader in RATCHET_LIVE_TRADERS: Ratchet sends its orders. Anyone else's are only simulated.
 const isLive = (t) => !!t && (t.live === true || (S.health?.live_traders || []).includes(t.trader));
-function setModeFlag(live) {
-  const f = $("#modeflag");
-  f.classList.toggle("live", live);
-  f.textContent = live ? "Live" : "Simulation";
-  f.title = live ? LIVE_TIP : SIM_TIP;
-}
-const liveTag = (cls = "") => h(`span.livetag${cls}`, { title: LIVE_TIP }, "Live");
 // A live trader's sim event: `live`, then `signature` and `status` once sent, or `refused` when a guard stopped it.
 // A refused or failed send also comes with ok: false and an `error` that starts "Live: ".
 function liveOf(e) {
@@ -165,7 +156,7 @@ function renderWallet() {
     const a = S.session.account.address;
     box.replaceChildren(
       addr(a),
-      h("button.plate.plate-sm.plate-line", { type: "button", onclick: async () => { await W.disconnect(S.session); S.session = null; renderWallet(); route(); } }, "Disconnect"),
+      h("button.plate.plate-sm.plate-line", { type: "button", onclick: async () => { await W.disconnect(S.session); S.session = null; dropOwnerSessions(); renderWallet(); route(); } }, "Disconnect"),
     );
   } else if (S.walletList.length) {
     box.replaceChildren(...connectButtons("plate-sm"));
@@ -192,6 +183,30 @@ async function doConnect(w) {
   }
 }
 
+// Signs in as `t`'s owner unless this tab already has a live session: the connected wallet must own the trader, and
+// it signs the server's message (not a transaction). Every arm, cancel and alert change on the trader then carries it.
+async function signInAsOwner(t) {
+  if (MOCK) return;
+  if (!t) throw new Error("the trader account hasn't loaded yet");
+  if (ownerSession(t.trader)) return;
+  if (!S.session) throw new Error("connect the wallet that owns this account first");
+  const me = S.session.account.address;
+  if (me !== t.owner) throw new Error(`only this account's owner wallet (${fmt.short(t.owner)}) can do this; ${fmt.short(me)} is connected`);
+  const c = await api.challenge(me, t.trader);
+  toast("Sign the message in your wallet to prove you own this account. It isn't a transaction and costs nothing.");
+  saveOwnerSession(await api.signIn(c.nonce, await W.signMessage(S.session, c.message)));
+}
+// `fn` as `t`'s owner; signs in again once if the server says the session ended.
+async function withOwner(t, fn) {
+  await signInAsOwner(t);
+  try { return await fn(); } catch (e) {
+    if (MOCK || !/sign in/i.test(e.message)) throw e;
+    dropOwnerSession(t.trader);
+    await signInAsOwner(t);
+    return fn();
+  }
+}
+
 function toast(msg) {
   const t = h("div.toast", { role: "status" }, msg);
   document.body.append(t);
@@ -200,7 +215,6 @@ function toast(msg) {
 
 // ---------- routing ----------
 function route() {
-  setModeFlag(false);
   if (S.close) { S.close(); S.close = null; }
   if (S.closeAlerts) { S.closeAlerts(); S.closeAlerts = null; }
   const [, view, arg] = location.hash.split("/");
@@ -246,7 +260,7 @@ function startView() {
       samples.replaceChildren(tw("table.grid",
         h("thead", h("tr", h("th", "Trader"), h("th", "Market"), h("th", "Side"), h("th.r", "Size"), h("th", "Stop on Phoenix"), h("th", ""))),
         h("tbody", list.map((x) => h("tr",
-          h("td", addr(x.trader), isLive(x) ? liveTag(".sm") : null), h("td", x.symbol), h("td", h(`span.side.${x.side}`, x.side)), h("td.r.mono", `${fmt.num(x.size)} ${x.symbol}`),
+          h("td", addr(x.trader)), h("td", x.symbol), h("td", h(`span.side.${x.side}`, x.side)), h("td.r.mono", `${fmt.num(x.size)} ${x.symbol}`),
           h("td", x.has_stop ? "yes" : h("span.muted", "none"), x.stub ? h("span.stubflag", "placeholder") : null),
           h("td.r", h("a.plate.plate-sm.plate-line", { href: `#/trader/${encodeURIComponent(x.trader)}` }, "Watch")),
         ))),
@@ -304,7 +318,7 @@ function startView() {
         h("tbody", list.map((t) => h("tr",
           h("td", addr(t.trader)), h("td.mono", t.subaccount), h("td.r.mono", fmt.usd(t.collateral_usdc)),
           h("td", t.positions.length ? t.positions.map((p) => `${p.symbol} ${p.side}`).join(", ") : h("span.muted", "none")),
-          h("td", t.delegated_to_app ? h("span.chip.s-armed", "enabled") : h("span.muted", "off"), isLive(t) ? liveTag(".sm") : null),
+          h("td", t.delegated_to_app ? h("span.chip.s-armed", "enabled") : h("span.muted", "off")),
           h("td.r", h("a.plate.plate-sm", { href: `#/trader/${encodeURIComponent(t.trader)}` }, "Open")),
         ))),
       ));
@@ -345,6 +359,7 @@ function traderView(traderAddr, sessionId) {
     acctTabs: h("div.acct-tabs", { role: "tablist", "aria-label": "Account" }),
   };
   const alertUi = alertsPanel(sessionId ? { session: sessionId } : { trader: traderAddr }, {
+    asOwner: sessionId ? null : () => signInAsOwner(V.trader),
     symbols: () => symbols(), mark: (s) => V.marks[s], onCount: (n) => { V.alertCount = n; if (els.acctTabs.isConnected) renderAcctTabs(); },
   });
   const alerts = h("div.alerts-wrap", alertUi);
@@ -391,13 +406,10 @@ function traderView(traderAddr, sessionId) {
         h("summary.hstate.on", "Trading enabled"),
         h("div.menu-pop", h("button.menu-item", { type: "button", onclick: (ev) => { ev.currentTarget.closest("details").open = false; doReview("revoke"); } }, "Revoke")));
     } else control = h("span.hstate", { title: "Connect the owner wallet to enable trading." }, "Viewing read-only");
-    const live = !sessionId && isLive(t);
-    setModeFlag(live);
     els.head.replaceChildren(
       h("div.ident",
         h("h1", sessionId ? "Demo" : "Trader"),
         sessionId ? null : addr(t.trader, fmt.short(t.trader)),
-        live ? liveTag() : null,
         sessionId ? null : h("span.small.muted", { title: `Owner ${t.owner}` }, "Owner ", addr(t.owner)),
         t.stub ? h("span.stubflag", "placeholder data") : null,
       ),
@@ -513,14 +525,14 @@ function traderView(traderAddr, sessionId) {
       h("tbody",
         list.map((o) => h("tr",
           td("Market", ".sym", o.symbol),
-          td("Type", "", KIND_LABEL[o.kind] || o.kind),
+          td("Type", "", KIND_LABEL[o.kind] || o.kind, o.simulate ? h("span.sub", " simulated") : null),
           td("Trigger", ".trig", h("span", describeParams(o)), o.detail ? h("span.sub", ` ${plain(o.detail)}`) : null),
           td("Status", "", notPlaced(o) ? h("span.chip.s-error", "not placed") : chip(o.state)),
           td("Created", ".r.mono.muted", o.created_ms ? fmt.time(o.created_ms) : "–"),
           td("", ".r", notPlaced(o) ? h("button.textbtn.always", { type: "button", onclick: () => dismiss(o.order_id) }, "Dismiss") : h("button.textbtn.always", { type: "button", onclick: async (ev) => {
             const b = ev.currentTarget;
             b.disabled = true;
-            try { await api.cancel(o.order_id); } catch (e) { toast(`Couldn't cancel: ${e.message}`); b.disabled = false; }
+            try { await withOwner(V.trader, () => api.cancel(o.order_id, o.trader)); } catch (e) { toast(`Couldn't cancel: ${e.message}`); b.disabled = false; }
             await loadOrders();
           } }, "Cancel")),
         )),
@@ -554,7 +566,7 @@ function traderView(traderAddr, sessionId) {
         th("Fee", "Phoenix's taker fee, USDC.", ".r"), th("Builder fee", "Ratchet's builder fee, USDC.", ".r"))),
       h("tbody", rows.slice(0, 150).map((e) => h("tr", { class: `k-${e.kind}` },
         td("Time", ".mono.muted", fmt.time(e.t)),
-        td("What", `.what${e.bad ? ".neg" : ""}`, e.live ? liveTag(".sm") : null, e.text, e.live ? sendLine(e.live) : null),
+        td("What", `.what${e.bad ? ".neg" : ""}`, e.text, e.live ? sendLine(e.live) : null),
         td("Market", ".sym", e.symbol || h("span.muted", "–")),
         td("Size", ".r.mono", e.size || h("span.muted", "–")),
         td("Price", ".r.mono", e.price != null ? fmt.price(e.price) : h("span.muted", "–")),
@@ -728,7 +740,7 @@ function traderView(traderAddr, sessionId) {
         (V.stops[sym] ||= []).push({ slot: series.length ? series[series.length - 1].slot : 0, price: e.stop_after });
         if (sym === V.symbol) drawChart();
       }
-      const label = KIND_LABEL[o?.kind] || "Order";
+      const label = `${KIND_LABEL[o?.kind] || "Order"}${e.simulated && !sessionId ? " (simulated)" : ""}`;
       const live = liveOf(e);
       if (live && !e.ok) { pushFeed({ kind: "orders", bad: live.status !== "sent", live, text: `${label} ${e.order_id}`, symbol: sym }); return; }
       const row = e.fill
@@ -738,7 +750,7 @@ function traderView(traderAddr, sessionId) {
       pushFeed(live ? { ...row, live } : row);
     } else if (e.type === "order") {
       if (replayAt == null) V.orders.set(e.order.order_id, e.order);
-      pushFeed({ kind: "orders", bad: e.order.state === "error", text: `${KIND_LABEL[e.order.kind] || e.order.kind} ${e.order.order_id} ${e.order.state}${e.order.detail ? `: ${plain(e.order.detail)}` : ""}`, symbol: e.order.symbol });
+      pushFeed({ kind: "orders", bad: e.order.state === "error", text: `${KIND_LABEL[e.order.kind] || e.order.kind}${e.order.simulate && !sessionId ? " (simulated)" : ""} ${e.order.order_id} ${e.order.state}${e.order.detail ? `: ${plain(e.order.detail)}` : ""}`, symbol: e.order.symbol });
       renderOrders(); renderPositions(); renderTabs();
     }
   }
@@ -838,7 +850,7 @@ function alertsPanel(where, live = {}) {
         h("td.r.acts", { "data-label": "" },
           h("button.textbtn", { type: "button", onclick: sendTest }, "Test"),
           h("button.textbtn", { type: "button", onclick: async () => {
-            try { await api.alertRemove(topic()); localStorage.removeItem(tokenKey); hook = null; renderList(); } catch (e) { fail(e); }
+            try { await live.asOwner?.(); await api.alertRemove(topic()); localStorage.removeItem(tokenKey); hook = null; renderList(); } catch (e) { fail(e); }
           } }, "Delete"))));
     } else if (hookNote) rows.push(h("tr", h("td.what.muted", { "data-label": "", colspan: "5" }, hookNote)));
     for (const p of prices) rows.push(h("tr",
@@ -895,7 +907,7 @@ function alertsPanel(where, live = {}) {
         } else if (channel.value === "webhook") {
           const v = url.value.trim();
           if (!/^https:\/\//.test(v)) throw new Error("The webhook must be an https:// address.");
-          const r = await api.alertRegister(topic(), v);
+          await live.asOwner?.(); const r = await api.alertRegister(topic(), v);
           if (r.token) localStorage.setItem(tokenKey, r.token);
           hook = r;
         } else {
@@ -916,7 +928,7 @@ function alertsPanel(where, live = {}) {
   async function sendTest() {
     err.hidden = true;
     try {
-      const o = (await api.alertTest(topic())).webhook;
+      await live.asOwner?.(); const o = (await api.alertTest(topic())).webhook;
       toast(o ? (o.ok ? `Test alert delivered: HTTP ${o.status}.` : `Test alert didn't arrive: ${o.error || `HTTP ${o.status}`}.`) : "Test alert sent.");
       await loadHook();
     } catch (e) { fail(e); }
@@ -1007,16 +1019,26 @@ function ticket(V, { onArmed, isReplay }) {
   const fields = h("div.fields");
   const preview = h("p.preview", { "aria-live": "polite" });
   const err = h("p.bad.small", { hidden: true });
-  const live = !isReplay && isLive(t);
-  const armLabel = live ? "Arm live order" : "Arm order";
-  const submit = h(`button.plate.plate-primary${live ? ".plate-live" : ""}`, { type: "submit" }, armLabel);
-  const liveWarn = live ? h("p.livewarn", h("strong", "This will send for real."), " When it triggers, Ratchet signs and sends it from this account. It can only shrink or close a position.") : null;
+  // Simulate: built and simulated exactly like a live order, never sent. Until live trading opens for an account
+  // (outside RATCHET_LIVE_TRADERS, and RATCHET_LIVE_ALL off) it is on and locked.
+  const forced = !isReplay && !isLive(t);
+  const simBox = h("input", { type: "checkbox", checked: forced || !!V.simulate, disabled: forced, onchange: () => { V.simulate = simBox.checked; } });
+  const simRow = isReplay ? null : h("div.simrow",
+    h("label.check", { title: "Runs exactly like a live order and shows every transaction, without sending any." }, simBox, h("span", "Simulate")),
+    forced ? h("p.small.muted", "Live trading is opening soon. Orders here are simulated.") : null);
+  const armLabel = "Arm order";
+  const submit = h("button.plate.plate-primary", { type: "submit" }, armLabel);
+  // Only the owner's wallet arms orders (it signs a message once a session). Viewing stays open.
+  const owns = MOCK || (S.session && S.session.account.address === t.owner);
+  const ownerNote = owns ? null : h("p.small.muted", S.session
+    ? `Only this account's owner wallet (${fmt.short(t.owner)}) can arm orders here. You're connected as ${fmt.short(S.session.account.address)}.`
+    : "Only this account's owner can arm orders here. Connect its wallet; you'll sign a message once to prove it's yours.");
   const presets = (V.templates || []).filter((tp) => KIND_LABEL[tp.kind]);
   const presetRow = presets.length ? h("div.presets", h("span.small.muted", "Presets"), h("div.row", presets.map((tp) =>
     h("button.plate.plate-sm.plate-line", { type: "button", title: tp.description, onclick: () => { V.kind = tp.kind; V.preset = tp; rebuild(); } }, tp.name)))) : null;
   wrap.append(...[presetRow, seg,
     ACCOUNT_KINDS.has(V.kind) ? null : h("label.field", h("span", "Position"), positions.length ? symSel : h("span.muted", "no open positions")),
-    fields, preview, liveWarn, err, submit,
+    fields, preview, simRow, err, submit, ownerNote,
     isReplay ? h("p.small.muted", "In the demo, orders run against the recorded marks.") : null].filter(Boolean));
 
   const inputs = {};
@@ -1263,7 +1285,7 @@ function ticket(V, { onArmed, isReplay }) {
     const b = build();
     err.hidden = !b.error;
     err.textContent = b.error || "";
-    submit.disabled = !!b.error || (!ACCOUNT_KINDS.has(V.kind) && !positions.length);
+    submit.disabled = !!b.error || (!ACCOUNT_KINDS.has(V.kind) && !positions.length) || !owns;
   }
 
   wrap.addEventListener("marks", update);
@@ -1274,11 +1296,11 @@ function ticket(V, { onArmed, isReplay }) {
     submit.disabled = true;
     submit.textContent = "Arming...";
     try {
-      const r = await api.arm(t.trader, b.symbol, V.kind, b.params);
-      toast(`Armed ${KIND_LABEL[V.kind].toLowerCase()} ${r.order_id}.${live || r.live ? " It will send for real when it triggers." : ""}`);
+      const r = await withOwner(t, () => api.arm(t.trader, b.symbol, V.kind, b.params, forced || simBox.checked));
+      toast(`Armed ${KIND_LABEL[V.kind].toLowerCase()} ${r.order_id}${r.simulate ? ", simulated" : ""}.`);
       onArmed();
     } catch (e) {
-      err.textContent = `The server refused it: ${e.message}`;
+      err.textContent = `Not armed: ${e.message}`;
       err.hidden = false;
     } finally {
       submit.textContent = armLabel;

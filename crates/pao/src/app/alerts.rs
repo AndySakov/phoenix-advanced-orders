@@ -267,6 +267,7 @@ pub struct Alerts {
     regs: Arc<Mutex<BTreeMap<Topic, Registration>>>,
     out: broadcast::Sender<Alert>,
     policy: Policy,
+    auth: Arc<super::auth::Auth>,
 }
 
 #[derive(Clone)]
@@ -293,11 +294,13 @@ impl Policy {
 pub fn router<S: Clone + Send + Sync + 'static>(
     events: broadcast::Receiver<Published>,
     policy: Policy,
+    auth: Arc<super::auth::Auth>,
 ) -> Router<S> {
     let alerts = Alerts {
         regs: Arc::default(),
         out: broadcast::channel(256).0,
         policy,
+        auth,
     };
     tokio::spawn(dispatch(alerts.clone(), events));
     Router::new()
@@ -325,6 +328,14 @@ async fn dispatch(alerts: Alerts, mut rx: broadcast::Receiver<Published>) {
 }
 
 impl Alerts {
+    /// A trader's alerts change only with its owner's session; a demo session's stay open.
+    fn owner_only(&self, headers: &HeaderMap, topic: &Topic) -> Result<(), ApiError> {
+        match topic {
+            Topic::Trader(t) => self.auth.require(headers, t).map(|_| ()),
+            Topic::Session(_) => Ok(()),
+        }
+    }
+
     fn emit(&self, topic: &Topic, alert: Alert) {
         let _ = self.out.send(alert.clone());
         let regs = self.regs.lock().expect("unpoisoned");
@@ -621,9 +632,11 @@ struct RegisterRequest {
 
 async fn register(
     State(alerts): State<Alerts>,
+    headers: HeaderMap,
     Json(req): Json<RegisterRequest>,
 ) -> Result<Json<RegistrationView>, ApiError> {
     let topic = topic(req.trader.as_deref(), req.session.as_deref())?;
+    alerts.owner_only(&headers, &topic)?;
     let webhook_url = req
         .webhook_url
         .as_deref()
@@ -725,6 +738,7 @@ async fn unregister(
     Query(q): Query<TopicQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let topic = topic(q.trader.as_deref(), q.session.as_deref())?;
+    alerts.owner_only(&headers, &topic)?;
     let mut regs = alerts.regs.lock().expect("unpoisoned");
     if let Some(r) = regs.get(&topic)
         && !token_matches(r, header_token(&headers))
@@ -753,9 +767,11 @@ struct TestRequest {
 /// Telegram now.
 async fn test_alert(
     State(alerts): State<Alerts>,
+    headers: HeaderMap,
     Json(req): Json<TestRequest>,
 ) -> Result<Json<TestResult>, ApiError> {
     let topic = topic(req.trader.as_deref(), req.session.as_deref())?;
+    alerts.owner_only(&headers, &topic)?;
     let alert = Alert::new(
         &topic,
         AlertEvent::Test,

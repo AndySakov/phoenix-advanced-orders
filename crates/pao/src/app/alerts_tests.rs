@@ -20,6 +20,7 @@ fn order(id: &str, state: OrderState) -> Event {
             .unwrap();
     Event::Order {
         order: OrderView {
+            simulate: false,
             order_id: id.into(),
             trader: TRADER.into(),
             symbol: "SOL".into(),
@@ -185,6 +186,16 @@ async fn receiver(script: Vec<u16>) -> (String, Arc<Mutex<Vec<Value>>>) {
     (format!("http://{addr}/hook"), got)
 }
 
+const SESSION: &str = "owner-session";
+
+/// Auth with a live owner session for [`TRADER`] under [`SESSION`], which every call sends.
+fn owner_session() -> Arc<super::super::auth::Auth> {
+    let auth =
+        super::super::auth::Auth::new(Arc::new(|_| Box::pin(async { Ok(None) })), Arc::new(|| 0));
+    auth.insert_session(SESSION, TRADER.parse().unwrap(), TRADER.parse().unwrap());
+    Arc::new(auth)
+}
+
 fn local_policy() -> Policy {
     Policy {
         allow_local: true,
@@ -204,7 +215,10 @@ async fn call_with(
     body: Option<Value>,
     token: Option<&str>,
 ) -> (StatusCode, Value) {
-    let mut req = Request::builder().method(method).uri(uri);
+    let mut req = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(super::super::auth::SESSION_HEADER, SESSION);
     if let Some(t) = token {
         req = req.header(TOKEN_HEADER, t);
     }
@@ -240,7 +254,7 @@ async fn wait_for(got: &Arc<Mutex<Vec<Value>>>, n: usize) -> Vec<Value> {
 async fn order_events_reach_the_registered_webhook_in_order() {
     let (url, got) = receiver(vec![]).await;
     let (events, _) = broadcast::channel::<Published>(64);
-    let app: Router = router(events.subscribe(), local_policy());
+    let app: Router = router(events.subscribe(), local_policy(), owner_session());
     let (status, body) = call(
         &app,
         "POST",
@@ -294,7 +308,7 @@ async fn order_events_reach_the_registered_webhook_in_order() {
 async fn only_the_token_holder_can_read_change_remove_or_test_fire_a_webhook() {
     let (url, got) = receiver(vec![]).await;
     let (events, _) = broadcast::channel::<Published>(64);
-    let app: Router = router(events.subscribe(), local_policy());
+    let app: Router = router(events.subscribe(), local_policy(), owner_session());
     let (_, reg) = call(
         &app,
         "POST",
@@ -353,7 +367,7 @@ async fn only_the_token_holder_can_read_change_remove_or_test_fire_a_webhook() {
 async fn test_alert_retries_server_errors_and_reports_the_outcome() {
     let (url, got) = receiver(vec![500, 503]).await;
     let (events, _) = broadcast::channel::<Published>(64);
-    let app: Router = router(events.subscribe(), local_policy());
+    let app: Router = router(events.subscribe(), local_policy(), owner_session());
     let (_, reg) = call(
         &app,
         "POST",
@@ -379,7 +393,7 @@ async fn test_alert_retries_server_errors_and_reports_the_outcome() {
 async fn a_client_error_is_not_retried() {
     let (url, got) = receiver(vec![404]).await;
     let (events, _) = broadcast::channel::<Published>(64);
-    let app: Router = router(events.subscribe(), local_policy());
+    let app: Router = router(events.subscribe(), local_policy(), owner_session());
     let (_, reg) = call(
         &app,
         "POST",
@@ -408,7 +422,7 @@ async fn registration_refuses_private_targets_and_telegram_without_a_token() {
         allow_local: false,
         ..local_policy()
     };
-    let app: Router = router(events.subscribe(), strict);
+    let app: Router = router(events.subscribe(), strict, owner_session());
     let (status, body) = call(
         &app,
         "POST",
@@ -449,6 +463,7 @@ async fn a_test_alert_without_a_webhook_still_reaches_the_browser_stream() {
         regs: Arc::default(),
         out: broadcast::channel(16).0,
         policy: local_policy(),
+        auth: owner_session(),
     };
     let mut rx = alerts.out.subscribe();
     let app: Router = Router::new()
@@ -466,4 +481,43 @@ async fn a_test_alert_without_a_webhook_still_reaches_the_browser_stream() {
     let a = rx.recv().await.unwrap();
     assert_eq!(a.event, AlertEvent::Test);
     assert_eq!(a.trader.as_deref(), Some(TRADER));
+}
+
+#[tokio::test]
+async fn a_traders_alerts_change_only_with_its_owners_session() {
+    let (events, _) = broadcast::channel(16);
+    let app: Router = router(events.subscribe(), local_policy(), owner_session());
+    for (method, uri, body) in [
+        (
+            "POST",
+            "/api/alerts".to_string(),
+            Some(json!({ "trader": TRADER })),
+        ),
+        (
+            "POST",
+            "/api/alerts/test".to_string(),
+            Some(json!({ "trader": TRADER })),
+        ),
+        ("DELETE", format!("/api/alerts?trader={TRADER}"), None),
+    ] {
+        let mut req = Request::builder().method(method).uri(&uri);
+        let body = match body {
+            Some(b) => {
+                req = req.header("content-type", "application/json");
+                Body::from(b.to_string())
+            }
+            None => Body::empty(),
+        };
+        let res = app.clone().oneshot(req.body(body).unwrap()).await.unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED, "{method} {uri}");
+    }
+    // A demo session's alerts stay open.
+    let (status, _) = call(
+        &app,
+        "POST",
+        "/api/alerts",
+        Some(json!({ "session": "demo-1" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
 }

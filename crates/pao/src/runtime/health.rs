@@ -543,6 +543,7 @@ mod tests {
         world
             .add(
                 NewOrder {
+                    simulate: false,
                     trader: trader().to_string(),
                     symbol: "SOL".into(),
                     spec,
@@ -671,6 +672,7 @@ mod tests {
         world
             .add(
                 NewOrder {
+                    simulate: false,
                     trader: trader().to_string(),
                     symbol: "SOL".into(),
                     spec: buffer(1.5, 25.0),
