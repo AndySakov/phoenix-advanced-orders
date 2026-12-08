@@ -151,7 +151,20 @@ pub enum OrderSpec {
     DrawdownGuard {
         max_loss_usdc: f64,
     },
+    ScaleOut {
+        levels: Vec<ScaleLevel>,
+    },
 }
+
+/// One `scale_out` level: close `pct` percent of the position (as armed) at `price`.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ScaleLevel {
+    pub price: f64,
+    pub pct: u8,
+}
+
+/// The most levels one ladder takes.
+pub const MAX_SCALE_LEVELS: usize = 10;
 
 fn five() -> u64 {
     5
@@ -174,6 +187,7 @@ impl OrderSpec {
             Self::Bracket { .. } => "bracket",
             Self::TimeExit { .. } => "time_exit",
             Self::DrawdownGuard { .. } => "drawdown_guard",
+            Self::ScaleOut { .. } => "scale_out",
         }
     }
 
@@ -218,9 +232,44 @@ impl OrderSpec {
             Self::DrawdownGuard { max_loss_usdc } => {
                 positive(*max_loss_usdc).ok_or("max_loss_usdc must be positive")?
             }
+            Self::ScaleOut { levels } => scale_out_levels(levels)?,
         }
         Ok(())
     }
+}
+
+/// Refuses a ladder the scale-out engine would refuse, by arming it on a stand-in position:
+/// the checks don't depend on the position's size or side.
+fn scale_out_levels(levels: &[ScaleLevel]) -> Result<(), String> {
+    use crate::orders::scale_out::{ConfigError, Level, ScaleOut, ScaleOutOrder};
+    if levels.len() > MAX_SCALE_LEVELS {
+        return Err(format!("at most {MAX_SCALE_LEVELS} levels"));
+    }
+    let armed = ScaleOut::default().arm(ScaleOutOrder {
+        id: String::new(),
+        asset: 0,
+        side: crate::trailing::PositionSide::Long,
+        basis_lots: 1,
+        levels: levels
+            .iter()
+            .map(|l| Level {
+                price_usd: l.price,
+                percent: l.pct,
+            })
+            .collect(),
+    });
+    let Err(e) = armed else {
+        return Ok(());
+    };
+    Err(match e {
+        ConfigError::NoLevels => "levels must name at least one level",
+        ConfigError::PriceNotPositive => "every level's price must be positive",
+        ConfigError::PercentOutOfRange => "every level's pct must be 1..=100",
+        ConfigError::OverHundred => "the levels' pct add up to more than 100",
+        ConfigError::DuplicatePrice => "two levels have the same price",
+        ConfigError::FlatBasis | ConfigError::DuplicateId => "the ladder can't be armed",
+    }
+    .into())
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]

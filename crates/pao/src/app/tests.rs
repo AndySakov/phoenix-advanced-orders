@@ -190,6 +190,11 @@ async fn every_order_kind_parses_with_its_defaults() {
             json!({ "max_loss_usdc": 25.0 }),
             json!({ "max_loss_usdc": 25.0 }),
         ),
+        (
+            "scale_out",
+            json!({ "levels": [{ "price": 63.0, "pct": 50 }, { "price": 65.0, "pct": 50 }] }),
+            json!({ "levels": [{ "price": 63.0, "pct": 50 }, { "price": 65.0, "pct": 50 }] }),
+        ),
     ] {
         let (status, body) = call(
             &app,
@@ -304,4 +309,38 @@ async fn the_root_explains_when_the_ui_is_missing() {
         .await
         .unwrap();
     assert_eq!(res.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn impossible_scale_out_ladders_are_refused() {
+    let app = app();
+    for (levels, error) in [
+        (json!([]), "levels must name at least one level"),
+        (
+            json!([{ "price": 63.0, "pct": 60 }, { "price": 65.0, "pct": 50 }]),
+            "the levels' pct add up to more than 100",
+        ),
+        (
+            json!([{ "price": 63.0, "pct": 10 }, { "price": 63.0, "pct": 10 }]),
+            "two levels have the same price",
+        ),
+        (
+            json!([{ "price": 0.0, "pct": 10 }]),
+            "every level's price must be positive",
+        ),
+        (
+            json!([{ "price": 63.0, "pct": 0 }]),
+            "every level's pct must be 1..=100",
+        ),
+    ] {
+        let (status, body) = call(
+            &app,
+            "POST",
+            "/api/orders",
+            Some(json!({ "trader": TRADER, "symbol": "SOL", "kind": "scale_out", "params": { "levels": levels } })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{levels}");
+        assert_eq!(body["error"], error);
+    }
 }
