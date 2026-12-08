@@ -10,7 +10,7 @@
 - `auto_protect::AutoProtect`: pure planner over full position reads. Returns `Drop` then
   `Arm` steps; same read twice is a no-op; a flip drops and re-arms on the new side; `symbols`
   limits coverage. The trail itself is the existing `TrailingStop`.
-- `templates::templates()`: 5 presets (Protect my gains, Weekend mode, Breakeven after +2%,
+- `templates::templates()`: 7 presets (21:50: added Stay clear of liquidation, Cut expensive funding) (Protect my gains, Weekend mode, Breakeven after +2%,
   Trailing stop 1%, Cap my loss at $100), each `{ id, name, description, kind, scope, params }`.
   `pao templates` prints them; `GET /api/templates` serves them.
 - `POST /api/orders` takes `auto_protect { trail_bps 1..=5000, symbols? }` and

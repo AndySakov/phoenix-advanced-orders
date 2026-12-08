@@ -622,7 +622,7 @@ async fn templates_lists_the_presets() {
     assert_eq!(first["kind"], "auto_protect");
     assert_eq!(first["scope"], "account");
     assert_eq!(first["params"]["trail_bps"], 150);
-    assert_eq!(body.as_array().unwrap().len(), 5);
+    assert_eq!(body.as_array().unwrap().len(), 7);
 }
 
 #[test]

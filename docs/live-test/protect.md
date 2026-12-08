@@ -3,7 +3,8 @@
 - http://127.0.0.1:8400/api/templates -> 5 presets: "Protect my gains" (auto_protect, trail_bps 150,
   scope account), "Weekend mode" (auto_protect, 75), "Breakeven after +2%" (breakeven,
   trigger_profit_pct 2.0, scope position), "Trailing stop 1%" (trailing, 100), "Cap my loss at $100"
-  (drawdown_guard, 100).
+  (drawdown_guard, 100), "Stay clear of liquidation" (liquidation_buffer 1.5 / 25%), "Cut expensive funding"
+  (funding_guard 1 bps/h for 60 min, close 50%).
 - `curl -XPOST -H 'content-type: application/json' -d '{"trader":"4jFc9mvciEyVPYmtRMkvt9x935i7K75uj55GwngHvMAF","symbol":"SOL","kind":"auto_protect","params":{"trail_bps":150}}' http://127.0.0.1:8400/api/orders`
   -> an `order_id`. Open http://127.0.0.1:8400/api/stream?trader=4jFc9mvciEyVPYmtRMkvt9x935i7K75uj55GwngHvMAF
   first: a `guarding` step for SOL Long, `armed` with a native stop about 1.5% under the mark, and a `sim`
