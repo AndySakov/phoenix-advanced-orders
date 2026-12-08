@@ -68,15 +68,12 @@ async function readHealth() {
     const stubs = hb.stubs || [];
     $("#health").replaceChildren(...[
       API_REFUSED ? h("span.bad", `Ignored ?api=${API_REFUSED}: this page only talks to its own server, one on this machine, or Ratchet's hosts. `) : null,
-      h("span", `Server ${MOCK ? "(mock)" : BASE || location.host}. `),
-      h("span", "App key "), addr(hb.app_key), h("span", ". Builder "), addr(hb.builder),
-      h("span", hb.builder_onboarded ? ", onboarded." : ", registered at 5 bps but not onboarded by Phoenix yet, so it can't collect fees."),
+      h("span", MOCK ? "Showing invented data." : `Connected to ${BASE || location.host}.`),
       stubs.length ? h("span.stubnote", ` Placeholder data from: ${stubs.join(", ")}.`) : null,
     ].filter(Boolean));
   } catch (e) {
     S.health = null;
-    $("#health").replaceChildren(h("span.bad", `Server unreachable: ${e.message}. `),
-      h("span", "Start it with "), h("code", "pao app"), h("span", ", or open this page with "), h("code", "?mock=1"), h("span", " to try the UI on invented data."));
+    $("#health").replaceChildren(h("span.bad", `Can't reach Ratchet (${e.message}). Reload in a moment.`));
   }
 }
 
@@ -143,18 +140,18 @@ function route() {
 // ---------- start: your accounts, public traders, replay ----------
 function startView() {
   const mine = h("div.stack");
-  const samples = h("div.stack", h("p.muted", "Loading delegated traders with open positions..."));
+  const samples = h("div.stack", h("p.muted", "Loading traders with open positions..."));
   const pasteInput = h("input#paste", { type: "text", placeholder: "Trader account address", autocomplete: "off", spellcheck: "false", "aria-label": "Trader account address" });
   const pasteErr = h("p.bad.small", { hidden: true });
 
   main.replaceChildren(h("div.start",
     panel("Your accounts", mine, ".s-accounts"),
     panel("Play the demo",
-      h("p", "Ten minutes of Phoenix mainnet marks, played against a sample trader with a trailing stop and a BTC cross order."),
+      h("p", "Ten minutes of recorded Phoenix mainnet marks, played against a sample trader with a trailing stop and a BTC cross order."),
       h("button.plate.plate-primary.demo-go", { type: "button", onclick: startDemo }, "Play the demo"),
       ".s-replay"),
     panel("Watch a public trader",
-      h("p.muted", "Read-only: see any trader's positions and native stops, and arm orders against them. Nothing can be signed for an account you don't own."),
+      h("p.muted", "See any trader's positions and stops, and try Ratchet's orders on them. You can only sign for your own account."),
       samples,
       h("form.paste", { onsubmit: (ev) => {
         ev.preventDefault();
@@ -168,7 +165,7 @@ function startView() {
 
   if (!S.session) {
     mine.replaceChildren(
-      h("p", "Connect a wallet to see your Phoenix trader accounts, positions and stops, and delegate this app's key in one transaction you review and sign."),
+      h("p", "Connect a wallet to see your Phoenix accounts, then let Ratchet manage your stops after one transaction you review and sign."),
       h("div.row", S.walletList.length
         ? connectButtons("plate-primary")
         : h("p.muted", "No Solana wallet found in this browser. Install or unlock a wallet and reload, or watch a public trader.")),
@@ -185,11 +182,11 @@ function startView() {
         return;
       }
       mine.replaceChildren(tw("table.grid",
-        h("thead", h("tr", h("th", "Trader"), h("th", "Sub"), h("th.r", "Collateral USDC"), h("th", "Positions"), h("th", "App key"), h("th", ""))),
+        h("thead", h("tr", h("th", "Trader"), h("th", "Sub"), h("th.r", "Collateral USDC"), h("th", "Positions"), h("th", "Trading"), h("th", ""))),
         h("tbody", list.map((t) => h("tr",
           h("td", addr(t.trader)), h("td.mono", t.subaccount), h("td.r.mono", fmt.usd(t.collateral_usdc)),
           h("td", t.positions.length ? t.positions.map((p) => `${p.symbol} ${p.side}`).join(", ") : h("span.muted", "none")),
-          h("td", t.delegated_to_app ? h("span.chip.s-armed", "delegated") : h("span.muted", "not delegated")),
+          h("td", t.delegated_to_app ? h("span.chip.s-armed", "enabled") : h("span.muted", "off")),
           h("td.r", h("a.plate.plate-sm", { href: `#/trader/${encodeURIComponent(t.trader)}` }, "Open")),
         ))),
       ));
@@ -247,7 +244,7 @@ function traderView(traderAddr, sessionId) {
       h("section.panel.live.p-live",
         h("div.panelhead", h("h2", "Live"), els.tabs, els.streamState),
         els.chart,
-        h("p.legend.small", h("span", h("span.key.k-mark"), "mark"), h("span", h("span.key.k-stop"), "our stop"), h("span", h("span.key.k-native"), "native stop on the account")),
+        h("p.legend.small", h("span", h("span.key.k-mark"), "price"), h("span", h("span.key.k-stop"), "Ratchet's stop"), h("span", h("span.key.k-native"), "stop on Phoenix")),
       ),
       h("section.panel.acct.p-acct", els.acctTabs, ...Object.values(bodies)),
       ),
@@ -354,10 +351,10 @@ function traderView(traderAddr, sessionId) {
   function renderPositions() {
     const t = V.trader;
     const head = h("thead", h("tr",
-      th("Market"), th("Side"), th("Size", null, ".r"), th("Entry", "Average entry price.", ".r"), th("Mark", "Latest mark from the stream.", ".r"),
+      th("Market"), th("Side"), th("Size", null, ".r"), th("Entry", "Average entry price.", ".r"), th("Mark", "Latest mark price.", ".r"),
       th("uPnL", "Unrealized PnL at the mark, USDC and % of entry value.", ".r"),
       sessionId ? null : th("Funding", "Phoenix's projected funding for the next hour; positive means this position pays.", ".r"),
-      th("TP / SL", "Native take-profit / stop-loss triggers on the account, then Ratchet orders on this market."), th("", null, ".r")));
+      th("TP / SL", "Take profit / stop loss on Phoenix, then Ratchet's orders on this market."), th("", null, ".r")));
     if (!t && V.traderError) { els.positions.replaceChildren(h("p.empty", "Positions unavailable.")); els.summary.replaceChildren(); return; }
     if (!t) { els.positions.replaceChildren(tw("table.grid.acct-grid", head, skeletonRows(sessionId ? 8 : 9))); renderSummary(); return; }
     if (!t.positions.length) { els.positions.replaceChildren(h("p.empty", "No open positions.")); renderSummary(); renderAcctTabs(); return; }
@@ -407,7 +404,7 @@ function traderView(traderAddr, sessionId) {
         )),
         natives.map((s) => h("tr",
           td("Market", ".sym", s.symbol),
-          td("Type", "", `Native ${STOP_KIND[s.kind] || s.kind}`),
+          td("Type", "", `${STOP_KIND[s.kind] || s.kind} on Phoenix`),
           td("Trigger", ".trig.mono", fmt.price(s.trigger_price)),
           td("Status", "", h("span.chip", "on account")),
           td("Created", ".r.muted", "–"), td("", ".r", ""),
@@ -475,7 +472,7 @@ function traderView(traderAddr, sessionId) {
   // ----- review (delegate / revoke) -----
   async function doReview(which) {
     const owner = S.session.account.address;
-    els.review.replaceChildren(h("section.panel.review", h("h2", which === "delegate" ? "Review: delegate the app key" : "Review: revoke the app key"), h("p.muted", "Building the transaction for your wallet...")));
+    els.review.replaceChildren(h("section.panel.review", h("h2", which === "delegate" ? "Review: enable trading" : "Review: turn off trading"), h("p.muted", "Building the transaction for your wallet...")));
     let r;
     try { r = await (which === "delegate" ? api.delegate(owner, V.trader.trader) : api.revoke(owner, V.trader.trader)); }
     catch (e) { els.review.replaceChildren(h("section.panel.review", h("h2", "Review"), errorBox(`Couldn't build it: ${e.message}`, () => doReview(which)))); return; }
@@ -507,15 +504,15 @@ function traderView(traderAddr, sessionId) {
         if (l && v.confirmation) {
           l.replaceChildren(h("table.kv",
             h("tr", h("th", "Confirmation"), h("td", v.confirmation)),
-            h("tr", h("th", "Programs called"), h("td", (v.programs || []).join(", ") || "–")),
+            h("tr", h("th", "Programs it ran"), h("td", (v.programs || []).join(", ") || "–")),
             h("tr", h("th", "Left your wallet"), h("td.mono", fmt.lamports(v.lamports_out))),
-            h("tr", h("th", "Position authority now"), h("td", v.position_authority ? addr(v.position_authority) : "–")),
+            h("tr", h("th", "Who can trade now"), h("td", v.position_authority ? addr(v.position_authority) : "–")),
             (v.warnings || []).length ? h("tr", h("th", "Beyond what was reviewed"), h("td.bad", v.warnings.map((w) => h("div", w)))) : null,
           ));
         }
         if (v.done) {
           await loadTrader();
-          say("ok", want ? "Done: the app key is this trader's position authority, and swaps by it are off." : "Done: the position authority is back to your wallet.");
+          say("ok", want ? "Done: Ratchet can now place and move stops on this account. It can't withdraw." : "Done: trading is off. Only your wallet can trade this account.");
           return;
         }
         if (v.confirmation) say("muted", `Transaction ${v.confirmation}; waiting for the trader account to show it...`);
@@ -525,7 +522,7 @@ function traderView(traderAddr, sessionId) {
         const t = await api.trader(V.trader.trader);
         if (t.delegated_to_app === want) {
           V.trader = t; renderHead(); renderPositions();
-          say("ok", want ? "Confirmed: the app key is this trader's position authority." : "Confirmed: the position authority is back to your wallet.");
+          say("ok", want ? "Done: Ratchet can now place and move stops on this account." : "Done: trading is off. Only your wallet can trade this account.");
           return;
         }
       } catch { /* keep polling */ }
@@ -616,9 +613,9 @@ function traderView(traderAddr, sessionId) {
   stream(sessionId ? { session: sessionId } : { trader: traderAddr }, onEvent, (st) => {
     // A reconnect usually means the server restarted and forgot its orders: show what it has now.
     if (st === "open") { if (opened) { loadOrders(); if (!sessionId) loadTrader(); } opened = true; }
-    els.streamState.textContent = st === "open" ? (sessionId ? "playing" : "streaming") : st === "retrying" ? "reconnecting..." : "stream closed";
+    els.streamState.textContent = st === "open" ? (sessionId ? "playing" : "live") : st === "retrying" ? "reconnecting..." : "disconnected";
     els.streamState.className = `small ${st === "open" ? "ok" : "muted"}`;
-  }).then((close) => { S.close = close; }).catch((e) => { els.streamState.textContent = `no stream: ${e.message}`; });
+  }).then((close) => { S.close = close; }).catch((e) => { els.streamState.textContent = `offline: ${e.message}`; });
 }
 
 // ---------- alerts ----------
@@ -718,7 +715,7 @@ function alertsPanel(where) {
 }
 
 // ---------- order ticket ----------
-const STOP_KIND = { stop_loss: "stop loss", take_profit: "take profit", trigger_below: "trigger below (no position)", trigger_above: "trigger above (no position)" };
+const STOP_KIND = { stop_loss: "Stop loss", take_profit: "Take profit", trigger_below: "Trigger below, no position", trigger_above: "Trigger above, no position" };
 const KIND_LABEL = { trailing: "Trailing stop", cross: "Cross-market", bracket: "Bracket", time_exit: "Time exit", scale_out: "Scale out", breakeven: "Breakeven", drawdown_guard: "Drawdown guard", auto_protect: "Auto-protect", liquidation_buffer: "Liquidation buffer", funding_guard: "Funding guard" };
 const ACCOUNT_KINDS = new Set(["drawdown_guard", "auto_protect"]);
 
@@ -797,17 +794,17 @@ function ticket(V, { onArmed, isReplay }) {
     switch (V.kind) {
       case "trailing":
         f = [num("trail_bps", "Trail (bps)", 80, { min: 1, max: 5000, step: 1 }),
-          h("details.more", h("summary", "Rate limits"),
-            num("min_step_ticks", "Min step (ticks)", 5, { min: 1, step: 1 }),
-            num("min_interval_slots", "Min interval (slots)", 25, { min: 0, step: 1 }),
-            num("backstop_slots", "Keeper backstop (slots)", 20, { min: 0, step: 1 }))];
+          h("details.more", h("summary", "Advanced"),
+            num("min_step_ticks", "Smallest stop move (ticks)", 5, { min: 1, step: 1 }),
+            num("min_interval_slots", "Wait between moves (blocks)", 25, { min: 0, step: 1 }),
+            num("backstop_slots", "Close what's left after (blocks)", 20, { min: 0, step: 1 }))];
         break;
       case "cross": {
         const ref = others[0];
         f = [sel("ref_symbol", "When market", others.map((o) => [o, o]), ref),
           sel("direction", "Goes", [["below", "below"], ["above", "above"]], long ? "below" : "above"),
           num("level", "Level", mark(ref) ? nice(mark(ref) * (long ? 0.99 : 1.01)) : "", { min: 0 }),
-          sel("action", "Then", [["close", "close a share of the position"], ["stop", "place a native stop"]], "close"),
+          sel("action", "Then", [["close", "close a share of the position"], ["stop", "place a stop"]], "close"),
           num("close_pct", "Close (%)", 50, { min: 1, max: 100, step: 1 }),
           num("stop_price", "Stop price", m ? nice(m * (long ? 0.98 : 1.02)) : "", { min: 0 })];
         break;
@@ -958,11 +955,11 @@ function ticket(V, { onArmed, isReplay }) {
       case "trailing": {
         const bps = n("trail_bps");
         const stop = m != null && bps >= 1 && bps <= 5000 ? trailStop(m, bps, long) : null;
-        return `A native stop follows ${fmt.pct(bps)} ${long ? "below the highest" : "above the lowest"} mark and never loosens. ${now}${stop != null ? `, so it would start at ${fmt.price(stop)}` : ""}. If the keeper leaves anything, a reduce-only close takes the rest ${v("backstop_slots") || 20} slots after the cross.`;
+        return `A stop on Phoenix follows ${fmt.pct(bps)} ${long ? "below the highest" : "above the lowest"} price and never loosens. ${now}${stop != null ? `, so it would start at ${fmt.price(stop)}` : ""}. If the stop only partly fills, Ratchet closes the rest right after.`;
       }
       case "cross": {
         const ref = v("ref_symbol"), rm = mark(ref);
-        const act = v("action") === "close" ? `close ${v("close_pct") || "?"}% of your ${side} with a reduce-only market order` : `place a native stop at ${fmt.price(n("stop_price"))} on your ${side}`;
+        const act = v("action") === "close" ? `close ${v("close_pct") || "?"}% of your ${side} with a reduce-only market order` : `place a stop at ${fmt.price(n("stop_price"))} on your ${side}`;
         if (inputs.close_pct) inputs.close_pct.closest(".field").hidden = v("action") !== "close";
         if (inputs.stop_price) inputs.stop_price.closest(".field").hidden = v("action") === "close";
         return `When ${ref} goes ${v("direction")} ${fmt.price(n("level"))}, ${act}. Fires once. ${ref} now ${rm != null ? fmt.price(rm) : "has no mark yet"}.`;
@@ -984,7 +981,7 @@ function ticket(V, { onArmed, isReplay }) {
         const lv = [...b.params.levels].sort((a, c) => (long ? a.price - c.price : c.price - a.price));
         const total = lv.reduce((a, l) => a + l.pct, 0);
         const already = m != null ? lv.filter((l) => (long ? m >= l.price : m <= l.price)) : [];
-        return `Close ${lv.map((l) => `${l.pct}% at ${fmt.price(l.price)}`).join(", ")} of the ${side}, each level once${total < 100 ? `; ${100 - total}% stays open` : ""}. Each level becomes a native take-profit leg on Phoenix, and if the keeper leaves part of a level, a reduce-only close takes the rest 20 slots later. ${now}.${already.length ? ` ${already.length === 1 ? "One level is" : `${already.length} levels are`} already reached and would close at once.` : ""}`;
+        return `Close ${lv.map((l) => `${l.pct}% at ${fmt.price(l.price)}`).join(", ")} of the ${side}, each level once${total < 100 ? `; ${100 - total}% stays open` : ""}. Each level is placed as a take-profit order on Phoenix; if one only partly fills, Ratchet closes the rest of that level right after. ${now}.${already.length ? ` ${already.length === 1 ? "One level is" : `${already.length} levels are`} already reached and would close at once.` : ""}`;
       }
       case "drawdown_guard": {
         const pnl = (V.trader?.positions || []).reduce((a, x) => a + (x.unrealized_pnl_usdc ?? 0), 0);
@@ -993,7 +990,7 @@ function ticket(V, { onArmed, isReplay }) {
       }
       case "liquidation_buffer": {
         const r = V.health?.margin_ratio;
-        return `While this account's margin ratio (effective collateral / maintenance margin) is under ${n("min_margin_ratio")}×, trim ${v("trim_pct") || "?"}% of the ${side} with a reduce-only market order, one step at a time, each sized from a fresh read. ${r != null ? `Ratio now ${r.toFixed(2)}×.` : "Ratio not read yet."}`;
+        return `While this account's margin ratio is under ${n("min_margin_ratio")}×, trim ${v("trim_pct") || "?"}% of the ${side} with a reduce-only market order, one step at a time, checking again after each. ${r != null ? `Ratio now ${r.toFixed(2)}×.` : "Ratio not known yet."}`;
       }
       case "funding_guard": {
         const f = V.health?.positions.find((x) => x.symbol === s);
@@ -1007,7 +1004,7 @@ function ticket(V, { onArmed, isReplay }) {
       case "auto_protect": {
         const held = (V.trader?.positions || []).map((x) => x.symbol);
         const scope = v("cover") === "held" ? `every position held now (${held.join(", ") || "none"})` : `every position on this trader${held.length ? ` (now ${held.join(", ")})` : ""}, and on any opened later`;
-        return `A native stop ${fmt.pct(n("trail_bps"))} behind the best mark on ${scope}. Each stop only moves in your favour.`;
+        return `A stop on Phoenix ${fmt.pct(n("trail_bps"))} behind the best price on ${scope}. Each stop only moves in your favour.`;
       }
     }
     return "";
@@ -1071,7 +1068,7 @@ function reviewPanel(r, which, trader, { onRebuild, onClose, onSent }) {
     : [];
   const mineFailed = mine.filter((c) => !c.ok);
   const canSign = !!(r.signable && r.tx_base64 && !failed.length && !mineFailed.length && sim.ok && S.session);
-  const note = h("p.small.muted", "Your wallet shows the transaction again before you approve. It may add a priority fee (ComputeBudget) or Lighthouse guard instructions; anything else is not part of this review. A blockhash lasts about a minute: if the wallet says it expired, rebuild.");
+  const note = h("p.small.muted", "Your wallet shows the transaction again before you approve. It may add a priority fee or its own safety check; anything else is not part of this review. If you wait more than a minute, the wallet may say it expired: rebuild it.");
   const status = h("div");
   const sign = h("button.plate.plate-primary", { type: "button", hidden: !canSign, onclick: async () => {
     sign.disabled = true;
@@ -1086,19 +1083,19 @@ function reviewPanel(r, which, trader, { onRebuild, onClose, onSent }) {
     }
   } }, "Sign and send with your wallet");
   return h("section.panel.review",
-    h("div.panelhead", h("h2", which === "delegate" ? "Review: delegate the app key" : "Review: revoke the app key"),
+    h("div.panelhead", h("h2", which === "delegate" ? "Review: enable trading" : "Review: turn off trading"),
       h("button.plate.plate-sm.plate-line", { type: "button", onclick: onClose }, "Close")),
     h("table.kv",
-      h("tr", h("th", "Instructions"), h("td", (r.instructions || []).map((i) => h("div", h("strong", i.program), ` ${i.name}`, i.detail ? h("span.muted", `: ${i.detail}`) : null)))),
+      h("tr", h("th", "What it does"), h("td", (r.instructions || []).map((i) => h("div", h("strong", i.program), ` ${i.name}`, i.detail ? h("span.muted", `: ${i.detail}`) : null)))),
       r.privy ? h("tr", h("th", "Delegate key"), h("td", privyLines(r.privy))) : null,
-      h("tr", h("th", "Server checks"), h("td", (r.checks || []).map(checkLine))),
-      h("tr", h("th", "This page decoded the bytes"), h("td", mine.length ? mine.map(checkLine) : h("span.muted", r.tx_base64 ? "connect the owner wallet to check" : "no transaction to decode"))),
+      h("tr", h("th", "Ratchet's checks"), h("td", (r.checks || []).map(checkLine))),
+      h("tr", h("th", "Checked in this page"), h("td", mine.length ? mine.map(checkLine) : h("span.muted", r.tx_base64 ? "connect the owner wallet to check" : "no transaction to decode"))),
       h("tr", h("th", "Leaves your wallet"), h("td", h("span.mono", fmt.lamports(r.lamports_out)), r.network_fee != null ? h("span.muted.small", `, of which network fee ${fmt.lamports(r.network_fee)}`) : null)),
       h("tr", h("th", "Simulation"), h("td", sim.ok ? h("span.ok", "succeeded") : h("span.bad", `failed: ${sim.error || "unknown"}`), sim.units != null ? h("span.muted", ` ${fmt.num(sim.units)} compute units`) : null)),
     ),
-    h("details", h("summary.small.muted", "Simulation logs"), h("pre", (sim.logs || []).join("\n"))),
+    h("details", h("summary.small.muted", "Technical details"), h("pre", (sim.logs || []).join("\n"))),
     r.stub ? h("p.bad", "Placeholder review from a stub: there is nothing real to sign.") : null,
-    canSign ? null : h("p.bad", !S.session ? "Connect the owner wallet to sign." : "Signing is not offered: a check or the simulation failed."),
+    canSign ? null : h("p.bad", !S.session ? "Connect the owner wallet to sign." : "You can't sign this: one of the checks failed."),
     h("div.row", sign, h("button.plate.plate-line", { type: "button", onclick: onRebuild }, "Rebuild with a fresh blockhash")),
     canSign ? note : null,
     status,

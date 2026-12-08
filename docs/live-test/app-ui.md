@@ -14,8 +14,8 @@ Open http://127.0.0.1:8400/. For invented data without the server: `python3 -m h
 - `/?api=https://example.com`: the footer says the `?api` was ignored. (failure)
 
 ## Trader view
-- Chart: mark line, our stop as a green staircase, native stops dashed grey (or named below the chart when far away).
-- Positions: "no mark" where Phoenix has no mark; native stops named stop loss, take profit, trigger below or trigger above.
+- Chart: mark line, Ratchet's stop as a green staircase, stops on Phoenix dashed grey (legend: price, Ratchet's stop, stop on Phoenix) (or named below the chart when far away).
+- Positions: "no mark" where Phoenix has no mark; stops on Phoenix named Stop loss, Take profit, Trigger below or Trigger above.
 - Ticket: switch between the kinds; the preview sentence quotes the live mark. Trail 0 or 6000: "Trail must be 1 to 5,000 bps". (failure) Arm: the order shows `armed`; Cancel turns it `cancelled`.
 - Transactions: a failed simulation shows its whole error, wrapped. (failure)
 - Builder fees: "What would a close pay?" 10000 USDC of SOL shows Phoenix's fee and the builder's 5 bps of the rest; without the fees route it says "the server returned no estimate". (failure)
@@ -25,7 +25,7 @@ Open http://127.0.0.1:8400/. For invented data without the server: `python3 -m h
 
 ## Wallet
 - With a Solana wallet unlocked, "Connect wallet" appears top right (with the wallet's icon, never its name); your traders list (takes a few seconds on public RPC).
-- On a trader you own: "Delegate the app key" shows the Review: instructions, server checks, the page's own decode of the bytes, lamports out, simulation. Sign shows only if every check passes. If any fails: "Signing is not offered". (failure)
+- On a trader you own: "Enable trading" shows "Review: enable trading": What it does, Ratchet's checks, Checked in this page, Leaves your wallet, and Technical details. Sign shows only if every check passes. If any fails: "Signing is not offered". (failure)
 
 ## Presets, breakeven and auto-protect
 - Ticket: a "Presets" row from `/api/templates` (Protect my gains, Weekend mode, Breakeven after +2%, Trailing stop 1%, Cap my loss at $100). Each fills the kind and values; hover shows the description.
@@ -39,13 +39,13 @@ Open http://127.0.0.1:8400/. For invented data without the server: `python3 -m h
 - Failure: Save `http://example.com/x`: "webhook_url must be https, not http". Block notifications for the site in the browser: the panel says they're blocked.
 
 ## Scale out
-- Ticket "Scale out": up to four levels of price and %. The sentence lists them in the order they'd fill, says each becomes a native take-profit leg with a reduce-only close for what the keeper leaves, and names any level the mark has already passed.
+- Ticket "Scale out": up to four levels of price and %. The sentence lists them in the order they'd fill, says each level is placed as a take-profit order on Phoenix with a close for what the keeper leaves, and names any level the mark has already passed.
 - Failures: no level filled, two levels at one price, or more than 100% in total each show their own message and disable Arm; anything the server still refuses shows its text.
 
 
 ## Cancel after a server restart
 1. http://127.0.0.1:8400/, watch trader PFaQCgKcY7Zq46Svam4GPveopudgUUD8cTvTXjjpibG, arm a Trailing stop.
-2. Restart `pao app`. The stream reads "reconnecting..." then "streaming", and the Orders table reloads: the order the server forgot is gone.
+2. Restart `pao app`. The stream reads "reconnecting..." then "live", and the Orders table reloads: the order the server forgot is gone.
 3. Failure case: if a Cancel is refused (for example the order is already gone), a toast reads "Couldn't cancel: …", the button works again and the table shows what the server has.
 
 ## Account page (terminal layout)
@@ -59,3 +59,9 @@ At https://ratchet-app.teminife.com, Watch trader PFaQCgKcY7Zq46Svam4GPveopudgUU
 7. 390 px wide: summary in two columns, the tabs scroll, each position is a stacked block with labelled figures, and the positions panel comes before the chart.
 8. Failure case: open `#/trader/` with an address that isn't a Phoenix trader. The header reads "Couldn't read trader …" with Try again, the summary strip is gone, and Positions reads "Positions unavailable." If only Phoenix's margin read fails, the summary shows "unavailable" (hover for the reason).
 9. Wording: nowhere in the app says "replay" or "tape". Start page card "Play the demo"; with a wallet that has no trader, the card says "watch a public trader or play the demo".
+
+## Plain copy
+1. Start page: "Connect a wallet to see your Phoenix accounts, then let Ratchet manage your stops after one transaction you review and sign." The demo card says "recorded Phoenix mainnet marks". The footer reads "Connected to <host>." with no app key or builder.
+2. Hover the "Simulation" chip: "Ratchet follows live prices and shows what it would do. Nothing happens on Phoenix unless you sign it in your own wallet."
+3. Order form, Trailing stop: "A stop on Phoenix follows 0.80% below the highest price and never loosens… If the stop only partly fills, Ratchet closes the rest right after." Advanced shows "Smallest stop move (ticks)", "Wait between moves (blocks)", "Close what's left after (blocks)". Nowhere says keeper, slots, native or app key.
+4. Stream state reads "live", "reconnecting..." or "disconnected".
