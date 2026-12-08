@@ -18,8 +18,8 @@
 ## Done
 - `pao::hawkeye` (margin, funding reads), `pao health <trader>` CLI.
 - `pao::orders::liquidation_buffer` and `pao::orders::funding_guard`: pure state machines, unit tested.
+- `GET /api/trader/{trader}/health`, margin health and funding panel in the trader view, both kinds in the ticket and `OrderSpec`.
 
 ## Next
-- Wire both kinds into the runtime and `POST /api/orders` once #24/#31 land; show margin ratio
-  and funding in the UI.
+- Wire both kinds into the runtime once #31 lands (they are accepted by `POST /api/orders` and shown in the UI).
 - Shadow runs against real traders, saved under data/shadow.

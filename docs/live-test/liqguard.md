@@ -7,3 +7,12 @@ From `~/Code/rust/pao-live`:
   liquidates under 1), `projected_funding_bps_per_hour` about 0.15, `is_liquidatable: false`.
 - Flat trader: `... health 78uctjAoXKCPsV4avwkd78je8Za438bjRMzzZxsFaQyj` -> `margin_ratio: null`, `positions: []`.
 - Failure: `... health notakey` -> error, no output JSON.
+
+## In the app (PR #48)
+- Open http://127.0.0.1:8400/#/trader/4jFc9mvciEyVPYmtRMkvt9x935i7K75uj55GwngHvMAF -> under
+  "Positions and native stops": Margin ratio about 25×, effective collateral and maintenance margin
+  in USDC, Liquidatable no, and a SOL funding row (rate next hour about 0.15 bps, paid in red).
+- Ticket -> "Liquidation buffer": the sentence shows the ratio now. Arm -> Events shows it armed.
+  Set the floor to 1 -> "The floor must be above 1.00×" and Arm disabled.
+- Ticket -> "Funding guard": the sentence shows what the position pays now.
+- Failure: `curl http://127.0.0.1:8400/api/trader/notakey/health` -> 400 "trader is not a Solana address".
