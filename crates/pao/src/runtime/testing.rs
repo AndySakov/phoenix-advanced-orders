@@ -84,6 +84,16 @@ impl Shadow for Fake {
                 }),
                 ..SimResult::default()
             },
+            Tx::PlaceTakeProfits { legs, .. } if self.fills => SimResult {
+                ok: true,
+                units: Some(40_000 * legs.len() as u64),
+                ..SimResult::default()
+            },
+            Tx::PlaceTakeProfits { .. } => SimResult {
+                ok: false,
+                error: Some("FAILED at instruction 0 (fake refusal)".into()),
+                ..SimResult::default()
+            },
             Tx::Close { .. } => SimResult {
                 ok: false,
                 units: Some(40_000),
