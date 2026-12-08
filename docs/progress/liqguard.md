@@ -24,7 +24,7 @@
   reduce-only IOC, simulated with Hawkeye `view_margin` after it in the same transaction, so the run
   shows Phoenix's ratio after the fill. Saved runs: `data/shadow/liqguard-*`. On 4jFc9m… (SOL long,
   83 lots, ratio 25.70) a 25% trim simulated fine with the stand-in builder and Phoenix put the ratio
-  at 34.39. With our builder the same trim fails `Trader(CapabilityDenied)` (not onboarded, known).
+  at 34.39. With our builder the same trim failed `Trader(CapabilityDenied)` (not onboarded yet then). Since then our builder was onboarded on 8 Dec (a deposit), and closes through it now pay the builder fee.
 
 - Runtime: both kinds run in `pao::runtime` (`runtime/health.rs`). The world reads Phoenix's margin
   and funding through `Shadow::health` every 15 s (by mark arrival time) for traders with these
@@ -34,4 +34,4 @@
   `data/shadow/liqguard-runtime-*`.
 
 ## Next
-- Armed from the app: `POST /api/orders` runs both kinds on the runtime (#71, #64). With our builder every close fails `TraderCapabilityDenied` until Phoenix onboards it, so in the app they end in Error after 3 tries.
+- Armed from the app: `POST /api/orders` runs both kinds on the runtime (#71, #64). Until our builder was onboarded on 8 Dec, every close failed `TraderCapabilityDenied` and the orders ended in Error after 3 tries. Closes through it now pay the builder fee.

@@ -2,7 +2,7 @@
 
 Ratchet runs in shadow mode by default: every transaction is built and simulated against mainnet, and none is sent. Live mode sends the same transactions for real for the trader accounts you list, signed by each trader's Privy delegate wallet, which also pays the fees. Every other trader stays in shadow mode. The code is `crates/pao/src/live.rs` and the live path in `crates/pao/src/runtime/chain.rs`.
 
-Until [live-landing]'s `landing::land` is wired in, live mode refuses to send: every live transaction ends with `Live: live sending isn't wired yet (landing::land not merged); nothing was sent`.
+Sending goes through `landing::land`: a priority fee capped at 0.0005 SOL, a fresh blockhash, sign, send, confirm, and one retry if the blockhash expires. A transaction that might have landed is never sent again.
 
 ## Before turning it on: `pao live check`
 
@@ -42,8 +42,8 @@ A pass means the bytes live mode builds pass live mode's own checks and Privy's 
 How to read the results:
 
 - **Privy REFUSED**: live mode can't send that kind. Fix the policy (`crates/pao/src/privy.rs`, `rules()`) before going live.
-- **simulation FAILED `InvalidAccountForFee`** (or `AccountNotFound`): the delegate wallet pays the fees and holds no SOL. Send it a little SOL (each transaction costs a base fee plus at most 0.0005 SOL of priority fee, and a first stop may pay rent).
-- **close simulation FAILED `TraderCapabilityDenied`**: Phoenix hasn't onboarded our Flight builder's trader account, so a fill that pays the builder fee is refused. Live mode won't send a failing close, so every close-based order will be refused until the builder is onboarded. Placing a stop fills nothing, so it isn't refused for this.
+- **simulation FAILED `InvalidAccountForFee`** (or `AccountNotFound`): the delegate wallet pays the fees and holds no SOL. Send it about 0.02 SOL (each transaction costs a base fee plus at most 0.0005 SOL of priority fee, and a first stop may pay rent).
+- **close simulation FAILED `TraderCapabilityDenied`**: Phoenix refused the builder fee. Our builder was onboarded on 8 Dec (a deposit), so closes through it should fill and pay the fee. If you see this, check `pao fees`: it should say `onboarded: a fill can pay this builder`.
 - **ratchet simulation FAILED** with no stop on the trader: expected, they cancel index 1, which is empty. Privy's answer still counts.
 - **limits REFUSE `notional cap: …`**: the position is too big for the cap, and live mode would refuse that kind.
 - **no SOL or BTC position**: it builds for a 1-lot SOL long. Privy's answers still count, but live mode would refuse every send (`no SOL position to reduce`).
@@ -113,10 +113,11 @@ A refusal is logged (`live: not sent: …` in the Fly logs) and shows on the tra
 | Notional cap (`RATCHET_LIVE_MAX_USDC`, default 15) | `notional cap: could fill X USDC, the cap is 15.00`, `notional cap: filled in simulation X USDC, the cap is 15.00` |
 | One send in flight per trader (any kind) | `a send is already in flight for this trader` |
 | 30 sends per trader in a rolling hour | `rate limit: 30 sends in the last hour` |
+| An earlier send that may still land | `an earlier send <signature> may still land; nothing else is sent for this trader until it shows on chain` |
 
 How the notional bound is worked out: a close is lots × mark × 1.01. A stop or bracket is the whole position × its highest trigger × 1.02. Take-profit legs are the sum of the legs × 1.02. So the cap applies to stops too: on a 10 USD position, a bracket whose take-profit sits more than about 47% above the mark is refused (10 × 1.47 × 1.02 is just over 15).
 
-If landing fails after the gate passed, the transaction shows `Live: <error>` with status `failed`.
+If landing fails after the gate passed, the transaction shows `Live: <error>`. The status is `failed` when nothing landed: the RPC refused it (`the RPC refused …`), or the blockhash expired twice (`blockhash expired twice without landing: …`). The status is `sent` when no status came back in time (`… has no status yet and may still land; not resending`). Then the trader gets nothing else until that signature shows on chain, or the server restarts. After a send, the runtime reads the position from chain rather than from the simulation.
 
 ## What to watch
 
@@ -124,6 +125,6 @@ If landing fails after the gate passed, the transaction shows `Live: <error>` wi
 - **Solscan**: the trader https://solscan.io/account/27M9AcPRL32UngegXPuCDvW72m3dx43xRK42X4S9BpUh. Every live transaction is signed and paid for by the Privy delegate wallet, not your wallet.
 - **Phoenix UI**: the position and its stops.
 - **Fly logs**: `flyctl logs --app ratchet-app`. Look for `live: not sent: …` and `live: landing failed: …`.
-- **The delegate wallet's SOL**: it pays every fee.
+- **The delegate wallet's SOL**: `DfpXHBRdaejDj1ybZGwujFuAbpZ2EYA1KUP4gJ8qhuHP` pays every fee. Keep about 0.02 SOL in it.
 - **Position authority**: a Phoenix deposit or Phoenix's one-click trading sets the position authority back to your own wallet. Every live send is then refused (`the position authority … isn't the trader's Privy wallet …`) until you press Enable trading again.
 - **Anything unexpected**: kill switch first, look second.

@@ -113,8 +113,8 @@ pub fn txs(plan: &Plan) -> Vec<(&'static str, Tx)> {
     ]
 }
 
-/// `tx`'s unsigned bytes exactly as live mode builds them for `who`, paid and signed by
-/// `wallet`.
+/// `tx`'s unsigned bytes exactly as `live::execute` builds them for `who`, paid and signed by
+/// `wallet`, before landing adds the priority fee.
 pub async fn build(
     shadow: &ChainShadow,
     who: &TraderInfo,
@@ -122,11 +122,11 @@ pub async fn build(
     wallet: Pubkey,
     blockhash: Hash,
 ) -> anyhow::Result<Vec<u8>> {
-    Ok(live_transaction(
+    Ok(pao::landing::wire(&live_transaction(
         &shadow.instructions(who, tx).await?,
         wallet,
         blockhash,
-    ))
+    )))
 }
 
 /// Privy's answer for one transaction.

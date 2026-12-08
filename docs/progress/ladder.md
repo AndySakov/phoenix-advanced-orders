@@ -12,8 +12,8 @@
   recording's marks; each close is a Flight-wrapped reduce-only IOC priced from today's live mark
   and simulated against the account as it is now. Saved runs: `data/shadow/scale-out-long-PFaQCg-stand-in.txt`
   (302 lots, 90/91/121, flat at the end), `scale-out-short-aABWRc-stand-in.txt` (638 short,
-  50% + 25%, leaves 160), `scale-out-long-PFaQCg-ours.txt` (our builder isn't onboarded:
-  `TraderCapabilityDenied` on every close).
+  50% + 25%, leaves 160), `scale-out-long-PFaQCg-ours.txt` (our builder wasn't onboarded yet:
+  `TraderCapabilityDenied` on every close; it was onboarded on 8 Dec).
 
 - Runtime: `OrderSpec::ScaleOut { levels: [{ price, pct }] }` and `runtime/scale_out.rs`
   drive the engine from the runtime's marks and positions, a reduce-only `Tx::Close` per close,

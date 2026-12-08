@@ -24,12 +24,12 @@ After either one, every live send is refused with `the position authority … is
 
 1. On Phoenix, open a SOL long of about 10 USD (about 0.07 SOL), yourself, from your own wallet. Make any deposit you need first. Don't turn on one-click trading.
 2. In Ratchet, press **Enable trading** on this account and sign. Do it now even if you did it before, because a deposit undoes it.
-3. Make sure the delegate wallet `DfpXHB…huHP` has a little SOL (about 0.01). It pays every fee.
+3. Send about 0.02 SOL to the Privy trading wallet `DfpXHBRdaejDj1ybZGwujFuAbpZ2EYA1KUP4gJ8qhuHP` before the first live send. It pays the network fees for every live transaction, and has none until you fund it.
 4. Run the preflight (exact command in live-mode.md): `pao live check 27M9AcPRL32UngegXPuCDvW72m3dx43xRK42X4S9BpUh`.
    - Expect `acts on SOL Long <lots> lots`. Each of the six transactions should show `live checks pass`, `Privy ALLOWED` and `signature verified by the RPC`. The place stop, place bracket and place take-profit transactions should also show `simulation ok` and `limits pass`. It should end with `Privy signed 6 of 6. Nothing was sent.`
    - Privy REFUSED on any transaction: stop, that kind can't go live.
    - `InvalidAccountForFee`: the delegate wallet has no SOL, go back to step 3.
-   - The close fails simulation with `TraderCapabilityDenied`: expect steps 7 to 10 to be refused.
+   - The close should simulate `ok`: our builder was onboarded on 8 Dec, so a close through it fills and pays the builder fee. If it fails with `TraderCapabilityDenied` instead, run `pao fees` and stop: steps 7 to 10 would be refused.
    - The ratchets fail simulation when no stop is on the account. That's expected.
    - Failure case: `position authority is …, not its Privy wallet`: go back to step 2.
 5. Turn live mode on for this trader only (live-mode.md, "Turning it on"). Check that `/api/health` says `"mode":"live"` and lists this trader, and that the app shows the Live badge on this account. Any other account still shows Simulation.
@@ -66,7 +66,7 @@ Arm `cross`: reference BTC, `below`, a level above BTC's current mark (so it fir
 
 ## 7 to 10. Orders that close (reduce-only IOC)
 
-These close part or all of the position, so run them last, in this order. If the preflight's close failed with `TraderCapabilityDenied`, expect each one to show `Live: not sent: the shadow simulation failed`, with nothing on Solscan and the position unchanged.
+These close part or all of the position, so run them last, in this order. Each one should fill, now that our builder is onboarded. `27M9Ac…` is both your trader account and the builder's, so the builder fee is paid from your account to itself. Note what Solscan shows for it; this hasn't been seen yet.
 
 When a close is sent, Solscan shows Flight `proxy_instruction` carrying Phoenix `place_market_order` (reduce-only, IOC), and a SOL sell. The position shrinks and never flips short.
 
