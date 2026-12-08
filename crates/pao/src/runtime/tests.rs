@@ -265,11 +265,11 @@ async fn live_orders_are_listed_driven_by_the_feed_and_cancelled() {
         .add_order(NewOrder {
             trader: DEMO_TRADER.into(),
             symbol: "SOL".into(),
-            spec: OrderSpec::DrawdownGuard { max_loss_usdc: 5.0 },
+            spec: OrderSpec::DrawdownGuard { max_loss_usdc: 0.0 },
         })
         .await
         .unwrap_err();
-    assert_eq!(err, "drawdown_guard orders aren't in the runtime yet");
+    assert_eq!(err, "max loss must be a positive USDC amount, got 0");
     let [trail, cross] = demo_orders(DEMO_TRADER, 46_100.0).try_into().unwrap();
     assert_eq!(rt.add_order(trail).await.unwrap(), "ord-1");
     let (symbols, feed) = subscribed.recv().unwrap();
@@ -711,4 +711,134 @@ async fn breakeven_is_refused_without_an_entry_price() {
         err,
         "the SOL position has no entry price to move the stop to"
     );
+}
+
+/// The demo trader's 482-lot SOL long with an entry of 62.00 (virtual quote lots
+/// -482 * 6,200 ticks * 100), and a guard at 1 USDC: it trips at the first SOL mark at or
+/// under 61.79. The tape goes from above that straight to 61.78 at slot 478301813, where
+/// 482 * (6,178 - 6,200) * 100 = -1,060,400 quote lots.
+async fn run_guard_world(fills: bool) -> (Vec<String>, Vec<Tx>) {
+    let mut fake = Fake::new(fills);
+    fake.info.entries = BTreeMap::from([("SOL".to_string(), -298_840_000)]);
+    let (tx, mut rx) = broadcast::channel(1 << 16);
+    let shadow = Rc::new(fake);
+    let mut world = World::new(
+        shadow.clone(),
+        metadata(),
+        Publisher {
+            tx,
+            session: None,
+            views: None,
+        },
+        "g",
+    );
+    assert!(world.symbols().is_empty());
+    world
+        .add(
+            NewOrder {
+                trader: DEMO_TRADER.into(),
+                symbol: "SOL".into(),
+                spec: OrderSpec::DrawdownGuard { max_loss_usdc: 1.0 },
+            },
+            0,
+        )
+        .await
+        .unwrap();
+    // Account level: the guard subscribes to every market the trader holds.
+    assert_eq!(world.symbols(), ["SOL".to_string()].into());
+    for (arrived, tick) in tape() {
+        world.on_tick(&tick, arrived).await;
+    }
+    let mut out = Vec::new();
+    while let Ok(p) = rx.try_recv() {
+        out.push(p);
+    }
+    let sims = shadow.sims.borrow().clone();
+    (render(&out), sims)
+}
+
+#[tokio::test]
+async fn the_guard_closes_the_position_when_the_loss_reaches_the_limit() {
+    let (lines, sims) = run_guard_world(true).await;
+    let progress: Vec<&String> = lines
+        .iter()
+        .filter(|l| l.contains("of the limit used"))
+        .collect();
+    assert_eq!(
+        progress.first().map(|s| s.as_str()),
+        Some(
+            "g1 order Armed: unrealized PnL -0.63 USDC from entry prices in the trader account, funding not counted; trips at -1.00 (62% of the limit used)"
+        )
+    );
+    let lines: Vec<&String> = lines
+        .iter()
+        .filter(|l| !l.contains("of the limit used"))
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            "g1 order Armed: watching 1 position(s) on this trader; closes all of them reduce-only when unrealized loss reaches 1 USDC",
+            "g1 step tripped @478301813: tripped at slot 478301813: unrealized PnL -1.06 USDC reached -1.00; closing 1 position(s) reduce-only",
+            "g1 step close @478301813: 482 SOL lots (Long) reduce-only at mark 61.78",
+            "g1 sim ok=true fill=Some(482) stop_after=None error=None",
+            "g1 step done @478301813: done: every position on the trader is closed",
+            "g1 order Done: done: every position on the trader is closed",
+        ]
+    );
+    let guard = crate::orders::guard::DrawdownGuard::new("g1", 1, false).unwrap();
+    assert_eq!(
+        sims,
+        [Tx::Close {
+            symbol: "SOL".into(),
+            side: PositionSide::Long,
+            base_lots: 482,
+            mark: 6178,
+            client_order_id: guard.client_order_id(0),
+        }]
+    );
+}
+
+#[tokio::test]
+async fn when_its_closes_fail_the_guard_stops_after_three_with_an_error() {
+    let (lines, sims) = run_guard_world(false).await;
+    assert_eq!(sims.len(), 3);
+    assert_eq!(
+        lines.last().map(String::as_str),
+        Some("g1 order Error: 3 closes of SOL didn't flatten it; the guard stopped")
+    );
+}
+
+/// A guard on a real trader against mainnet and the live feed, with the stand-in builder so
+/// a close can pay its fee. `jEvUqW…` held a 26,326-lot SOL long at about -13,870 USDC
+/// unrealized on 2026-12-08, so a 13,000 USDC limit trips on the first marks. Run with
+/// `cargo test -p pao --lib runtime::tests::mainnet_guard -- --ignored --nocapture`.
+#[tokio::test]
+#[ignore = "network: reads, streams live marks and simulates against mainnet"]
+async fn mainnet_guard_trips_and_closes_a_real_position() {
+    crate::init_tls();
+    std::env::set_current_dir(ROOT).unwrap();
+    let rt = Runtime::mainnet(crate::executor::stand_in_builder()).unwrap();
+    let trader = "jEvUqWNyqSvCMP1Tj6EEDwUurwdur2Vti4GkqBP155j";
+    let mut events = rt.subscribe(Filter::Trader(trader.into()));
+    rt.add_order(NewOrder {
+        trader: trader.into(),
+        symbol: "SOL".into(),
+        spec: OrderSpec::DrawdownGuard {
+            max_loss_usdc: 13_000.0,
+        },
+    })
+    .await
+    .unwrap();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+    while let Ok(Some(e)) = tokio::time::timeout_at(deadline, events.recv()).await {
+        if matches!(e, Event::Mark { .. }) {
+            continue;
+        }
+        println!("{}", serde_json::to_string(&e).unwrap());
+        if let Event::Order { order } = &e
+            && order.state.is_terminal()
+        {
+            break;
+        }
+    }
 }

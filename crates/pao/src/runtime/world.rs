@@ -159,6 +159,11 @@ impl<S: Shadow> World<S> {
             {
                 out.extend(t.positions.keys().cloned());
             }
+            if let (OrderSpec::DrawdownGuard { .. }, Some(t)) =
+                (&e.view.spec, self.traders.get(&e.trader))
+            {
+                out.extend(t.positions.keys().cloned());
+            }
         }
         out
     }

@@ -189,6 +189,11 @@ async fn every_order_kind_parses_with_its_defaults() {
             json!({ "trail_bps": 75, "symbols": ["SOL", "BTC"] }),
             json!({ "trail_bps": 75, "symbols": ["SOL", "BTC"] }),
         ),
+        (
+            "drawdown_guard",
+            json!({ "max_loss_usdc": 25.0 }),
+            json!({ "max_loss_usdc": 25.0 }),
+        ),
     ] {
         let (status, body) = call(
             &app,
@@ -216,7 +221,6 @@ async fn every_order_kind_parses_with_its_defaults() {
             json!({ "trail_bps": 50, "take_profit_price": 63.0 }),
         ),
         ("time_exit", json!({ "at_unix_ms": 1_765_000_000_000u64 })),
-        ("drawdown_guard", json!({ "max_loss_usdc": 25.0 })),
     ] {
         let (status, body) = call(
             &app,
