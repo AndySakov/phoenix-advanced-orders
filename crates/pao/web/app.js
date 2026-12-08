@@ -170,9 +170,41 @@ function route() {
 }
 
 // ---------- start: your accounts, public traders, replay ----------
+const MARKETS = ["SOL", "BTC", "ETH", "SUI", "BNB", "ZEC", "LINK"];
+const MARKET_KEY = "ratchet.market";
+const sampleCache = new Map();
 function startView() {
   const mine = h("div.stack");
-  const samples = h("div.stack", h("p.muted", "Loading traders with open positions..."));
+  const samples = h("div.stack");
+  const markets = new Set(MARKETS);
+  let market = sessionStorage.getItem(MARKET_KEY) || "SOL";
+  const chips = h("div.filters.market-chips", { role: "group", "aria-label": "Market" });
+  function renderChips() {
+    chips.replaceChildren(...[...markets].map((m) => h("button.fchip", {
+      type: "button", "aria-pressed": String(m === market), onclick: () => loadSamples(m),
+    }, m)));
+  }
+  function loadSamples(sym) {
+    market = sym; sessionStorage.setItem(MARKET_KEY, sym); markets.add(sym); renderChips();
+    if (!sampleCache.has(sym)) samples.replaceChildren(h("p.muted.loading", `Looking for traders with an open ${sym} position. This can take a minute.`));
+    const req = sampleCache.get(sym) || api.samples(sym);
+    sampleCache.set(sym, req);
+    req.then((list) => {
+      if (market !== sym || !samples.isConnected) return;
+      if (!list.length) { samples.replaceChildren(h("p.muted", `No traders with an open ${sym} position right now. Pick another market or paste an address.`)); return; }
+      samples.replaceChildren(tw("table.grid",
+        h("thead", h("tr", h("th", "Trader"), h("th", "Market"), h("th", "Side"), h("th.r", "Size"), h("th", "Stop on Phoenix"), h("th", ""))),
+        h("tbody", list.map((x) => h("tr",
+          h("td", addr(x.trader)), h("td", x.symbol), h("td", h(`span.side.${x.side}`, x.side)), h("td.r.mono", `${fmt.num(x.size)} ${x.symbol}`),
+          h("td", x.has_stop ? "yes" : h("span.muted", "none"), x.stub ? h("span.stubflag", "placeholder") : null),
+          h("td.r", h("a.plate.plate-sm.plate-line", { href: `#/trader/${encodeURIComponent(x.trader)}` }, "Watch")),
+        ))),
+      ));
+    }).catch((e) => {
+      sampleCache.delete(sym);
+      if (market === sym) samples.replaceChildren(errorBox(`Couldn't load ${sym} traders: ${e.message}`, () => loadSamples(sym)));
+    });
+  }
   const pasteInput = h("input#paste", { type: "text", placeholder: "Trader account address", autocomplete: "off", spellcheck: "false", "aria-label": "Trader account address" });
   const pasteErr = h("p.bad.small", { hidden: true });
 
@@ -184,6 +216,7 @@ function startView() {
       ".s-replay"),
     panel("Watch a public trader",
       h("p.muted", "See any trader's positions and stops, and try Ratchet's orders on them. You can only sign for your own account."),
+      chips,
       samples,
       h("form.paste", { onsubmit: (ev) => {
         ev.preventDefault();
@@ -213,6 +246,8 @@ function startView() {
         );
         return;
       }
+      for (const t of list) for (const p of t.positions) markets.add(p.symbol);
+      renderChips();
       mine.replaceChildren(tw("table.grid",
         h("thead", h("tr", h("th", "Trader"), h("th", "Sub"), h("th.r", "Collateral USDC"), h("th", "Positions"), h("th", "Trading"), h("th", ""))),
         h("tbody", list.map((t) => h("tr",
@@ -225,17 +260,7 @@ function startView() {
     }).catch((e) => mine.replaceChildren(errorBox(`Couldn't read this wallet's traders: ${e.message}`, startView)));
   }
 
-  api.samples().then((list) => {
-    if (!list.length) { samples.replaceChildren(h("p.muted", "No sample traders right now. Paste an address instead.")); return; }
-    samples.replaceChildren(tw("table.grid",
-      h("thead", h("tr", h("th", "Trader"), h("th", "Market"), h("th", "Side"), h("th.r", "Size"), h("th", "Native stop"), h("th", ""))),
-      h("tbody", list.map((s) => h("tr",
-        h("td", addr(s.trader)), h("td", s.symbol), h("td", h(`span.side.${s.side}`, s.side)), h("td.r.mono", fmt.num(s.size)),
-        h("td", s.has_stop ? "yes" : h("span.muted", "none"), s.stub ? h("span.stubflag", "placeholder") : null),
-        h("td.r", h("a.plate.plate-sm.plate-line", { href: `#/trader/${encodeURIComponent(s.trader)}` }, "Watch")),
-      ))),
-    ));
-  }).catch((e) => samples.replaceChildren(errorBox(`Couldn't load sample traders: ${e.message}`, startView)));
+  loadSamples(market);
 }
 
 async function startDemo(ev) {
