@@ -67,6 +67,8 @@ pub(crate) struct World<S> {
     next_id: u64,
     id_prefix: String,
     backstop_tries: Option<u32>,
+    /// The last mark's arrival time (Unix milliseconds).
+    now_ms: u64,
     /// Transactions simulated, and how many failed.
     sims: (u64, u64),
 }
@@ -90,6 +92,7 @@ impl<S: Shadow> World<S> {
             next_id: 1,
             id_prefix: id_prefix.to_string(),
             backstop_tries: None,
+            now_ms: 0,
             sims: (0, 0),
         }
     }
@@ -279,6 +282,7 @@ impl<S: Shadow> World<S> {
         }
         self.last.insert(tick.symbol.clone(), at);
         self.marks.insert(tick.symbol.clone(), mark);
+        self.now_ms = ts;
         self.out.send(
             None,
             Event::Mark {
@@ -298,6 +302,7 @@ impl<S: Shadow> World<S> {
                     metadata: self.metadata,
                     marks: &self.marks,
                     positions: &self.traders[&e.trader].positions,
+                    now_ms: self.now_ms,
                 };
                 e.machine.on_mark(&ctx, tick, mark)
             };
@@ -360,6 +365,7 @@ impl<S: Shadow> World<S> {
                             metadata: self.metadata,
                             marks: &self.marks,
                             positions: &self.traders[&trader].positions,
+                            now_ms: self.now_ms,
                         };
                         e.machine.on_sim(&ctx, &tx, &sim)
                     };
