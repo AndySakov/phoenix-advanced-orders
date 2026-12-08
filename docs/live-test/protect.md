@@ -5,7 +5,7 @@
   trigger_profit_pct 2.0, scope position), "Trailing stop 1%" (trailing, 100), "Cap my loss at $100"
   (drawdown_guard, 100).
 - `curl -XPOST -H 'content-type: application/json' -d '{"trader":"4jFc9mvciEyVPYmtRMkvt9x935i7K75uj55GwngHvMAF","symbol":"SOL","kind":"auto_protect","params":{"trail_bps":150}}' http://127.0.0.1:8400/api/orders`
-  -> an `order_id`. Once the app runs orders on the runtime again (#62 was reverted), open http://127.0.0.1:8400/api/stream?trader=4jFc9mvciEyVPYmtRMkvt9x935i7K75uj55GwngHvMAF
+  -> an `order_id`. Open http://127.0.0.1:8400/api/stream?trader=4jFc9mvciEyVPYmtRMkvt9x935i7K75uj55GwngHvMAF
   first: a `guarding` step for SOL Long, `armed` with a native stop about 1.5% under the mark, and a `sim`
   with `ok: true`. http://127.0.0.1:8400/api/orders shows it armed with "SOL: native stop at ...".
 - Same with `"kind":"breakeven","params":{"trigger_profit_pct":2}` -> armed, "moves the SOL stop to entry

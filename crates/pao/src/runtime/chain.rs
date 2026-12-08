@@ -107,6 +107,42 @@ impl ChainShadow {
         })
     }
 
+    async fn place_take_profits(&self, who: &TraderInfo, tx: &Tx) -> anyhow::Result<SimResult> {
+        let Tx::PlaceTakeProfits { symbol, side, legs } = tx else {
+            unreachable!("place_take_profits takes a PlaceTakeProfits");
+        };
+        let d = delegation(who);
+        let ixs = legs
+            .iter()
+            .map(|&(trigger, base_lots)| {
+                let execution =
+                    NativeStop::with_slippage(*side, trigger, STOP_SLIPPAGE_BPS).execution_ticks;
+                self.executor.wrap(
+                    self.executor.place_take_profit(
+                        d,
+                        self.metadata,
+                        symbol,
+                        *side,
+                        trigger,
+                        execution,
+                        base_lots,
+                    )?,
+                    d,
+                )
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let co = get_conditional_orders_address(&who.trader)?;
+        let sim =
+            simulate_reading(&self.rpc, &unsigned_transaction(&ixs, who.fee_payer), &[co]).await?;
+        Ok(SimResult {
+            ok: sim.err.is_none(),
+            units: sim.units_consumed,
+            error: sim.err.as_ref().map(|e| e.to_string()),
+            fill: None,
+            stop_after: None,
+        })
+    }
+
     async fn close(&self, who: &TraderInfo, tx: &Tx) -> anyhow::Result<SimResult> {
         let Tx::Close {
             symbol,
@@ -268,6 +304,7 @@ impl Shadow for ChainShadow {
         let r = match tx {
             Tx::PlaceStop { .. } => self.place(who, tx).await,
             Tx::Close { .. } => self.close(who, tx).await,
+            Tx::PlaceTakeProfits { .. } => self.place_take_profits(who, tx).await,
         };
         r.unwrap_or_else(|e| SimResult {
             ok: false,

@@ -24,7 +24,7 @@
   `ChainShadow::trader`.
   - Limit: the runtime doesn't re-read the trader account, so a position opened on Phoenix
     after arming isn't seen until the account is read again. "Polls the account" is not done.
-  - Live run (20:58, mainnet, port 8437, on #62's app wiring before it was reverted): auto_protect 150 bps on 4jFc9m armed SOL at mark
+  - Live runs (mainnet, port 8437), 20:58 on #62 and 21:12 on main with #71: auto_protect armed SOL each time; first run: auto_protect 150 bps on 4jFc9m armed SOL at mark
     59.97 -> native stop 59.07, sim ok 52,017 CU; breakeven 2% read entry 59.84, trigger 61.04.
 
 ## Next

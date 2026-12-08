@@ -26,3 +26,10 @@ Open http://127.0.0.1:8400/. For invented data without the server: `python3 -m h
 ## Wallet
 - With Phantom or Solflare unlocked, Connect appears top right; your traders list (takes a few seconds on public RPC).
 - On a trader you own: "Delegate the app key" shows the Review: instructions, server checks, the page's own decode of the bytes, lamports out, simulation. Sign shows only if every check passes. If any fails: "Signing is not offered". (failure)
+
+## Alerts
+- Trader view, "Alerts" panel: "Notify me in this browser" asks for permission; "Send a test alert" then shows a system notification "Test alert".
+- Arm a trailing stop and cancel it: two notifications, "SOL trailing stop armed" and "SOL trailing stop cancelled".
+- Webhook: paste a https://webhook.site URL and Save: "0 delivered, 0 failed, 0 dropped". "Send a test alert": toast "Test alert delivered to the webhook: HTTP 200", webhook.site gets the JSON, the count goes to 1. Remove clears it.
+- Failure: Save `http://example.com/x`: "webhook_url must be https, not http". Block notifications for the site in the browser: the panel says they're blocked.
+

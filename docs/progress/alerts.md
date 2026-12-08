@@ -11,4 +11,4 @@
 
 ## Not done / follow-ups
 - Registrations are in memory; a restart forgets them.
-- No auth on registration: anyone who can reach the server can register or remove a webhook for any trader. Fine for shadow mode; needs a wallet signature before real use.
+- Each registration has a random token returned once on creation; reading, changing, removing or test-firing it to the webhook needs it. Whoever registers a trader first holds it until a restart. Binding a trader to a wallet signature is the real fix.
