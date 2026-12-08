@@ -73,6 +73,9 @@ pub(crate) fn build(
     order_id: &str,
     backstop_tries: Option<u32>,
 ) -> Result<Box<dyn Machine>, String> {
+    if let OrderSpec::AutoProtect { trail_bps, symbols } = spec {
+        return super::protect::build_auto_protect(*trail_bps, symbols.clone(), trader, order_id);
+    }
     if let OrderSpec::DrawdownGuard { max_loss_usdc } = spec {
         return super::guard::build(*max_loss_usdc, trader, metadata, order_id);
     }
@@ -197,6 +200,10 @@ pub(crate) fn build(
         OrderSpec::ScaleOut { levels } => {
             super::scale_out::build(levels, symbol, metadata, lots, order_id)
         }
+        OrderSpec::Breakeven { trigger_profit_pct } => {
+            super::protect::build_breakeven(*trigger_profit_pct, symbol, side, trader, metadata)
+        }
+        OrderSpec::AutoProtect { .. } => unreachable!("built before the position check"),
         OrderSpec::Bracket {
             trail_bps,
             take_profit_price,

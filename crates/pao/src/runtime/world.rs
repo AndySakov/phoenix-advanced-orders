@@ -163,6 +163,11 @@ impl<S: Shadow> World<S> {
             if let OrderSpec::Cross { ref_symbol, .. } = &e.view.spec {
                 out.insert(ref_symbol.clone());
             }
+            if let (OrderSpec::AutoProtect { .. }, Some(t)) =
+                (&e.view.spec, self.traders.get(&e.trader))
+            {
+                out.extend(t.positions.keys().cloned());
+            }
             if let (OrderSpec::DrawdownGuard { .. }, Some(t)) =
                 (&e.view.spec, self.traders.get(&e.trader))
             {
