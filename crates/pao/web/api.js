@@ -23,13 +23,13 @@ function mockServer() {
   return mock;
 }
 
-async function request(method, path, body) {
+async function request(method, path, body, headers = {}) {
   if (MOCK) return (await mockServer()).handle(method, path, body);
   let r;
   try {
     r = await fetch(BASE + path, {
       method,
-      headers: body ? { "content-type": "application/json" } : {},
+      headers: { ...(body ? { "content-type": "application/json" } : {}), ...headers },
       body: body ? JSON.stringify(body) : undefined,
     });
   } catch {
@@ -59,16 +59,20 @@ export const api = {
   demo: (body) => request("POST", "/api/demo", body || {}),
   fees: () => request("GET", "/api/fees"),
   feesFor: (volume, symbol) => request("GET", `/api/fees?volume=${enc(volume)}&symbol=${enc(symbol)}`),
-  alerts: (topic) => request("GET", `/api/alerts?${new URLSearchParams(topic)}`),
+  // `topic` carries the registration's token when this browser holds one. It goes in a header or the body, never
+  // the URL, so it stays out of browser history and proxy logs.
+  alerts: (topic) => request("GET", `/api/alerts?${alertWhere(topic)}`, null, alertToken(topic)),
   alertRegister: (topic, webhook_url) => request("POST", "/api/alerts", { ...topic, webhook_url }),
-  alertRemove: (topic) => request("DELETE", `/api/alerts?${new URLSearchParams(topic)}`),
+  alertRemove: (topic) => request("DELETE", `/api/alerts?${alertWhere(topic)}`, null, alertToken(topic)),
   alertTest: (topic) => request("POST", "/api/alerts/test", topic),
-  // `topic` carries the registration's token when this browser holds one; the server ignores it otherwise.
 };
 
 // Alerts only (armed, ratcheted, fired, filled, closed, cancelled, error, test), as the webhook gets them.
+function alertWhere({ token, ...where }) { return new URLSearchParams(where).toString(); }
+function alertToken({ token }) { return token ? { "x-alert-token": token } : {}; }
+
 export async function alertStream(topic, onAlert) {
-  const qs = new URLSearchParams(topic).toString();
+  const qs = alertWhere(topic);
   const src = MOCK ? (await mockServer()).alertStream() : new EventSource(`${BASE}/api/alerts/stream?${qs}`);
   src.onmessage = (m) => { try { onAlert(JSON.parse(m.data)); } catch { /* not an alert */ } };
   return () => src.close();

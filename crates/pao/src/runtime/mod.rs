@@ -12,7 +12,9 @@
 //! handle: cheap to clone, `Send + Sync`, usable from any async context.
 
 mod chain;
+mod guard;
 mod machine;
+mod orders;
 mod protect;
 mod scale_out;
 mod world;
@@ -294,8 +296,8 @@ pub struct TraderInfo {
     pub subaccount_index: u8,
     pub positions: BTreeMap<String, i64>,
     pub stops: BTreeMap<String, Vec<(u8, u64)>>,
-    /// Phoenix's `virtual_quote_lot_position` by symbol: the position's entry cost. Empty if
-    /// the source doesn't carry it.
+    /// Phoenix's `virtual_quote_lot_position` by symbol: the entry cost the drawdown guard
+    /// measures PnL from. Empty if the source doesn't carry it.
     pub entries: BTreeMap<String, i64>,
 }
 
@@ -308,6 +310,16 @@ pub enum Tx {
         symbol: String,
         side: PositionSide,
         trigger: u64,
+        replace: Option<u8>,
+    },
+    /// A bracket: one native conditional order with the stop leg at `stop` and the
+    /// take-profit leg at `take_profit` ticks; with `replace`, cancel the order at that index
+    /// in the same transaction.
+    PlaceBracket {
+        symbol: String,
+        side: PositionSide,
+        stop: u64,
+        take_profit: u64,
         replace: Option<u8>,
     },
     /// A reduce-only IOC for `base_lots`, limited 1% past `mark` ticks.
@@ -330,6 +342,7 @@ impl Tx {
     pub fn symbol(&self) -> &str {
         match self {
             Tx::PlaceStop { symbol, .. }
+            | Tx::PlaceBracket { symbol, .. }
             | Tx::Close { symbol, .. }
             | Tx::PlaceTakeProfits { symbol, .. } => symbol,
         }

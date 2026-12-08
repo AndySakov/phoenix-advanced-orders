@@ -171,14 +171,6 @@ fn scale_out_levels(levels: &[crate::runtime::ScaleLevel]) -> Result<(), String>
     .into())
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
-pub struct Fees {
-    pub builder: String,
-    pub onboarded: bool,
-    pub simulated_builder_fees_usdc: f64,
-    pub fills: u64,
-}
-
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 pub struct DemoRequest {
     pub trader: Option<String>,
