@@ -20,6 +20,16 @@ Static UI in `crates/pao/web/` (index.html, app.css, app.js, api.js, wallet.js, 
 ## Open
 - The public app is https://ratchet-app.teminife.com, a tunnel to `pao app`, so the page and API share an origin. `?api=` stays for pointing a page at a local server.
 
+## Status (22:30 EAT, final for 8 Dec)
+- Merged since 21:30: #87 (mock margin route), #96 (cancel and reconnect keep the orders table true), #97 (account page as a perp terminal; "Play the demo"), #98 (plain copy), #99 (Alerts list and sentence builder; Transactions filters), #100 (UI files sent with `Cache-Control: no-cache`), #101 (demo note and server details in plain words; program names under Technical details). No app-ui PR is open.
+- Account page: summary strip (Equity, Unrealized PnL, Margin ratio with bar, Available, Funding); tabs Positions | Open orders | Alerts | Transactions with counts; one header control (Enable trading / Trading enabled with Revoke / Viewing read-only). Left out for lack of data in /api: liquidation price, per-position margin, a Close action, signature links.
+- Alerts: order alerts by browser or webhook through `/api/alerts`; price-cross alerts run in the page from the live marks and only while it is open (no server route for them).
+- Server-written details are reworded in the page by `plain()` in app.js. The runtime's own strings still say keeper, native, backstop and slot; changing them at the source would let `plain()` shrink.
+- Checked on the live server: every order kind arms; bracket, time exit, liquidation buffer, auto-protect and breakeven armed and cancelled from the app; presets load; the margin block, alerts token flow and the plain Review render on real data.
+- Not verified: the Sign button with a real wallet (only Temi signs); real desktop notifications and a real webhook delivery from the page.
+- Open: Cloudflare still holds pre-#97 copies of app.css and app.js for ratchet-app.teminife.com until its four-hour cache expires or the zone is purged once (needs the Cloudflare account). #100 prevents it after this.
+- Follow-ups: the Privy rows under Technical details use technical words (privy stream); the runtime's detail strings (see above).
+
 ## Status (21:30 EAT)
 - Merged: #28 (the app), #39, #41, #44, #53 (near-black palette, Inter Tight, Inter, JetBrains Mono), #59 (one "Simulation" chip replaces every shadow-mode callout), #65 (Alerts panel: browser notifications, webhook with the #63 token), #74 (scale-out ticket), #75 ("Connect wallet", no wallet brand names), #70 (presets from `/api/templates`, breakeven and auto-protect, shown once the server serves presets; descriptor "Smart orders for Phoenix").
 - Checked on the live server, all stubs gone: trailing stop, bracket, time exit and scale-out arm from the ticket and run on the runtime (native stop 60.48; bracket legs 60.43 and 62.75; scale-out placed 3 native take-profit legs), then cancelled. Fees panel and estimate show real data (Phoenix 3.5 bps taker, builder 5 bps, can't collect until onboarded). Alerts: token kept per trader, sent in the `x-alert-token` header (#76); 403 without it; "set up from another browser" otherwise. The page's own decode passes on the real delegate Review (#45).
