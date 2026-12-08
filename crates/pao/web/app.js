@@ -58,7 +58,9 @@ const S = {
 };
 
 // ---------- header: health, wallet ----------
-async function loadHealth() {
+let healthReady = null;
+function loadHealth() { return (healthReady = readHealth()); }
+async function readHealth() {
   $("#mockflag").hidden = !MOCK;
   try {
     S.health = await api.health();
@@ -137,11 +139,18 @@ function startView() {
   const samples = h("div.stack", h("p.muted", "Loading delegated traders with open positions..."));
   const pasteInput = h("input#paste", { type: "text", placeholder: "Trader account address", autocomplete: "off", spellcheck: "false", "aria-label": "Trader account address" });
   const pasteErr = h("p.bad.small", { hidden: true });
+  const replayCopy = h("p", "Ten minutes of Phoenix's SOL and BTC marks, recorded on mainnet, replayed against a sample trader with an 80 bps trailing stop and a BTC cross order.");
+  Promise.resolve(healthReady).then(() => {
+    const stubbed = (S.health?.stubs || []).includes("demo_engine");
+    replayCopy.append(stubbed
+      ? " For now the server streams the recorded marks only; the orders' steps and simulated transactions join once the engine is wired in."
+      : " You see the same marks, steps and simulated transactions as a live run.");
+  });
 
   main.replaceChildren(h("div.start",
     panel("Your accounts", mine, ".s-accounts"),
     panel("Replay the recorded tape",
-      h("p", "Ten minutes of Phoenix's SOL and BTC marks, recorded on mainnet, replayed against a sample trader with an 80 bps trailing stop and a BTC cross order. You see the same marks, steps and simulated transactions as a live run."),
+      replayCopy,
       h("button.plate.plate-red", { type: "button", onclick: startDemo }, "Play the replay"),
       ".s-replay"),
     panel("Watch a public trader",
@@ -165,7 +174,7 @@ function startView() {
         : h("p.muted", "No Solana wallet found in this browser. Unlock Phantom or Solflare and reload, or watch a public trader.")),
     );
   } else {
-    mine.replaceChildren(h("p.muted", "Reading your trader accounts..."));
+    mine.replaceChildren(h("p.muted.loading", "Reading your trader accounts from chain. This takes a few seconds on public RPC..."));
     const owner = S.session.account.address;
     api.traders(owner).then((list) => {
       if (!list.length) {
@@ -285,13 +294,14 @@ function traderView(traderAddr, sessionId) {
         h("thead", h("tr", h("th", "Market"), h("th", "Side"), h("th.r", "Size"), h("th.r", "Lots"), h("th.r", "Entry"), h("th.r", "Mark"), h("th.r", "Unrealized USDC"))),
         h("tbody", t.positions.map((p) => h("tr",
           h("td", p.symbol), h("td", h(`span.side.${p.side}`, p.side)), h("td.r.mono", fmt.num(p.size)), h("td.r.mono", fmt.num(p.base_lots)),
-          h("td.r.mono", fmt.price(p.entry_price)), h("td.r.mono", fmt.price(V.marks[p.symbol] ?? p.mark)),
+          h("td.r.mono", p.entry_price == null ? h("span.muted", "unknown") : fmt.price(p.entry_price)),
+          h("td.r.mono", (V.marks[p.symbol] ?? p.mark) == null ? h("span.muted", "no mark") : fmt.price(V.marks[p.symbol] ?? p.mark)),
           h("td.r.mono", { class: `r mono ${p.unrealized_pnl_usdc < 0 ? "neg" : ""}` }, fmt.usd(p.unrealized_pnl_usdc)),
         ))),
       ) : h("p.muted", "No open positions. Orders need a position to act on; a drawdown guard watches the whole account."),
       t.stops.length ? tw("table.grid.mt",
         h("thead", h("tr", h("th", "Native stop"), h("th", "Market"), h("th.r", "Trigger"), h("th", "Kind"))),
-        h("tbody", t.stops.map((s) => h("tr", h("td.mono", `#${s.conditional_id}`), h("td", s.symbol), h("td.r.mono", fmt.price(s.trigger_price)), h("td", s.kind)))),
+        h("tbody", t.stops.map((s) => h("tr", h("td.mono", `#${s.conditional_id}`), h("td", s.symbol), h("td.r.mono", fmt.price(s.trigger_price)), h("td", STOP_KIND[s.kind] || s.kind)))),
       ) : h("p.muted.mt", "No native stops on this account."),
     );
   }
@@ -335,17 +345,37 @@ function traderView(traderAddr, sessionId) {
       h("span.mono.small.muted", fmt.time(e.t)), h(`span.tag.t-${e.kind}`, e.kind), h("span", e.text), e.slot ? h("span.mono.small.muted", ` slot ${e.slot}`) : null)));
   }
 
+  const calc = { volume: "10000", symbol: null, out: h("p.small") };
   async function renderFees() {
     try {
       const f = await api.fees();
+      const st = f.status;
+      const syms = [...new Set([...(V.trader?.positions || []).map((p) => p.symbol), "SOL", "BTC", "ETH"])];
+      calc.symbol ||= syms[0];
+      const vol = h("input", { type: "number", min: 1, step: "any", inputmode: "decimal", value: calc.volume, "aria-label": "Volume in USDC", oninput: () => { calc.volume = vol.value; } });
+      const sym = h("select", { "aria-label": "Market", onchange: () => { calc.symbol = sym.value; } }, syms.map((x) => h("option", { value: x, selected: x === calc.symbol }, x)));
       els.fees.replaceChildren(
         h("dl.facts.one",
-          h("div", h("dt", "Builder"), h("dd", addr(f.builder))),
+          h("div", h("dt", "Builder"), h("dd", addr(f.builder), st ? h("span.small.muted", st.registered ? ` registered, ${st.fee_bps ?? "?"} bps` : " not registered") : null)),
+          st ? h("div", h("dt", "Can collect fees"), h("dd", st.can_deposit === true ? h("span.ok", "yes") : st.can_deposit === false ? h("span.bad", "not yet: Phoenix hasn't onboarded its trader account") : h("span.muted", "unknown"))) : null,
           h("div", h("dt", "Simulated builder fees"), h("dd.mono", `${fmt.usd6(f.simulated_builder_fees_usdc)} USDC`)),
           h("div", h("dt", "Simulated fills"), h("dd.mono", fmt.num(f.fills))),
         ),
         h("p.small.muted", "5 bps of proceeds after Phoenix's fee, paid through Flight. These are fees the simulated fills would pay; nothing has been earned.",
-          f.onboarded ? null : " The builder is registered but Phoenix hasn't onboarded its trader account, so a real fill can't pay it yet."),
+          f.onboarded || st ? null : " The builder is registered but Phoenix hasn't onboarded its trader account, so a real fill can't pay it yet."),
+        h("form.calc", { onsubmit: async (ev) => {
+          ev.preventDefault();
+          const v = Number(calc.volume);
+          if (!(v > 0)) { calc.out.className = "small bad"; calc.out.textContent = "Enter a volume above zero."; return; }
+          calc.out.className = "small muted"; calc.out.textContent = "Estimating...";
+          try {
+            const e = (await api.feesFor(v, calc.symbol)).estimate;
+            if (!e) throw new Error("the server returned no estimate");
+            calc.out.className = "small";
+            calc.out.textContent = `On ${fmt.usd(e.volume_usdc ?? v)} USDC of ${calc.symbol}: Phoenix takes ${fmt.usd6(e.phoenix_fee_usdc)} USDC (${e.phoenix_taker_fee_bps} bps taker), then the builder ${fmt.usd6(e.builder_fee_usdc)} USDC (${e.builder_fee_bps} bps of what's left).`;
+          } catch (err) { calc.out.className = "small bad"; calc.out.textContent = `Couldn't estimate: ${err.message}`; }
+        } }, h("span.small", "What would a close pay?"), h("div.row", vol, h("span.small", "USDC of"), sym, h("button.plate.plate-sm", { type: "submit" }, "Estimate"))),
+        calc.out,
       );
     } catch (e) {
       els.fees.replaceChildren(errorBox(`Couldn't read fees: ${e.message}`, renderFees));
@@ -510,6 +540,7 @@ function traderView(traderAddr, sessionId) {
 }
 
 // ---------- order ticket ----------
+const STOP_KIND = { stop_loss: "stop loss", take_profit: "take profit", trigger_below: "trigger below (no position)", trigger_above: "trigger above (no position)" };
 const KIND_LABEL = { trailing: "Trailing stop", cross: "Cross-market", bracket: "Bracket", time_exit: "Time exit", drawdown_guard: "Drawdown guard" };
 const TICK = 0.01;
 
@@ -576,7 +607,7 @@ function ticket(V, { onArmed, isReplay }) {
     let f = [];
     switch (V.kind) {
       case "trailing":
-        f = [num("trail_bps", "Trail (bps)", 80, { min: 1, max: 9999, step: 1 }),
+        f = [num("trail_bps", "Trail (bps)", 80, { min: 1, max: 5000, step: 1 }),
           h("details.more", h("summary", "Rate limits"),
             num("min_step_ticks", "Min step (ticks)", 5, { min: 1, step: 1 }),
             num("min_interval_slots", "Min interval (slots)", 25, { min: 0, step: 1 }),
@@ -593,7 +624,7 @@ function ticket(V, { onArmed, isReplay }) {
         break;
       }
       case "bracket":
-        f = [num("trail_bps", "Trail (bps)", 80, { min: 1, max: 9999, step: 1 }),
+        f = [num("trail_bps", "Trail (bps)", 80, { min: 1, max: 5000, step: 1 }),
           num("take_profit_price", "Take profit at", m ? nice(m * (long ? 1.03 : 0.97)) : "", { min: 0 })];
         break;
       case "time_exit": {
@@ -623,7 +654,7 @@ function ticket(V, { onArmed, isReplay }) {
       case "trailing": {
         const p = { trail_bps: Math.round(n("trail_bps")) };
         for (const k of ["min_step_ticks", "min_interval_slots", "backstop_slots"]) if (v(k) !== "") p[k] = Math.round(n(k));
-        if (!(p.trail_bps >= 1 && p.trail_bps <= 9999)) return { error: "Trail must be 1 to 9,999 bps." };
+        if (!(p.trail_bps >= 1 && p.trail_bps <= 5000)) return { error: "Trail must be 1 to 5,000 bps." };
         return { symbol: s, params: p };
       }
       case "cross": {
@@ -636,7 +667,7 @@ function ticket(V, { onArmed, isReplay }) {
       }
       case "bracket": {
         const p = { trail_bps: Math.round(n("trail_bps")), take_profit_price: n("take_profit_price") };
-        if (!(p.trail_bps >= 1 && p.trail_bps <= 9999)) return { error: "Trail must be 1 to 9,999 bps." };
+        if (!(p.trail_bps >= 1 && p.trail_bps <= 5000)) return { error: "Trail must be 1 to 5,000 bps." };
         if (!(p.take_profit_price > 0)) return { error: "Set a take-profit price." };
         const m = mark(s);
         if (m && (isLong() ? p.take_profit_price <= m : p.take_profit_price >= m)) return { error: `Take profit must be ${isLong() ? "above" : "below"} the mark (${fmt.price(m)}) for a ${pos().side}.` };
@@ -665,7 +696,7 @@ function ticket(V, { onArmed, isReplay }) {
     switch (V.kind) {
       case "trailing": {
         const bps = n("trail_bps");
-        const stop = m != null && bps > 0 && bps < 10000 ? trailStop(m, bps, long) : null;
+        const stop = m != null && bps >= 1 && bps <= 5000 ? trailStop(m, bps, long) : null;
         return `A native stop follows ${fmt.pct(bps)} ${long ? "below the highest" : "above the lowest"} mark and never loosens. ${now}${stop != null ? `, so it would start at ${fmt.price(stop)}` : ""}. If the keeper leaves anything, a reduce-only close takes the rest ${v("backstop_slots") || 20} slots after the cross.`;
       }
       case "cross": {
@@ -677,7 +708,7 @@ function ticket(V, { onArmed, isReplay }) {
       }
       case "bracket": {
         const bps = n("trail_bps");
-        const stop = m != null && bps > 0 && bps < 10000 ? trailStop(m, bps, long) : null;
+        const stop = m != null && bps >= 1 && bps <= 5000 ? trailStop(m, bps, long) : null;
         return `Trailing stop ${fmt.pct(bps)} behind the best mark${stop != null ? ` (starts at ${fmt.price(stop)})` : ""}, and take profit at ${fmt.price(n("take_profit_price"))}. Whichever comes first closes the ${side}; the other is cancelled. ${now}.`;
       }
       case "time_exit": {
@@ -772,8 +803,8 @@ function reviewPanel(r, which, trader, { onRebuild, onClose, onSent }) {
 }
 
 // ---------- boot ----------
+loadHealth();
 W.onWallets((list) => { S.walletList = list; renderWallet(); if (!location.hash || location.hash === "#/") route(); });
 window.addEventListener("hashchange", route);
-loadHealth();
 renderWallet();
 route();

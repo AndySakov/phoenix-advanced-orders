@@ -279,3 +279,6 @@ summary { cursor: pointer; }
 .tag-native { font: 600 11px var(--sans); fill: var(--blue); }
 .stubflag { display: inline-block; margin-left: 10px; padding: 1px 7px; vertical-align: middle; border-radius: 3px; background: var(--yellow); color: var(--ink); font: 700 0.75rem/1.3 var(--sans); letter-spacing: 0; }
 .stubnote { font-weight: 600; }
+.calc { display: grid; gap: 6px; margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--rule-soft); }
+.calc input { width: 7.5rem; }
+.calc select { width: auto; }
