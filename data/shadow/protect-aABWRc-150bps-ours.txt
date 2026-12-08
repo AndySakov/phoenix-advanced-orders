@@ -1,0 +1,40 @@
+builder: ours FcweyJuwZBfkPfvvwu7gGi2LzvebgJZKvCAKnDEWaUA8 (registered, 5 bps)
+  its trader account isn't onboarded (no CAN_DEPOSIT): Flight-wrapped fills that pay the builder fail with Trader(CapabilityDenied)
+trader aABWRcogguMZm6HQWbhstYDbTehVj3iWtf58M9W2zrB at slot 479074543: positions {"ANT": -102, "BTC": -68, "SOL": -638, "ZEC": 35}
+  position authority 4Z4KHt6yEdXwzW3Dv3w4Z9k2HYtYnYVVeoE3VtZKAJMe
+auto_protect at 150 bps: [Arm { symbol: "ANT", side: Short }, Arm { symbol: "BTC", side: Short }, Arm { symbol: "SOL", side: Short }, Arm { symbol: "ZEC", side: Long }]
+the same read again: []
+fee payer 88ouqzB3LZH5i7w7Gb9azqKh8dF5GVr31jLCe9mx9iUk (position authority holds 0 lamports)
+live mark 116.89 at slot 479074552
+
+== ANT Short: mark 116.89, live stops []: Armed { slot: 479074543, mark: 11689, stop: 11865 }
+  stop at 11865 ticks (118.65), IOC at 121.03
+  real position authority, flight: 914 bytes, slot 479074555, units Some(44587), err none
+  Program log: Phoenix Flight: Proxy
+  Program log: Phoenix Eternal: Place Position Conditional Order
+  Program log: Phoenix Eternal: PlacePositionConditionalOrder
+  live native stops after: [(5, 11865)]
+live mark 46518 at slot 479074561
+
+== BTC Short: mark 46518, live stops [(2, 48800)]: Armed { slot: 479074543, mark: 46518, stop: 47216 }
+  stop at 47216 ticks (47216), IOC at 48161
+  real position authority, flight: 935 bytes, slot 479074564, units Some(51774), err none
+  Program log: Phoenix Eternal: CancelConditionalOrder
+  Program log: Phoenix Flight: Proxy
+  Program log: Phoenix Eternal: Place Position Conditional Order
+  Program log: Phoenix Eternal: PlacePositionConditionalOrder
+  live native stops after: [(2, 47216)]
+live mark 59.18 at slot 479074571
+
+== SOL Short: mark 59.18, live stops [(1, 6300)]: Armed { slot: 479074543, mark: 5918, stop: 6007 }
+  stop at 6007 ticks (60.07), IOC at 61.28
+  real position authority, flight: 935 bytes, slot 479074574, units Some(52090), err none
+  Program log: Phoenix Eternal: CancelConditionalOrder
+  Program log: Phoenix Flight: Proxy
+  Program log: Phoenix Eternal: Place Position Conditional Order
+  Program log: Phoenix Eternal: PlacePositionConditionalOrder
+  live native stops after: [(1, 6007)]
+live mark 734.35 at slot 479074579
+
+== ZEC Long: mark 734.35, live stops [(3, 72400), (4, 72400)]: KeptLive { slot: 479074543, mark: 73435, stop: 72400 }
+  the trader's own stop is at least as tight: the trail starts from it, nothing to send
