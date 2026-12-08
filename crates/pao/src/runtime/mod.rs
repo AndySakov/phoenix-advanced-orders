@@ -13,6 +13,7 @@
 
 mod chain;
 mod guard;
+mod health;
 mod machine;
 mod orders;
 mod protect;
@@ -28,6 +29,7 @@ use solana_pubkey::Pubkey;
 use tokio::sync::{broadcast, mpsc, oneshot};
 
 pub use chain::{ChainShadow, LiveMarks};
+pub use health::{HEALTH_EVERY_MS, HealthRead};
 
 use crate::mark::MarkTick;
 use crate::trailing::PositionSide;
@@ -261,23 +263,41 @@ pub struct Subscription {
     rx: broadcast::Receiver<Published>,
     filter: Filter,
     ended: bool,
+    views: Views,
+    resync: std::collections::VecDeque<Event>,
 }
 
 impl Subscription {
-    /// The next matching event; `None` once the runtime is gone. A subscriber that falls
-    /// behind skips what it missed.
+    /// The next matching event; `None` once the runtime is gone. A trader subscriber that
+    /// falls behind gets an `order` event with the current state of each of the trader's
+    /// orders, then carries on; a demo session's skips what it missed.
     /// A demo session's subscription ends after its `end` step.
     pub async fn recv(&mut self) -> Option<Event> {
         if self.ended {
             return None;
         }
         loop {
+            if let Some(e) = self.resync.pop_front() {
+                return Some(e);
+            }
             match self.rx.recv().await {
                 Ok(p) if self.filter.matches(&p) => {
                     self.ended = p.session.is_some() && is_demo_end(&p.event);
                     return Some(p.event);
                 }
-                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Ok(_) => continue,
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    if let Filter::Trader(t) = &self.filter {
+                        let views = self.views.lock().expect("views lock");
+                        let mut orders: Vec<&OrderView> =
+                            views.values().filter(|o| &o.trader == t).collect();
+                        orders.sort_by_key(|o| o.created_ms);
+                        self.resync = orders
+                            .into_iter()
+                            .map(|o| Event::Order { order: o.clone() })
+                            .collect();
+                    }
+                }
                 Err(broadcast::error::RecvError::Closed) => return None,
             }
         }
@@ -307,9 +327,10 @@ pub struct TraderInfo {
     pub subaccount_index: u8,
     pub positions: BTreeMap<String, i64>,
     pub stops: BTreeMap<String, Vec<(u8, u64)>>,
-    /// Phoenix's `virtual_quote_lot_position` by symbol: the entry cost the drawdown guard
-    /// measures PnL from. Empty if the source doesn't carry it.
-    pub entries: BTreeMap<String, i64>,
+    /// Base lots and Phoenix's `virtual_quote_lot_position` by symbol, both from the same
+    /// account read: the entry cost the drawdown guard measures PnL from. `positions` moves
+    /// with simulated fills; this doesn't. Empty if the source doesn't carry it.
+    pub entries: BTreeMap<String, (i64, i64)>,
 }
 
 /// A transaction an order needs.
@@ -386,6 +407,16 @@ pub struct FillLots {
 pub trait Shadow {
     async fn trader(&self, trader: Pubkey) -> anyhow::Result<TraderInfo>;
     async fn simulate(&self, who: &TraderInfo, tx: &Tx) -> SimResult;
+    /// Phoenix's margin for `trader` and its funding rate on `symbols` (Hawkeye). The world's
+    /// `seq` and `after_shadow_fill` are left for it to set.
+    async fn health(&self, _trader: Pubkey, _symbols: &[String]) -> anyhow::Result<HealthRead> {
+        anyhow::bail!("this shadow can't read margin or funding")
+    }
+    /// Phoenix's (effective collateral, maintenance margin) for `who` after `tx`, from one
+    /// simulation of `tx` with a margin view after it.
+    async fn margin_after(&self, _who: &TraderInfo, _tx: &Tx) -> Option<(i64, u64)> {
+        None
+    }
 }
 
 /// Mark subscriptions.
@@ -533,6 +564,8 @@ impl Runtime {
             rx: self.events.subscribe(),
             filter,
             ended: false,
+            views: self.views.clone(),
+            resync: Default::default(),
         }
     }
 

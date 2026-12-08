@@ -14,8 +14,8 @@ use tokio::sync::{broadcast, mpsc};
 
 use super::machine::{self, Ctx, Intent, Machine};
 use super::{
-    Cmd, DEMO_LEAD_MS, DemoConfig, Event, Fill, MarkSource, NewOrder, OrderSpec, OrderState,
-    OrderView, Published, Shadow, SimResult, TraderInfo, Tx, Views,
+    Cmd, DEMO_LEAD_MS, DemoConfig, Event, Fill, HEALTH_EVERY_MS, HealthRead, MarkSource, NewOrder,
+    OrderSpec, OrderState, OrderView, Published, Shadow, SimResult, TraderInfo, Tx, Views,
 };
 use crate::mark::MarkTick;
 use crate::trailing::PositionSide;
@@ -69,6 +69,10 @@ pub(crate) struct World<S> {
     in_flight: BTreeSet<(Pubkey, String)>,
     next_id: u64,
     id_prefix: String,
+    /// Phoenix's margin and funding by trader, for kinds that act on them, with when it was
+    /// last read (Unix ms).
+    health: BTreeMap<Pubkey, (u64, HealthRead)>,
+    health_seq: u64,
     backstop_tries: Option<u32>,
     /// The last mark's arrival time (Unix milliseconds).
     now_ms: u64,
@@ -95,6 +99,8 @@ impl<S: Shadow> World<S> {
             in_flight: BTreeSet::new(),
             next_id: 1,
             id_prefix: id_prefix.to_string(),
+            health: BTreeMap::new(),
+            health_seq: 0,
             backstop_tries: None,
             now_ms: 0,
             sims: (0, 0),
@@ -325,6 +331,7 @@ impl<S: Shadow> World<S> {
                 ts,
             },
         );
+        self.refresh_health(ts).await;
         for i in 0..self.orders.len() {
             if self.orders[i].view.state.is_terminal() {
                 continue;
@@ -335,6 +342,7 @@ impl<S: Shadow> World<S> {
                     metadata: self.metadata,
                     marks: &self.marks,
                     positions: &self.traders[&e.trader].positions,
+                    health: self.health.get(&e.trader).map(|(_, h)| h),
                     now_ms: self.now_ms,
                 };
                 e.machine.on_mark(&ctx, tick, mark)
@@ -389,6 +397,9 @@ impl<S: Shadow> World<S> {
                     if close {
                         self.in_flight.remove(&key);
                     }
+                    if sim.fill.is_some_and(|f| f.base_lots > 0) && self.needs_health(&trader) {
+                        self.margin_after_fill(&info, &tx).await;
+                    }
                     self.apply_fill(&trader, &tx, &sim);
                     let event = self.sim_event(order_id, &tx, &sim);
                     self.out.send(Some(&trader), event);
@@ -398,6 +409,7 @@ impl<S: Shadow> World<S> {
                             metadata: self.metadata,
                             marks: &self.marks,
                             positions: &self.traders[&trader].positions,
+                            health: self.health.get(&trader).map(|(_, h)| h),
                             now_ms: self.now_ms,
                         };
                         e.machine.on_sim(&ctx, &tx, &sim)
@@ -420,6 +432,85 @@ impl<S: Shadow> World<S> {
                 },
             );
         }
+    }
+
+    fn needs_health(&self, trader: &Pubkey) -> bool {
+        self.orders.iter().any(|e| {
+            &e.trader == trader
+                && !e.view.state.is_terminal()
+                && matches!(
+                    e.view.spec,
+                    OrderSpec::LiquidationBuffer { .. } | OrderSpec::FundingGuard { .. }
+                )
+        })
+    }
+
+    /// Reads Phoenix's margin and funding for each trader whose orders need them, at most
+    /// every [`HEALTH_EVERY_MS`]. After a simulated fill the margin stays the one Phoenix
+    /// computed after it: the chain never sees the fill.
+    async fn refresh_health(&mut self, now: u64) {
+        let traders: BTreeSet<Pubkey> = self.orders.iter().map(|e| e.trader).collect();
+        for trader in traders {
+            if !self.needs_health(&trader)
+                || self
+                    .health
+                    .get(&trader)
+                    .is_some_and(|(at, _)| now.saturating_sub(*at) < HEALTH_EVERY_MS)
+            {
+                continue;
+            }
+            let symbols: Vec<String> = self
+                .orders
+                .iter()
+                .filter(|e| e.trader == trader && !e.view.state.is_terminal())
+                .map(|e| e.view.symbol.clone())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            let read = self.shadow.health(trader, &symbols).await;
+            let prev = self.health.get(&trader).map(|(_, h)| h.clone());
+            let Ok(mut h) = read else {
+                // Keep the last read; try again after the interval.
+                if let Some(p) = prev {
+                    self.health.insert(trader, (now, p));
+                }
+                continue;
+            };
+            if let Some(p) = prev.filter(|p| p.after_shadow_fill) {
+                h.effective_collateral = p.effective_collateral;
+                h.maintenance_margin = p.maintenance_margin;
+                h.after_shadow_fill = true;
+                h.slot = h.slot.max(p.slot);
+            }
+            self.health_seq += 1;
+            h.seq = self.health_seq;
+            h.at_ms = now;
+            self.health.insert(trader, (now, h));
+        }
+    }
+
+    async fn margin_after_fill(&mut self, info: &TraderInfo, tx: &Tx) {
+        let Some((effective_collateral, maintenance_margin)) =
+            self.shadow.margin_after(info, tx).await
+        else {
+            return;
+        };
+        self.health_seq += 1;
+        let seq = self.health_seq;
+        let (at, h) = self
+            .health
+            .entry(info.trader)
+            .or_insert_with(|| (0, HealthRead::default()));
+        *h = HealthRead {
+            seq,
+            slot: h.slot + 1,
+            at_ms: h.at_ms,
+            effective_collateral,
+            maintenance_margin,
+            funding_micro_bps: std::mem::take(&mut h.funding_micro_bps),
+            after_shadow_fill: true,
+        };
+        let _ = at;
     }
 
     fn apply_fill(&mut self, trader: &Pubkey, tx: &Tx, sim: &SimResult) {

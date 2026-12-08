@@ -220,6 +220,50 @@ fn events_serialize_to_the_contract_shapes() {
     );
 }
 
+/// A trader stream that falls behind gets the current state of the trader's orders again
+/// before the events it can still read, so a missed `order` change can't stay on screen.
+#[tokio::test]
+async fn a_trader_stream_that_falls_behind_gets_its_orders_state_again() {
+    let (tx, rx) = broadcast::channel(2);
+    let order: OrderView = serde_json::from_str(&format!(
+        r#"{{"order_id":"ord-1","trader":"{DEMO_TRADER}","symbol":"SOL","kind":"trailing","params":{{"trail_bps":20}},"state":"fired","detail":"stop crossed","created_ms":5}}"#
+    ))
+    .unwrap();
+    let other: OrderView = serde_json::from_str(
+        r#"{"order_id":"ord-2","trader":"someone-else","symbol":"SOL","kind":"trailing","params":{"trail_bps":20},"state":"armed","detail":"","created_ms":6}"#,
+    )
+    .unwrap();
+    let views: Views = Arc::new(Mutex::new(BTreeMap::from([
+        ("ord-1".to_string(), order.clone()),
+        ("ord-2".to_string(), other),
+    ])));
+    let mut sub = Subscription {
+        rx,
+        filter: Filter::Trader(DEMO_TRADER.into()),
+        ended: false,
+        views,
+        resync: Default::default(),
+    };
+    for slot in 1..=4 {
+        tx.send(Published {
+            trader: None,
+            session: None,
+            event: Event::Mark {
+                symbol: "SOL".into(),
+                price: 59.0,
+                slot,
+                ts: 0,
+            },
+        })
+        .unwrap();
+    }
+    assert_eq!(sub.recv().await, Some(Event::Order { order }));
+    let Some(Event::Mark { slot, .. }) = sub.recv().await else {
+        panic!("expected a mark");
+    };
+    assert_eq!(slot, 3);
+}
+
 #[test]
 fn filters_split_live_traders_from_demo_sessions() {
     let mark = |trader: Option<&str>, session: Option<&str>| Published {
@@ -583,7 +627,11 @@ async fn a_scale_out_whose_legs_are_refused_takes_profit_with_iocs() {
 
 async fn run_protect_world(spec: OrderSpec, entries: &[(&str, i64)]) -> (Vec<String>, Vec<Tx>) {
     let mut fake = Fake::new(true);
-    fake.info.get_mut().entries = entries.iter().map(|(s, v)| (s.to_string(), *v)).collect();
+    let read = fake.info.get_mut();
+    read.entries = entries
+        .iter()
+        .map(|(s, v)| (s.to_string(), (read.positions[*s], *v)))
+        .collect();
     let (tx, mut rx) = broadcast::channel(1 << 16);
     let shadow = Rc::new(fake);
     let mut world = World::new(
@@ -967,7 +1015,7 @@ async fn a_time_exit_with_a_fractional_percent_is_refused_when_armed() {
 /// 482 * (6,178 - 6,200) * 100 = -1,060,400 quote lots.
 async fn run_guard_world(fills: bool) -> (Vec<String>, Vec<Tx>) {
     let mut fake = Fake::new(fills);
-    fake.info.get_mut().entries = BTreeMap::from([("SOL".to_string(), -298_840_000)]);
+    fake.info.get_mut().entries = BTreeMap::from([("SOL".to_string(), (482, -298_840_000))]);
     let (tx, mut rx) = broadcast::channel(1 << 16);
     let shadow = Rc::new(fake);
     let mut world = World::new(
@@ -1147,6 +1195,75 @@ async fn lots_closed_in_simulation_stay_closed_after_a_re_read() {
         world.add(trailing("SOL"), 0).await.unwrap_err(),
         format!("{DEMO_TRADER} has no SOL position")
     );
+}
+
+/// A cross closes half of the demo trader's 482-lot SOL long (entry 62.00) on the first BTC
+/// mark, and a guard at 1 USDC is armed after that. The 241 lots left keep the 62.00 entry,
+/// so the guard would only trip at or under 61.58, below anything on the tape (61.69 at
+/// the lowest). Sized against the whole position's entry cost, they'd show a loss of about
+/// half the notional and trip at once.
+#[tokio::test]
+async fn a_guard_armed_after_a_partial_close_prices_the_rest_at_its_entry() {
+    let mut fake = Fake::new(true);
+    fake.info.get_mut().entries = BTreeMap::from([("SOL".to_string(), (482, -298_840_000))]);
+    let (tx, mut rx) = broadcast::channel(1 << 16);
+    let shadow = Rc::new(fake);
+    let mut world = World::new(
+        shadow.clone(),
+        metadata(),
+        Publisher {
+            tx,
+            session: None,
+            views: None,
+        },
+        "g",
+    );
+    let order = |spec| NewOrder {
+        trader: DEMO_TRADER.into(),
+        symbol: "SOL".into(),
+        spec,
+    };
+    world
+        .add(
+            order(OrderSpec::Cross {
+                ref_symbol: "BTC".into(),
+                direction: Direction::Below,
+                level: 1_000_000.0,
+                action: CrossAction::Close { close_pct: 50.0 },
+            }),
+            0,
+        )
+        .await
+        .unwrap();
+    let mut ticks = tape().into_iter();
+    for (arrived, tick) in ticks.by_ref() {
+        world.on_tick(&tick, arrived).await;
+        if !shadow.sims.borrow().is_empty() {
+            break;
+        }
+    }
+    world
+        .add(order(OrderSpec::DrawdownGuard { max_loss_usdc: 1.0 }), 0)
+        .await
+        .unwrap();
+    for (arrived, tick) in ticks {
+        world.on_tick(&tick, arrived).await;
+    }
+    let mut out = Vec::new();
+    while let Ok(p) = rx.try_recv() {
+        out.push(p);
+    }
+    let guard: Vec<String> = render(&out)
+        .into_iter()
+        .filter(|l| l.starts_with("g2 ") && !l.contains("of the limit used"))
+        .collect();
+    assert_eq!(
+        guard,
+        [
+            "g2 order Armed: watching 1 position(s) on this trader; closes all of them reduce-only when unrealized loss reaches 1 USDC"
+        ]
+    );
+    assert_eq!(shadow.sims.borrow().len(), 1);
 }
 
 /// A trader account that changes between reads, as a real one does when its owner trades.
