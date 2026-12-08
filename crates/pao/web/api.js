@@ -1,8 +1,21 @@
-// API client for `pao app`. Same origin by default; `?api=<base>` points it at another server
+// API client for `pao app` (Ratchet's server). Same origin by default; `?api=<base>` points it at another server
 // (for the gh-pages build); `?mock=1` swaps in the contract mock for UI work without a server.
 const params = new URLSearchParams(location.search);
 export const MOCK = params.get("mock") === "1";
-export const BASE = (params.get("api") || "").replace(/\/+$/, "");
+// Only this page's own origin, a server on this machine, or Ratchet's own hosts: a link must not be able to point the
+// page at someone else's server and have it present that server's transaction for signing.
+function apiBase(raw) {
+  if (!raw) return "";
+  let u;
+  try { u = new URL(raw, location.href); } catch { return null; }
+  if (u.origin === location.origin) return "";
+  const local = (u.protocol === "http:" || u.protocol === "https:") && ["127.0.0.1", "localhost", "[::1]"].includes(u.hostname);
+  const ours = u.protocol === "https:" && (u.hostname === "ratchet.teminife.com" || u.hostname.endsWith(".ratchet.teminife.com"));
+  return local || ours ? u.origin : null;
+}
+const asked = apiBase(params.get("api"));
+export const API_REFUSED = asked === null ? params.get("api") : null;
+export const BASE = asked || "";
 
 let mock = null;
 async function mockServer() {

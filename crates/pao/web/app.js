@@ -1,4 +1,5 @@
-import { api, stream, MOCK, BASE } from "./api.js";
+import { api, stream, MOCK, BASE, API_REFUSED } from "./api.js";
+import { check as checkTx } from "./txcheck.js";
 import * as W from "./wallet.js";
 import { chart } from "./chart.js";
 
@@ -60,10 +61,13 @@ async function loadHealth() {
   try {
     S.health = await api.health();
     const hb = S.health;
+    const stubs = hb.stubs || [];
     $("#health").replaceChildren(
+      API_REFUSED ? h("span.bad", `Ignored ?api=${API_REFUSED}: this page only talks to its own server, one on this machine, or Ratchet's hosts. `) : null,
       h("span", `Server ${MOCK ? "(mock)" : BASE || location.host}: ${hb.mode} mode. `),
       h("span", "App key "), addr(hb.app_key), h("span", ". Builder "), addr(hb.builder),
       h("span", hb.builder_onboarded ? ", onboarded." : ", registered at 5 bps but not onboarded by Phoenix yet, so it can't collect fees."),
+      stubs.length ? h("span.stubnote", ` Placeholder data from: ${stubs.join(", ")}.`) : null,
     );
   } catch (e) {
     S.health = null;
@@ -187,7 +191,7 @@ function startView() {
       h("thead", h("tr", h("th", "Trader"), h("th", "Market"), h("th", "Side"), h("th.r", "Size"), h("th", "Native stop"), h("th", ""))),
       h("tbody", list.map((s) => h("tr",
         h("td", addr(s.trader)), h("td", s.symbol), h("td", h(`span.side.${s.side}`, s.side)), h("td.r.mono", fmt.num(s.size)),
-        h("td", s.has_stop ? "yes" : h("span.muted", "none")),
+        h("td", s.has_stop ? "yes" : h("span.muted", "none"), s.stub ? h("span.stubflag", "placeholder") : null),
         h("td.r", h("a.plate.plate-sm.plate-line", { href: `#/trader/${encodeURIComponent(s.trader)}` }, "Watch")),
       ))),
     ));
@@ -198,8 +202,11 @@ async function startDemo(ev) {
   const b = ev.currentTarget;
   b.disabled = true;
   try {
-    const r = await api.demo({});
-    location.hash = `#/demo/${encodeURIComponent(r.session_id)}${r.trader ? `?trader=${encodeURIComponent(r.trader)}` : ""}`;
+    let trader = null;
+    try { trader = (await api.samples("SOL"))[0]?.trader || null; } catch { /* the server picks one */ }
+    const r = await api.demo(trader ? { trader } : {});
+    const shown = r.trader || trader;
+    location.hash = `#/demo/${encodeURIComponent(r.session_id)}${shown ? `?trader=${encodeURIComponent(shown)}` : ""}`;
   } catch (e) {
     b.disabled = false;
     toast(`Couldn't start the replay: ${e.message}`);
@@ -251,7 +258,7 @@ function traderView(traderAddr, sessionId) {
     else action = h("span.muted.small", "Read-only. Connect the owner wallet to delegate or revoke.");
     els.head.replaceChildren(
       h("div.ident",
-        h("h1", sessionId ? "Replay on the recorded tape" : "Trader ", sessionId ? null : addr(t.trader, t.trader)),
+        h("h1", sessionId ? "Replay on the recorded tape" : "Trader ", sessionId ? null : addr(t.trader, t.trader), t.stub ? h("span.stubflag", "placeholder data") : null),
         h("dl.facts",
           h("div", h("dt", "Owner"), h("dd", addr(t.owner))),
           h("div", h("dt", "Subaccount"), h("dd.mono", `${t.subaccount} (pda ${t.pda_index})`)),
@@ -378,7 +385,7 @@ function traderView(traderAddr, sessionId) {
     let r;
     try { r = await (which === "delegate" ? api.delegate(owner, V.trader.trader) : api.revoke(owner, V.trader.trader)); }
     catch (e) { els.review.replaceChildren(h("section.panel.review", h("h2", "Review"), errorBox(`Couldn't build it: ${e.message}`, () => doReview(which)))); return; }
-    els.review.replaceChildren(reviewPanel(r, which, {
+    els.review.replaceChildren(reviewPanel(r, which, V.trader.trader, {
       onRebuild: () => doReview(which),
       onClose: () => els.review.replaceChildren(),
       onSent: (sig) => watchDelegation(sig, which === "delegate"),
@@ -688,10 +695,17 @@ function ticket(V, { onArmed, isReplay }) {
 }
 
 // ---------- review panel for delegate / revoke ----------
-function reviewPanel(r, which, { onRebuild, onClose, onSent }) {
+function checkLine(c) {
+  return h("div", h(c.ok ? "span.ok" : "span.bad", c.ok ? "pass " : "fail "), h("strong", c.name), c.detail ? h("span.muted", ` ${c.detail}`) : null);
+}
+function reviewPanel(r, which, trader, { onRebuild, onClose, onSent }) {
   const sim = r.simulation || {};
   const failed = (r.checks || []).filter((c) => !c.ok);
-  const canSign = r.signable && r.tx_base64 && !failed.length && sim.ok && S.session;
+  const mine = r.tx_base64 && S.session
+    ? checkTx(r.tx_base64, { payer: S.session.account.address, trader, appKey: S.health && S.health.app_key, which })
+    : [];
+  const mineFailed = mine.filter((c) => !c.ok);
+  const canSign = !!(r.signable && r.tx_base64 && !failed.length && !mineFailed.length && sim.ok && S.session);
   const note = h("p.small.muted", "Your wallet shows the transaction again before you approve. It may add a priority fee (ComputeBudget) or, in Phantom, Lighthouse guard instructions; anything else is not part of this review. A blockhash lasts about a minute: if the wallet says it expired, rebuild.");
   const status = h("div");
   const sign = h("button.plate.plate-red", { type: "button", hidden: !canSign, onclick: async () => {
@@ -711,11 +725,13 @@ function reviewPanel(r, which, { onRebuild, onClose, onSent }) {
       h("button.plate.plate-sm.plate-line", { type: "button", onclick: onClose }, "Close")),
     h("table.kv",
       h("tr", h("th", "Instructions"), h("td", (r.instructions || []).map((i) => h("div", h("strong", i.program), ` ${i.name}`)))),
-      h("tr", h("th", "Checks"), h("td", (r.checks || []).map((c) => h("div", h(c.ok ? "span.ok" : "span.bad", c.ok ? "pass " : "fail "), h("strong", c.name), c.detail ? h("span.muted", ` ${c.detail}`) : null)))),
+      h("tr", h("th", "Server checks"), h("td", (r.checks || []).map(checkLine))),
+      h("tr", h("th", "This page decoded the bytes"), h("td", mine.length ? mine.map(checkLine) : h("span.muted", r.tx_base64 ? "connect the owner wallet to check" : "no transaction to decode"))),
       h("tr", h("th", "Leaves your wallet"), h("td.mono", fmt.lamports(r.lamports_out))),
       h("tr", h("th", "Simulation"), h("td", sim.ok ? h("span.ok", "succeeded") : h("span.bad", `failed: ${sim.error || "unknown"}`), sim.units != null ? h("span.muted", ` ${fmt.num(sim.units)} compute units`) : null)),
     ),
     h("details", h("summary.small.muted", "Simulation logs"), h("pre", (sim.logs || []).join("\n"))),
+    r.stub ? h("p.bad", "Placeholder review from a stub: there is nothing real to sign.") : null,
     canSign ? null : h("p.bad", !S.session ? "Connect the owner wallet to sign." : "Signing is not offered: a check or the simulation failed."),
     h("div.row", sign, h("button.plate.plate-line", { type: "button", onclick: onRebuild }, "Rebuild with a fresh blockhash")),
     canSign ? note : null,

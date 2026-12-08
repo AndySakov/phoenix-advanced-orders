@@ -1,5 +1,7 @@
 # app-ui progress
 
+User-facing name: Ratchet, "Advanced orders for Phoenix" (code stays pao). Wordmark and favicon are a red plate with a white staircase.
+
 Static UI in `crates/pao/web/` (index.html, app.css, app.js, api.js, wallet.js, chart.js, mock.js, fonts). No build step; ES modules.
 
 - API base: same origin, or `?api=<base>` for a gh-pages build. `?mock=1` runs a contract mock in the browser (all data invented, labeled on screen); `&empty=1` makes the mock wallet have no trader.
@@ -9,3 +11,11 @@ Static UI in `crates/pao/web/` (index.html, app.css, app.js, api.js, wallet.js, 
 ## Needs from app-server
 - Serve the whole `crates/pao/web/` directory at `/` (not only index.html): app.js, api.js, wallet.js, chart.js, mock.js, app.css, fonts/*.woff2.
 - `POST /api/demo` returning `trader` next to `session_id` lets the replay show the sample trader's account; without it the replay view shows only the stream.
+
+## Safety
+- `?api=` accepts only the page's own origin, loopback (127.0.0.1, localhost, [::1]) or https `*.ratchet.teminife.com`; anything else is ignored and the footer says so.
+- Before offering Sign, the page decodes `tx_base64` itself (`txcheck.js`) and requires: no lookup tables, the connected wallet is the only signer and pays, only Phoenix and ComputeBudget programs, every Phoenix instruction names the trader, and exactly one `delegate_trader` whose new authority (account 5) is the health `app_key` for delegate or the wallet for revoke. Tests: `node --test crates/pao/web-tests/`.
+- Stub data from the server (`stub: true`, `health.stubs`) is labeled "placeholder" in the UI.
+
+## Open
+- Where app.ratchet.teminife.com gets its API: same origin if `pao app` is hosted there, else `?api=http://127.0.0.1:8400` to a local server (allowed). The server's CORS must then allow that origin.
