@@ -70,6 +70,38 @@ async fn health_says_shadow_mode_and_lists_stubs() {
     );
     assert_eq!(body["builder_onboarded"], false);
     assert_eq!(body["stubs"], json!([]));
+    assert_eq!(body["live_traders"], json!([]));
+}
+
+fn live_app() -> Router {
+    router(
+        AppState::new(
+            APP_KEY.parse().unwrap(),
+            Access::new([127, 0, 0, 1].into(), 8400, &[PUBLIC.into()]),
+            crate::runtime::testing::spawn_runtime().0,
+        )
+        .with_live(crate::live::LiveConfig::from_vars(None, Some(TRADER), None).unwrap()),
+        std::path::Path::new("/nonexistent"),
+    )
+}
+
+#[tokio::test]
+async fn health_says_live_and_lists_the_live_traders_when_live_mode_is_on() {
+    let (status, body) = call(&live_app(), "GET", "/api/health", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["mode"], "live");
+    assert_eq!(body["live_traders"], json!([TRADER]));
+}
+
+#[tokio::test]
+async fn arming_an_order_says_whether_it_sends_for_real() {
+    let order = json!({ "trader": TRADER, "symbol": "SOL", "kind": "trailing", "params": { "trail_bps": 80 } });
+    let (status, body) = call(&live_app(), "POST", "/api/orders", Some(order.clone())).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["live"], true);
+    let (status, body) = call(&app(), "POST", "/api/orders", Some(order)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["live"], false);
 }
 
 #[tokio::test]
@@ -721,6 +753,7 @@ fn a_published_fill_is_recorded_with_its_order_s_symbol() {
         error: None,
         fill,
         stop_after: None,
+        live: Default::default(),
     };
     let fill = Fill {
         lots: 1_811,

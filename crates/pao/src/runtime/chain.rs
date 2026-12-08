@@ -1,22 +1,28 @@
 //! The runtime against mainnet: trader reads over RPC, transactions built by the executor and
-//! simulated with signature checks off, and Phoenix's live mark feed. Nothing is sent.
+//! simulated with signature checks off, and Phoenix's live mark feed. Nothing is sent, except
+//! for live traders (`RATCHET_LIVE_TRADERS`), through [`crate::live::execute`].
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use phoenix_rise::accounts::conditional_orders::ConditionalOrders;
 use phoenix_rise::api::{PhoenixMetadata, SharedExchangeCacheStore};
 use phoenix_rise::events::MarketEvent;
 use phoenix_rise::ix::prelude::get_conditional_orders_address;
 use phoenix_rise::ix::types::Side;
-use phoenix_rise::math::quantities::Ticks;
+use phoenix_rise::math::quantities::{BaseLots, QuoteLots, Ticks};
+use solana_instruction::Instruction;
 use solana_pubkey::Pubkey;
 use tokio::sync::mpsc;
 
 use super::{FillLots, HealthRead, MarkSource, Shadow, SimResult, TraderInfo, Tx};
 use crate::executor::{
-    Delegation, Executor, NativeStop, ReduceOnlyIoc, simulate_reading, unsigned_transaction,
+    Delegation, Executor, NativeStop, ReduceOnlyIoc, simulate_exact, simulate_reading,
+    unsigned_transaction,
 };
+use crate::live::{Attempt, Build, Gate, Landed, LiveConfig, LiveSim, Outcome, Ticket, Wire};
 use crate::mark::MarkTick;
+use crate::privy::Privy;
 use crate::rpc::SolanaRpc;
 use crate::trailing::PositionSide;
 
@@ -31,6 +37,13 @@ pub struct ChainShadow {
     executor: Executor<'static>,
     /// The builder's trader account (pda 0, sub 0): the only place a builder fee goes.
     builder_account: Pubkey,
+    live: Option<Live>,
+}
+
+/// Live mode's gate and signer.
+struct Live {
+    gate: tokio::sync::Mutex<Gate>,
+    privy: Arc<Privy>,
 }
 
 impl ChainShadow {
@@ -44,7 +57,198 @@ impl ChainShadow {
             metadata,
             executor: Executor::new(metadata, store, builder),
             builder_account: phoenix_rise::ix::prelude::get_trader_address(&builder, 0, 0),
+            live: None,
         }
+    }
+
+    /// Sends for real for `live`'s traders; everyone else stays in shadow mode.
+    pub fn with_live(mut self, live: Option<(LiveConfig, Arc<Privy>)>) -> Self {
+        self.live = live.map(|(config, privy)| Live {
+            gate: tokio::sync::Mutex::new(Gate::new(config)),
+            privy,
+        });
+        self
+    }
+
+    /// The instructions for `tx`, without the compute limit.
+    async fn instructions(&self, who: &TraderInfo, tx: &Tx) -> anyhow::Result<Vec<Instruction>> {
+        let d = delegation(who);
+        Ok(match tx {
+            Tx::PlaceStop {
+                symbol,
+                side,
+                trigger,
+                replace,
+            } => {
+                let stop = NativeStop::with_slippage(*side, *trigger, STOP_SLIPPAGE_BPS);
+                match replace {
+                    Some(index) => self
+                        .executor
+                        .ratchet(d, self.metadata, symbol, *index, stop)?,
+                    None => vec![
+                        self.executor
+                            .wrap(self.executor.place_stop(d, self.metadata, symbol, stop)?, d)?,
+                    ],
+                }
+            }
+            Tx::PlaceBracket {
+                symbol,
+                side,
+                stop,
+                take_profit,
+                replace,
+            } => {
+                let stop_leg = NativeStop::with_slippage(*side, *stop, STOP_SLIPPAGE_BPS);
+                let tp_leg = NativeStop::with_slippage(*side, *take_profit, STOP_SLIPPAGE_BPS);
+                match replace {
+                    Some(index) => self.executor.ratchet_bracket(
+                        d,
+                        self.metadata,
+                        symbol,
+                        *index,
+                        stop_leg,
+                        tp_leg,
+                    )?,
+                    None => {
+                        vec![self.executor.wrap(
+                            self.executor.place_bracket(
+                                d,
+                                self.metadata,
+                                symbol,
+                                stop_leg,
+                                tp_leg,
+                            )?,
+                            d,
+                        )?]
+                    }
+                }
+            }
+            Tx::PlaceTakeProfits { symbol, side, legs } => legs
+                .iter()
+                .map(|&(trigger, base_lots)| {
+                    let execution = NativeStop::with_slippage(*side, trigger, STOP_SLIPPAGE_BPS)
+                        .execution_ticks;
+                    self.executor.wrap(
+                        self.executor.place_take_profit(
+                            d,
+                            self.metadata,
+                            symbol,
+                            *side,
+                            trigger,
+                            execution,
+                            base_lots,
+                        )?,
+                        d,
+                    )
+                })
+                .collect::<anyhow::Result<Vec<_>>>()?,
+            Tx::Close { .. } => vec![self.close_ix(who, tx).await?.0],
+        })
+    }
+
+    /// The most `tx`'s fills could be worth in USDC, with `held` base lots in the position: a
+    /// close at its limit, a stop or take-profit at its worst execution price.
+    fn notional_bound(&self, tx: &Tx, held: u64) -> anyhow::Result<f64> {
+        let calc = self
+            .metadata
+            .get_market_calculator(tx.symbol())
+            .ok_or_else(|| anyhow::anyhow!("unknown {}", tx.symbol()))?;
+        let units = |lots: u64| calc.base_lots_to_units(BaseLots::new(lots));
+        let price = |ticks: u64| calc.ticks_to_price(Ticks::new(ticks));
+        let stop = 1.0 + f64::from(STOP_SLIPPAGE_BPS) / 10_000.0;
+        Ok(match tx {
+            Tx::Close {
+                base_lots, mark, ..
+            } => units(*base_lots) * price(*mark) * (1.0 + CLOSE_SLIPPAGE),
+            Tx::PlaceStop { trigger, .. } => units(held) * price(*trigger) * stop,
+            Tx::PlaceBracket {
+                stop: s,
+                take_profit,
+                ..
+            } => units(held) * price((*s).max(*take_profit)) * stop,
+            Tx::PlaceTakeProfits { legs, .. } => {
+                legs.iter().map(|&(t, l)| units(l) * price(t)).sum::<f64>() * stop
+            }
+        })
+    }
+
+    /// Sends `tx` for real after its shadow simulation passed; refuses if it didn't.
+    async fn send_live(
+        &self,
+        live: &Live,
+        who: &TraderInfo,
+        tx: &Tx,
+        shadow: SimResult,
+    ) -> SimResult {
+        let out = if shadow.ok {
+            match self.attempt_live(live, who, tx).await {
+                Ok(o) => o,
+                Err(e) => Outcome::refused(format!("{e:#}")),
+            }
+        } else {
+            Outcome::refused("the shadow simulation failed".into())
+        };
+        if out.landed() {
+            return SimResult {
+                live: Some(out),
+                ..shadow
+            };
+        }
+        SimResult {
+            ok: false,
+            units: shadow.units,
+            error: Some(match (&out.refused, &out.error) {
+                (Some(r), _) => format!("Live: not sent: {r}"),
+                (None, Some(e)) => format!("Live: {e}"),
+                (None, None) => "Live: not confirmed".into(),
+            }),
+            fill: None,
+            stop_after: None,
+            live: Some(out),
+        }
+    }
+
+    async fn attempt_live(
+        &self,
+        live: &Live,
+        who: &TraderInfo,
+        tx: &Tx,
+    ) -> anyhow::Result<Outcome> {
+        let fresh = self.trader(who.trader).await?;
+        let wallet = live
+            .privy
+            .known(who.trader)
+            .await
+            .ok_or_else(|| anyhow::anyhow!("no Privy wallet for {}", who.trader))?
+            .pubkey()?;
+        anyhow::ensure!(
+            fresh.signer == wallet,
+            "the position authority {} isn't the trader's Privy wallet {wallet}",
+            fresh.signer
+        );
+        let before = fresh.positions.get(tx.symbol()).copied().unwrap_or(0);
+        let ixs = self.instructions(&fresh, tx).await?;
+        let notional_bound_usdc = self.notional_bound(tx, before.unsigned_abs())?;
+        let wire = ChainWire {
+            rpc: &self.rpc,
+            privy: &live.privy,
+            metadata: self.metadata,
+            builder_account: self.builder_account,
+        };
+        let mut gate = live.gate.lock().await;
+        Ok(crate::live::execute(
+            &mut gate,
+            &wire,
+            Attempt {
+                trader: who.trader,
+                signer: wallet,
+                tx,
+                ixs,
+                before,
+                notional_bound_usdc,
+            },
+        )
+        .await)
     }
 
     fn symbol_of(&self, asset_id: u64) -> Option<String> {
@@ -63,22 +267,12 @@ impl ChainShadow {
             symbol,
             side,
             trigger,
-            replace,
+            ..
         } = tx
         else {
             unreachable!("place takes a PlaceStop");
         };
-        let d = delegation(who);
-        let stop = NativeStop::with_slippage(*side, *trigger, STOP_SLIPPAGE_BPS);
-        let ixs = match replace {
-            Some(index) => self
-                .executor
-                .ratchet(d, self.metadata, symbol, *index, stop)?,
-            None => vec![
-                self.executor
-                    .wrap(self.executor.place_stop(d, self.metadata, symbol, stop)?, d)?,
-            ],
-        };
+        let ixs = self.instructions(who, tx).await?;
         let co = get_conditional_orders_address(&who.trader)?;
         let sim =
             simulate_reading(&self.rpc, &unsigned_transaction(&ixs, who.fee_payer), &[co]).await?;
@@ -104,6 +298,7 @@ impl ChainShadow {
             error: sim.err.as_ref().map(|e| e.to_string()),
             fill: None,
             stop_after,
+            live: None,
         })
     }
 
@@ -113,27 +308,12 @@ impl ChainShadow {
             side,
             stop,
             take_profit,
-            replace,
+            ..
         } = tx
         else {
             unreachable!("place_bracket takes a PlaceBracket");
         };
-        let d = delegation(who);
-        let stop_leg = NativeStop::with_slippage(*side, *stop, STOP_SLIPPAGE_BPS);
-        let tp_leg = NativeStop::with_slippage(*side, *take_profit, STOP_SLIPPAGE_BPS);
-        let ixs = match replace {
-            Some(index) => {
-                self.executor
-                    .ratchet_bracket(d, self.metadata, symbol, *index, stop_leg, tp_leg)?
-            }
-            None => vec![
-                self.executor.wrap(
-                    self.executor
-                        .place_bracket(d, self.metadata, symbol, stop_leg, tp_leg)?,
-                    d,
-                )?,
-            ],
-        };
+        let ixs = self.instructions(who, tx).await?;
         let co = get_conditional_orders_address(&who.trader)?;
         let sim =
             simulate_reading(&self.rpc, &unsigned_transaction(&ixs, who.fee_payer), &[co]).await?;
@@ -162,33 +342,12 @@ impl ChainShadow {
             error: sim.err.as_ref().map(|e| e.to_string()),
             fill: None,
             stop_after,
+            live: None,
         })
     }
 
     async fn place_take_profits(&self, who: &TraderInfo, tx: &Tx) -> anyhow::Result<SimResult> {
-        let Tx::PlaceTakeProfits { symbol, side, legs } = tx else {
-            unreachable!("place_take_profits takes a PlaceTakeProfits");
-        };
-        let d = delegation(who);
-        let ixs = legs
-            .iter()
-            .map(|&(trigger, base_lots)| {
-                let execution =
-                    NativeStop::with_slippage(*side, trigger, STOP_SLIPPAGE_BPS).execution_ticks;
-                self.executor.wrap(
-                    self.executor.place_take_profit(
-                        d,
-                        self.metadata,
-                        symbol,
-                        *side,
-                        trigger,
-                        execution,
-                        base_lots,
-                    )?,
-                    d,
-                )
-            })
-            .collect::<anyhow::Result<Vec<_>>>()?;
+        let ixs = self.instructions(who, tx).await?;
         let co = get_conditional_orders_address(&who.trader)?;
         let sim =
             simulate_reading(&self.rpc, &unsigned_transaction(&ixs, who.fee_payer), &[co]).await?;
@@ -198,6 +357,7 @@ impl ChainShadow {
             error: sim.err.as_ref().map(|e| e.to_string()),
             fill: None,
             stop_after: None,
+            live: None,
         })
     }
 
@@ -261,6 +421,7 @@ impl ChainShadow {
                 )?)),
                 fill: None,
                 stop_after: None,
+                live: None,
             });
         }
         let fill = fill_from_events(&sim.events, who.trader, self.builder_account);
@@ -272,6 +433,7 @@ impl ChainShadow {
             }),
             fill: Some(fill),
             stop_after: None,
+            live: None,
         })
     }
 }
@@ -374,11 +536,17 @@ impl Shadow for ChainShadow {
             Tx::Close { .. } => self.close(who, tx).await,
             Tx::PlaceTakeProfits { .. } => self.place_take_profits(who, tx).await,
         };
-        r.unwrap_or_else(|e| SimResult {
+        let shadow = r.unwrap_or_else(|e| SimResult {
             ok: false,
             error: Some(format!("couldn't simulate: {e}")),
             ..SimResult::default()
-        })
+        });
+        match &self.live {
+            Some(live) if live.gate.lock().await.config().is_live(&who.trader) => {
+                self.send_live(live, who, tx, shadow).await
+            }
+            _ => shadow,
+        }
     }
 
     async fn health(&self, trader: Pubkey, symbols: &[String]) -> anyhow::Result<HealthRead> {
@@ -415,6 +583,82 @@ impl Shadow for ChainShadow {
         .ok()?;
         sim.margin
             .map(|m| (m.effective_collateral, m.maintenance_margin))
+    }
+}
+
+/// Live mode's chain and signer: the RPC and the trader's Privy wallet.
+struct ChainWire<'a> {
+    rpc: &'a SolanaRpc,
+    privy: &'a Privy,
+    metadata: &'static PhoenixMetadata,
+    builder_account: Pubkey,
+}
+
+impl Wire for ChainWire<'_> {
+    async fn latest_blockhash(&self) -> anyhow::Result<solana_message::Hash> {
+        let r = self
+            .rpc
+            .call(
+                "getLatestBlockhash",
+                serde_json::json!([{"commitment": "confirmed"}]),
+            )
+            .await?;
+        let hash = bs58::decode(r["value"]["blockhash"].as_str().unwrap_or_default())
+            .into_vec()?
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("bad blockhash in {r}"))?;
+        Ok(solana_message::Hash::new_from_array(hash))
+    }
+
+    async fn simulate(&self, tx: &[u8], trader: Pubkey, symbol: &str) -> anyhow::Result<LiveSim> {
+        let sim = simulate_exact(self.rpc, tx, &[trader]).await?;
+        if let Some(e) = &sim.err {
+            return Ok(LiveSim {
+                error: Some(e.to_string()),
+                units: sim.units_consumed,
+                ..LiveSim::default()
+            });
+        }
+        let market = self
+            .metadata
+            .get_market(symbol)
+            .ok_or_else(|| anyhow::anyhow!("unknown {symbol}"))?;
+        let position_after = match sim.accounts.first() {
+            Some(Some(data)) => Some(
+                crate::orders::guard::positions_from_account(data)?
+                    .into_iter()
+                    .find(|p| p.asset_id == u64::from(market.asset_id))
+                    .map_or(0, |p| p.base_lots),
+            ),
+            _ => None,
+        };
+        let fill = fill_from_events(&sim.events, trader, self.builder_account);
+        let fill_usdc = self
+            .metadata
+            .get_market_calculator(symbol)
+            .map_or(f64::INFINITY, |c| {
+                c.quote_lots_to_usd(QuoteLots::new(fill.quote_lots))
+            });
+        Ok(LiveSim {
+            error: None,
+            units: sim.units_consumed,
+            position_after,
+            fill_usdc,
+        })
+    }
+
+    async fn land(
+        &self,
+        _ticket: Ticket,
+        trader: Pubkey,
+        _build: Build<'_>,
+    ) -> anyhow::Result<Landed> {
+        let _signer = crate::live::PrivySigner {
+            privy: self.privy,
+            trader,
+        };
+        // Stub until [live-landing]'s `landing::land` merges: fail closed, send nothing.
+        anyhow::bail!("live sending isn't wired yet (landing::land not merged); nothing was sent")
     }
 }
 

@@ -1,0 +1,541 @@
+use std::cell::RefCell;
+
+use super::*;
+use crate::executor::{Delegation, Executor, ReduceOnlyIoc};
+use crate::runtime::testing::{ROOT, metadata};
+
+const TEMI: &str = "27M9AcPRL32UngegXPuCDvW72m3dx43xRK42X4S9BpUh";
+
+fn temi() -> Pubkey {
+    TEMI.parse().unwrap()
+}
+
+fn wallet() -> Pubkey {
+    Pubkey::new_from_array([7; 32])
+}
+
+fn config() -> LiveConfig {
+    LiveConfig::from_vars(None, Some(TEMI), None)
+        .unwrap()
+        .unwrap()
+}
+
+/// A close of 100 lots on a 482-lot SOL long that leaves 382, worth 10 USDC.
+fn close_check() -> Check {
+    Check {
+        trader: temi(),
+        symbol: "SOL".into(),
+        side: PositionSide::Long,
+        before: 482,
+        after: Some(382),
+        close_lots: Some(100),
+        market_orders: vec![MarketOrder {
+            side: Side::Ask,
+            base_lots: 100,
+            immediate_or_cancel: true,
+            reduce_only: true,
+        }],
+        notional_bound_usdc: 10.0,
+        simulated_fill_usdc: 9.9,
+    }
+}
+
+#[test]
+fn live_mode_is_off_unless_traders_are_listed_and_the_kill_switch_is_off() {
+    assert_eq!(LiveConfig::from_vars(None, None, None).unwrap(), None);
+    assert_eq!(
+        LiveConfig::from_vars(None, Some(" , "), None).unwrap(),
+        None
+    );
+    assert_eq!(
+        LiveConfig::from_vars(Some("0"), Some(TEMI), None).unwrap(),
+        None
+    );
+    assert_eq!(
+        LiveConfig::from_vars(Some("off"), Some(TEMI), None).unwrap(),
+        None
+    );
+    let c = LiveConfig::from_vars(Some("1"), Some(&format!(" {TEMI} ,")), None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(c.traders, BTreeSet::from([temi()]));
+    assert_eq!(c.max_usdc, 15.0);
+    assert_eq!(c.short_traders(), ["27M9…BpUh"]);
+    assert!(!c.is_live(&Pubkey::new_from_array([1; 32])));
+}
+
+#[test]
+fn a_bad_trader_or_cap_refuses_to_start() {
+    assert!(LiveConfig::from_vars(None, Some("not-an-address"), None).is_err());
+    for bad in ["0", "-1", "NaN", "inf", "ten"] {
+        assert!(
+            LiveConfig::from_vars(None, Some(TEMI), Some(bad)).is_err(),
+            "{bad}"
+        );
+    }
+    let c = LiveConfig::from_vars(None, Some(TEMI), Some("5"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(c.max_usdc, 5.0);
+}
+
+#[test]
+fn a_reduce_only_close_inside_every_limit_passes() {
+    assert_eq!(check_limits(&config(), &close_check()), Ok(()));
+}
+
+#[test]
+fn only_listed_traders_pass() {
+    let c = Check {
+        trader: Pubkey::new_from_array([1; 32]),
+        ..close_check()
+    };
+    assert!(
+        check_limits(&config(), &c)
+            .unwrap_err()
+            .contains("not a live trader")
+    );
+}
+
+#[test]
+fn only_sol_and_btc_pass() {
+    for (symbol, ok) in [("SOL", true), ("BTC", true), ("ETH", false), ("sol", false)] {
+        let c = Check {
+            symbol: symbol.into(),
+            ..close_check()
+        };
+        assert_eq!(check_limits(&config(), &c).is_ok(), ok, "{symbol}");
+    }
+}
+
+#[test]
+fn reduce_only_refuses_anything_that_opens_grows_or_flips() {
+    let refused = |c: Check, why: &str| {
+        let e = check_limits(&config(), &c).unwrap_err();
+        assert!(e.contains(why), "{e}");
+    };
+    refused(
+        Check {
+            before: 0,
+            ..close_check()
+        },
+        "no SOL position",
+    );
+    refused(
+        Check {
+            side: PositionSide::Short,
+            ..close_check()
+        },
+        "holds 482 lots",
+    );
+    refused(
+        Check {
+            close_lots: Some(483),
+            ..close_check()
+        },
+        "the close is 483 lots",
+    );
+    refused(
+        Check {
+            after: Some(483),
+            ..close_check()
+        },
+        "would grow",
+    );
+    refused(
+        Check {
+            after: Some(-10),
+            ..close_check()
+        },
+        "would flip",
+    );
+    refused(
+        Check {
+            after: None,
+            ..close_check()
+        },
+        "didn't return the position",
+    );
+    let order = close_check().market_orders[0];
+    for (o, why) in [
+        (
+            MarketOrder {
+                reduce_only: false,
+                ..order
+            },
+            "without the ReduceOnly flag",
+        ),
+        (
+            MarketOrder {
+                side: Side::Bid,
+                ..order
+            },
+            "would grow a long",
+        ),
+        (
+            MarketOrder {
+                immediate_or_cancel: false,
+                ..order
+            },
+            "isn't immediate-or-cancel",
+        ),
+        (
+            MarketOrder {
+                base_lots: 483,
+                ..order
+            },
+            "a market order for 483 lots",
+        ),
+    ] {
+        refused(
+            Check {
+                market_orders: vec![o],
+                ..close_check()
+            },
+            why,
+        );
+    }
+}
+
+#[test]
+fn a_stop_move_leaving_the_position_alone_passes_and_a_short_closes_with_bids() {
+    let stop = Check {
+        close_lots: None,
+        market_orders: vec![],
+        after: Some(482),
+        simulated_fill_usdc: 0.0,
+        ..close_check()
+    };
+    assert_eq!(check_limits(&config(), &stop), Ok(()));
+    let short = Check {
+        side: PositionSide::Short,
+        before: -482,
+        after: Some(-382),
+        market_orders: vec![MarketOrder {
+            side: Side::Bid,
+            ..close_check().market_orders[0]
+        }],
+        ..close_check()
+    };
+    assert_eq!(check_limits(&config(), &short), Ok(()));
+}
+
+#[test]
+fn the_notional_cap_refuses_past_15_usdc_bound_or_filled() {
+    let at = |bound: f64, fill: f64| {
+        check_limits(
+            &config(),
+            &Check {
+                notional_bound_usdc: bound,
+                simulated_fill_usdc: fill,
+                ..close_check()
+            },
+        )
+    };
+    assert_eq!(at(15.0, 15.0), Ok(()));
+    assert!(
+        at(15.01, 1.0)
+            .unwrap_err()
+            .contains("could fill 15.01 USDC")
+    );
+    assert!(
+        at(1.0, 15.01)
+            .unwrap_err()
+            .contains("filled in simulation 15.01")
+    );
+    assert!(at(f64::NAN, 1.0).is_err());
+    assert!(at(f64::INFINITY, 1.0).is_err());
+}
+
+/// A fake chain and signer: simulations as given, and every land call counted.
+struct FakeWire {
+    sim: LiveSim,
+    land: Result<Landed, String>,
+    landed: RefCell<Vec<Vec<u8>>>,
+}
+
+impl FakeWire {
+    fn ok(position_after: i64) -> Self {
+        Self {
+            sim: LiveSim {
+                error: None,
+                units: Some(60_000),
+                position_after: Some(position_after),
+                fill_usdc: 9.9,
+            },
+            land: Ok(Landed {
+                signature: "5ig".into(),
+                slot: 1,
+                status: "confirmed".into(),
+            }),
+            landed: RefCell::default(),
+        }
+    }
+}
+
+impl Wire for FakeWire {
+    async fn latest_blockhash(&self) -> anyhow::Result<Hash> {
+        Ok(Hash::new_from_array([3; 32]))
+    }
+
+    async fn simulate(&self, _: &[u8], _: Pubkey, _: &str) -> anyhow::Result<LiveSim> {
+        Ok(self.sim.clone())
+    }
+
+    async fn land(&self, _: Ticket, _: Pubkey, build: Build<'_>) -> anyhow::Result<Landed> {
+        self.landed
+            .borrow_mut()
+            .push(build(Hash::new_from_array([4; 32])));
+        self.land.clone().map_err(|e| anyhow::anyhow!(e))
+    }
+}
+
+#[tokio::test]
+async fn the_rate_limit_allows_30_sends_an_hour_per_trader() {
+    let wire = FakeWire::ok(382);
+    let mut gate = Gate::new(config());
+    let build = |_: Hash| vec![1];
+    let t0 = 1_000_000;
+    for i in 0..30 {
+        let r = gate.send(&wire, &close_check(), &build, t0 + i).await;
+        assert!(r.is_ok_and(|l| l.is_ok()), "send {i}");
+    }
+    let r = gate
+        .send(&wire, &close_check(), &build, t0 + HOUR_MS - 1)
+        .await;
+    assert_eq!(
+        r.err().as_deref(),
+        Some("rate limit: 30 sends in the last hour")
+    );
+    assert_eq!(wire.landed.borrow().len(), 30);
+    // An hour after the first, one slot is free again.
+    assert!(
+        gate.send(&wire, &close_check(), &build, t0 + HOUR_MS)
+            .await
+            .is_ok()
+    );
+    assert_eq!(wire.landed.borrow().len(), 31);
+}
+
+#[tokio::test]
+async fn the_gate_never_lands_what_a_limit_refuses() {
+    let wire = FakeWire::ok(382);
+    let mut gate = Gate::new(config());
+    let build = |_: Hash| vec![1];
+    for c in [
+        Check {
+            trader: Pubkey::new_from_array([1; 32]),
+            ..close_check()
+        },
+        Check {
+            symbol: "ETH".into(),
+            ..close_check()
+        },
+        Check {
+            after: Some(500),
+            ..close_check()
+        },
+        Check {
+            notional_bound_usdc: 16.0,
+            ..close_check()
+        },
+    ] {
+        assert!(gate.send(&wire, &c, &build, 0).await.is_err());
+    }
+    assert!(wire.landed.borrow().is_empty());
+}
+
+/// Temi's SOL long, closed by the executor's own reduce-only IOC with the Privy wallet as
+/// position authority.
+async fn close_attempt_ixs(base_lots: u64) -> Vec<Instruction> {
+    let store = crate::executor::store_from_json(
+        &std::fs::read(format!("{ROOT}/data/exchange/snapshot.json")).unwrap(),
+    )
+    .unwrap();
+    let ex = Executor::new(metadata(), store, crate::executor::our_builder());
+    let who = Delegation {
+        trader_account: temi(),
+        signer: wallet(),
+        subaccount_index: 0,
+    };
+    let order = ReduceOnlyIoc {
+        symbol: "SOL".into(),
+        side: Side::Ask,
+        base_lots,
+        limit_price: 120.0,
+        client_order_id: 9,
+    };
+    vec![
+        ex.wrap(ex.reduce_only_ioc(who, &order).await.unwrap(), who)
+            .unwrap(),
+    ]
+}
+
+#[tokio::test]
+async fn the_executors_close_decodes_as_a_reduce_only_ioc_and_a_cleared_flag_is_refused() {
+    let tx = live_transaction(
+        &close_attempt_ixs(100).await,
+        wallet(),
+        Hash::new_from_array([3; 32]),
+    );
+    assert_eq!(
+        market_orders(&tx),
+        Ok(vec![MarketOrder {
+            side: Side::Ask,
+            base_lots: 100,
+            immediate_or_cancel: true,
+            reduce_only: true,
+        }])
+    );
+    // The flags byte is the order packet's second to last, and the proxy is the last
+    // instruction.
+    let mut cleared = tx.clone();
+    let at = cleared.len() - 2;
+    assert_eq!(cleared[at], 128);
+    cleared[at] = 0;
+    let orders = market_orders(&cleared).unwrap();
+    assert!(!orders[0].reduce_only);
+    let e = check_limits(
+        &config(),
+        &Check {
+            market_orders: orders,
+            ..close_check()
+        },
+    )
+    .unwrap_err();
+    assert!(e.contains("without the ReduceOnly flag"), "{e}");
+}
+
+#[test]
+fn a_transaction_with_a_second_signer_is_refused() {
+    let ixs = vec![solana_instruction::Instruction {
+        program_id: crate::register::COMPUTE_BUDGET,
+        accounts: vec![solana_instruction::AccountMeta::new_readonly(
+            Pubkey::new_from_array([9; 32]),
+            true,
+        )],
+        data: vec![],
+    }];
+    let tx = live_transaction(&ixs, wallet(), Hash::new_from_array([3; 32]));
+    assert_eq!(
+        market_orders(&tx),
+        Err("a live transaction has exactly one signer".into())
+    );
+}
+
+fn close_tx() -> Tx {
+    Tx::Close {
+        symbol: "SOL".into(),
+        side: PositionSide::Long,
+        base_lots: 100,
+        mark: 12_000,
+        client_order_id: 9,
+    }
+}
+
+#[tokio::test]
+async fn execute_simulates_checks_and_lands_once_recording_the_signature() {
+    let wire = FakeWire::ok(382);
+    let mut gate = Gate::new(config());
+    let tx = close_tx();
+    let out = execute(
+        &mut gate,
+        &wire,
+        Attempt {
+            trader: temi(),
+            signer: wallet(),
+            tx: &tx,
+            ixs: close_attempt_ixs(100).await,
+            before: 482,
+            notional_bound_usdc: 10.0,
+        },
+    )
+    .await;
+    assert_eq!(
+        out,
+        Outcome {
+            signature: Some("5ig".into()),
+            status: Some("confirmed".into()),
+            refused: None,
+            error: None,
+        }
+    );
+    assert!(out.landed());
+    let landed = wire.landed.borrow();
+    assert_eq!(landed.len(), 1);
+    // What land signs is the same instructions, the wallet paying, at land's blockhash.
+    assert_eq!(market_orders(&landed[0]).unwrap()[0].base_lots, 100);
+}
+
+#[tokio::test]
+async fn execute_sends_nothing_when_the_simulation_fails_or_a_limit_refuses() {
+    let tx = close_tx();
+    let cases: [(FakeWire, i64, f64, &str); 3] = [
+        (
+            FakeWire {
+                sim: LiveSim {
+                    error: Some("InsufficientFundsForFee".into()),
+                    ..LiveSim::default()
+                },
+                ..FakeWire::ok(382)
+            },
+            482,
+            10.0,
+            "the simulation failed: InsufficientFundsForFee",
+        ),
+        (FakeWire::ok(482 + 100), 482, 10.0, "would grow"),
+        (FakeWire::ok(382), 482, 15.5, "notional cap"),
+    ];
+    for (wire, before, bound, why) in cases {
+        let mut gate = Gate::new(config());
+        let out = execute(
+            &mut gate,
+            &wire,
+            Attempt {
+                trader: temi(),
+                signer: wallet(),
+                tx: &tx,
+                ixs: close_attempt_ixs(100).await,
+                before,
+                notional_bound_usdc: bound,
+            },
+        )
+        .await;
+        assert_eq!(out.signature, None);
+        assert_eq!(out.status, None);
+        assert!(
+            out.refused.as_deref().is_some_and(|r| r.contains(why)),
+            "{out:?}"
+        );
+        assert!(wire.landed.borrow().is_empty(), "{why}");
+    }
+}
+
+#[tokio::test]
+async fn a_landing_failure_is_reported_failed_not_landed() {
+    let wire = FakeWire {
+        land: Err("blockhash expired twice".into()),
+        ..FakeWire::ok(382)
+    };
+    let mut gate = Gate::new(config());
+    let tx = close_tx();
+    let out = execute(
+        &mut gate,
+        &wire,
+        Attempt {
+            trader: temi(),
+            signer: wallet(),
+            tx: &tx,
+            ixs: close_attempt_ixs(100).await,
+            before: 482,
+            notional_bound_usdc: 10.0,
+        },
+    )
+    .await;
+    assert!(!out.landed());
+    assert_eq!(out.status.as_deref(), Some("failed"));
+    assert_eq!(out.error.as_deref(), Some("blockhash expired twice"));
+    // The trader isn't left in flight: the next send goes through.
+    let build = |_: Hash| vec![1];
+    assert!(gate.send(&wire, &close_check(), &build, 0).await.is_ok());
+}

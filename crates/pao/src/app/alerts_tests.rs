@@ -74,6 +74,7 @@ fn order_events_alert_once_per_state_and_carry_symbol_and_kind() {
         error: Some("custom program error: 0x1".into()),
         fill: None,
         stop_after: None,
+        live: Default::default(),
     };
     let a = d.derive(&trader(), &failed).unwrap();
     assert_eq!(a.event, AlertEvent::Error);
@@ -92,6 +93,7 @@ fn order_events_alert_once_per_state_and_carry_symbol_and_kind() {
             builder_fee_usdc: 0.000736,
         }),
         stop_after: None,
+        live: Default::default(),
     };
     let a = d.derive(&trader(), &fill).unwrap();
     assert_eq!(a.event, AlertEvent::Filled);

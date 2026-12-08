@@ -552,6 +552,7 @@ impl<S: Shadow> World<S> {
                 .stop_after
                 .zip(calc)
                 .map(|(t, c)| c.ticks_to_price(Ticks::new(t))),
+            live: sim.live.as_ref().map(Into::into).unwrap_or_default(),
         }
     }
 }

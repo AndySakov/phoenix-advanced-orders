@@ -536,6 +536,7 @@ mod app_types {
                 position_authority: v.position_authority.to_string(),
                 delegated_to_app: v.delegated_to_app,
                 swap_disabled: v.swap_disabled,
+                live: false,
                 collateral_usdc: Some(v.collateral_usdc),
                 positions: v
                     .positions
