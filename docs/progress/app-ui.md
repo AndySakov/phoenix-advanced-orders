@@ -26,3 +26,4 @@ Static UI in `crates/pao/web/` (index.html, app.css, app.js, api.js, wallet.js, 
 - Not verified: the Sign button with a real wallet (only Temi signs); a real webhook delivery and real system notifications from a browser.
 - #61 (the alerts stream's own panel) is closed in favour of #65.
 - 22:05: account page rebuilt as a terminal (summary strip; Positions, Open orders, Alerts, Transactions tabs; "Enable trading" header control) and the demo card is "Play the demo". Left out for lack of data in /api: liquidation price, per-position margin, a Close action, signature links. Next: the Alerts tab's own UI and Transactions filter chips.
+- 22:15: Alerts tab is its own list (condition, channel, last fired, on/off) with a "New alert" sentence builder; price-cross alerts run in the page from the live marks (no server route for them). Transactions has All / Fills / Orders / System chips; stream connects and reconnects show under System.
