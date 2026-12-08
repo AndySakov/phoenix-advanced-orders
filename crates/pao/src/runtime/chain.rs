@@ -647,6 +647,20 @@ impl Wire for ChainWire<'_> {
         };
         crate::landing::land(&crate::landing::Rpc::new(self.rpc.url()), &signer, build).await
     }
+
+    async fn final_status(&self, signature: &str) -> anyhow::Result<Option<String>> {
+        use crate::landing::{Confirmation, LandingRpc as _};
+        let sig: solana_transaction::Signature = signature.parse()?;
+        let s = crate::landing::Rpc::new(self.rpc.url())
+            .signature_status(&sig, true)
+            .await?;
+        Ok(s.and_then(|s| match (s.confirmation, s.err) {
+            (Confirmation::Processed, _) => None,
+            (_, Some(_)) => Some("failed".into()),
+            (Confirmation::Confirmed, None) => Some("confirmed".into()),
+            (Confirmation::Finalized, None) => Some("finalized".into()),
+        }))
+    }
 }
 
 /// Phoenix's live mark feed, one subscription per call, kept for the runtime's life.

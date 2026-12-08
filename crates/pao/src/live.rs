@@ -18,7 +18,7 @@ use solana_transaction::Signature;
 use solana_transaction::VersionedMessage;
 use solana_transaction::versioned::VersionedTransaction;
 
-use crate::landing::{Landed, LiveSigner};
+use crate::landing::{LandError, Landed, LiveSigner};
 use crate::privy::{Privy, Signed};
 use crate::runtime::Tx;
 use crate::trailing::PositionSide;
@@ -245,6 +245,9 @@ pub trait Wire {
         trader: Pubkey,
         build: Build<'_>,
     ) -> anyhow::Result<Landed>;
+    /// `signature`'s final status (`confirmed`, `finalized` or `failed`), `None` if the chain
+    /// doesn't show one yet.
+    async fn final_status(&self, signature: &str) -> anyhow::Result<Option<String>>;
 }
 
 /// The allowlist, the limits, the rate window and the sends in flight.
@@ -252,6 +255,9 @@ pub struct Gate {
     config: LiveConfig,
     sent: BTreeMap<Pubkey, VecDeque<u64>>,
     in_flight: BTreeSet<Pubkey>,
+    /// Sends landing couldn't settle: they may still land, so the trader gets nothing else
+    /// until the chain shows a final status (or the server restarts).
+    unresolved: BTreeMap<Pubkey, String>,
 }
 
 impl Gate {
@@ -260,6 +266,7 @@ impl Gate {
             config,
             sent: BTreeMap::new(),
             in_flight: BTreeSet::new(),
+            unresolved: BTreeMap::new(),
         }
     }
 
@@ -282,6 +289,19 @@ impl Gate {
         if self.in_flight.contains(&trader) {
             return Err("a send is already in flight for this trader".into());
         }
+        if let Some(sig) = self.unresolved.get(&trader) {
+            match wire.final_status(sig).await {
+                Ok(Some(_)) => {
+                    self.unresolved.remove(&trader);
+                }
+                _ => {
+                    return Err(format!(
+                        "an earlier send {sig} may still land; nothing else is sent for this \
+                         trader until it shows on chain"
+                    ));
+                }
+            }
+        }
         let window = self.sent.entry(trader).or_default();
         while window
             .front()
@@ -297,6 +317,11 @@ impl Gate {
         window.push_back(now_ms);
         self.in_flight.insert(trader);
         let landed = wire.land(Ticket(()), trader, build).await;
+        if let Err(e) = &landed
+            && let Some(LandError::Unknown { signature }) = e.downcast_ref::<LandError>()
+        {
+            self.unresolved.insert(trader, signature.clone());
+        }
         self.in_flight.remove(&trader);
         Ok(landed)
     }
@@ -467,7 +492,8 @@ pub struct Attempt<'a> {
 pub struct Outcome {
     /// `None`: nothing was sent, or what was sent isn't known.
     pub signature: Option<String>,
-    /// `confirmed`, `finalized` or `failed`; `None` if nothing was sent.
+    /// `sent` (may still land), `confirmed`, `finalized` or `failed`; `None` if nothing was
+    /// sent.
     pub status: Option<String>,
     /// Why a guard refused to send.
     pub refused: Option<String>,
@@ -554,9 +580,14 @@ pub async fn execute<W: Wire>(gate: &mut Gate, wire: &W, a: Attempt<'_>) -> Outc
         }
         Ok(Err(e)) => {
             warn(&format!("landing failed: {e:#}"));
+            // `Unknown`: sent, and it may still land. Anything else landed nothing.
+            let (signature, status) = match e.downcast_ref::<LandError>() {
+                Some(LandError::Unknown { signature }) => (Some(signature.clone()), "sent"),
+                _ => (None, "failed"),
+            };
             Outcome {
-                signature: None,
-                status: Some("failed".into()),
+                signature,
+                status: Some(status.into()),
                 refused: None,
                 error: Some(format!("{e:#}")),
             }
