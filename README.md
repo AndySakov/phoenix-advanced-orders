@@ -1,8 +1,16 @@
-# Phoenix Advanced Orders
+# Ratchet: smart orders for Phoenix
 
-Trailing stops and cross-market conditional orders for Phoenix perps, placed through Flight
-so each fill is built to earn a builder fee, and signed by a delegated key that can trade but
-not withdraw. Built for the Solana Foundation Perps & Prediction Markets hackathon.
+Phoenix has eight order types. Pro traders need more. Ratchet adds trailing stops, cross-market
+orders, brackets, time exits, scale-outs and liquidation guards to Phoenix perps, placed through
+Flight so each fill earns a builder fee, and signed by a delegated key that can trade but can't
+withdraw. Built for the Solana Foundation Perps & Prediction Markets hackathon.
+
+- Site: https://ratchet.teminife.com
+- App: https://ratchet-app.teminife.com
+- Pitch video: https://ratchet.teminife.com/pitch
+- Technical demo: https://ratchet.teminife.com/demo
+
+The repo and the `pao` binary keep the working name, Phoenix Advanced Orders.
 
 Everything here runs in **shadow mode**: the engine builds the exact transactions it would
 send and runs them through `simulateTransaction` against mainnet, against real traders'
