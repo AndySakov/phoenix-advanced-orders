@@ -1414,6 +1414,88 @@ async fn a_guard_armed_mid_stream_measures_from_the_marks_the_runtime_already_ha
     );
 }
 
+/// A trader account that changes between reads, as a real one does when its owner trades.
+struct Changing {
+    info: std::cell::RefCell<TraderInfo>,
+}
+
+impl Shadow for Changing {
+    async fn trader(&self, _: Pubkey) -> anyhow::Result<TraderInfo> {
+        Ok(self.info.borrow().clone())
+    }
+
+    async fn simulate(&self, _: &TraderInfo, tx: &Tx) -> SimResult {
+        match tx {
+            Tx::PlaceStop { trigger, .. } => SimResult {
+                ok: true,
+                stop_after: Some(*trigger),
+                ..SimResult::default()
+            },
+            _ => SimResult::default(),
+        }
+    }
+}
+
+#[tokio::test]
+async fn auto_protect_picks_up_a_position_opened_after_arming_when_polled() {
+    let shadow = Rc::new(Changing {
+        info: Fake::new(true).info,
+    });
+    let (tx, mut rx) = broadcast::channel(1 << 16);
+    let mut world = World::new(
+        shadow.clone(),
+        metadata(),
+        Publisher {
+            tx,
+            session: None,
+            views: None,
+        },
+        "p",
+    );
+    world
+        .add(
+            NewOrder {
+                trader: DEMO_TRADER.into(),
+                symbol: "SOL".into(),
+                spec: OrderSpec::AutoProtect {
+                    trail_bps: 30,
+                    symbols: None,
+                },
+            },
+            0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(world.symbols(), ["SOL".to_string()].into());
+    shadow
+        .info
+        .borrow_mut()
+        .positions
+        .insert("BTC".to_string(), -3);
+    assert!(world.poll_protected().await.is_empty());
+    assert_eq!(
+        world.symbols(),
+        ["BTC".to_string(), "SOL".to_string()].into()
+    );
+    let btc = tape().into_iter().find(|(_, t)| t.symbol == "BTC").unwrap();
+    world.on_tick(&btc.1, btc.0).await;
+    let mut out = Vec::new();
+    while let Ok(p) = rx.try_recv() {
+        out.push(p);
+    }
+    let lines = render(&out);
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.starts_with("p1 step guarding") && l.contains("BTC Short")),
+        "{lines:#?}"
+    );
+    assert!(
+        lines.iter().any(|l| l.contains("BTC: native stop at")),
+        "{lines:#?}"
+    );
+}
+
 /// Closes that each fill only 100 of the 482 lots still make progress, so the guard keeps
 /// closing (482, 382, 282, 182, 82) until the position is flat. Only closes that leave the
 /// position where it was count toward the 3-try cap.
