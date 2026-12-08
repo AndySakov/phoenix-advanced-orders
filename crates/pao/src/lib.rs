@@ -15,6 +15,7 @@ pub mod fees;
 pub mod hawkeye;
 pub mod mark;
 pub mod orders;
+pub mod privy;
 pub mod recording;
 pub mod register;
 pub mod report;
