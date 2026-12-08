@@ -70,6 +70,9 @@ pub(crate) fn build(
     order_id: &str,
     backstop_tries: Option<u32>,
 ) -> Result<Box<dyn Machine>, String> {
+    if let OrderSpec::DrawdownGuard { max_loss_usdc } = spec {
+        return super::guard::build(*max_loss_usdc, trader, metadata, order_id);
+    }
     let market = metadata
         .get_market(symbol)
         .ok_or_else(|| format!("unknown market {symbol}"))?;
@@ -211,11 +214,10 @@ pub(crate) fn build(
             *sustain_minutes,
             *close_pct,
         )?)),
-        OrderSpec::Bracket { .. }
-        | OrderSpec::TimeExit { .. }
-        | OrderSpec::DrawdownGuard { .. } => {
+        OrderSpec::Bracket { .. } | OrderSpec::TimeExit { .. } => {
             Err(format!("{} orders aren't in the runtime yet", spec.kind()))
         }
+        OrderSpec::DrawdownGuard { .. } => unreachable!("built before the position check"),
     }
 }
 

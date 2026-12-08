@@ -189,6 +189,11 @@ async fn every_order_kind_parses_with_its_defaults() {
             json!({ "max_funding_bps_per_hour": 1.0, "sustain_minutes": 30.0, "close_pct": 50.0 }),
             json!({ "max_funding_bps_per_hour": 1.0, "sustain_minutes": 30.0, "close_pct": 50.0 }),
         ),
+        (
+            "drawdown_guard",
+            json!({ "max_loss_usdc": 25.0 }),
+            json!({ "max_loss_usdc": 25.0 }),
+        ),
     ] {
         let (status, body) = call(
             &app,
@@ -216,7 +221,6 @@ async fn every_order_kind_parses_with_its_defaults() {
             json!({ "trail_bps": 50, "take_profit_price": 63.0 }),
         ),
         ("time_exit", json!({ "at_unix_ms": 1_765_000_000_000u64 })),
-        ("drawdown_guard", json!({ "max_loss_usdc": 25.0 })),
     ] {
         let (status, body) = call(
             &app,
@@ -364,6 +368,40 @@ async fn the_root_explains_when_the_ui_is_missing() {
         .await
         .unwrap();
     assert_eq!(res.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn impossible_scale_out_ladders_are_refused() {
+    let app = app();
+    for (levels, error) in [
+        (json!([]), "levels must name at least one level"),
+        (
+            json!([{ "price": 63.0, "pct": 60 }, { "price": 65.0, "pct": 50 }]),
+            "the levels' pct add up to more than 100",
+        ),
+        (
+            json!([{ "price": 63.0, "pct": 10 }, { "price": 63.0, "pct": 10 }]),
+            "two levels have the same price",
+        ),
+        (
+            json!([{ "price": 0.0, "pct": 10 }]),
+            "every level's price must be positive",
+        ),
+        (
+            json!([{ "price": 63.0, "pct": 0 }]),
+            "every level's pct must be 1..=100",
+        ),
+    ] {
+        let (status, body) = call(
+            &app,
+            "POST",
+            "/api/orders",
+            Some(json!({ "trader": TRADER, "symbol": "SOL", "kind": "scale_out", "params": { "levels": levels } })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{levels}");
+        assert_eq!(body["error"], error);
+    }
 }
 
 #[tokio::test]

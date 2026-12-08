@@ -478,6 +478,7 @@ mod tests {
                 subaccount_index: 0,
                 positions: BTreeMap::from([("SOL".to_string(), 400)]),
                 stops: BTreeMap::new(),
+                entries: BTreeMap::new(),
             })
         }
 

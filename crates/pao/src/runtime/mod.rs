@@ -12,6 +12,7 @@
 //! handle: cheap to clone, `Send + Sync`, usable from any async context.
 
 mod chain;
+mod guard;
 mod health;
 mod machine;
 mod scale_out;
@@ -296,6 +297,9 @@ pub struct TraderInfo {
     pub subaccount_index: u8,
     pub positions: BTreeMap<String, i64>,
     pub stops: BTreeMap<String, Vec<(u8, u64)>>,
+    /// Phoenix's `virtual_quote_lot_position` by symbol: the entry cost the drawdown guard
+    /// measures PnL from. Empty if the source doesn't carry it.
+    pub entries: BTreeMap<String, i64>,
 }
 
 /// A transaction an order needs.

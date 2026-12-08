@@ -48,6 +48,7 @@ impl Fake {
                 subaccount_index: 0,
                 positions: BTreeMap::from([("SOL".to_string(), 482)]),
                 stops: BTreeMap::from([("SOL".to_string(), vec![(1, 5893)])]),
+                entries: BTreeMap::new(),
             },
             fills,
             sims: RefCell::default(),
