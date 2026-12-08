@@ -1,4 +1,4 @@
-import { api, stream, MOCK, BASE, API_REFUSED } from "./api.js";
+import { api, stream, alertStream, MOCK, BASE, API_REFUSED } from "./api.js";
 import { check as checkTx } from "./txcheck.js";
 import * as W from "./wallet.js";
 import { chart } from "./chart.js";
@@ -116,6 +116,7 @@ function toast(msg) {
 // ---------- routing ----------
 function route() {
   if (S.close) { S.close(); S.close = null; }
+  if (S.closeAlerts) { S.closeAlerts(); S.closeAlerts = null; }
   const [, view, arg] = location.hash.split("/");
   const q = new URLSearchParams(location.hash.split("?")[1] || "");
   const crumbs = $("#crumbs");
@@ -252,6 +253,7 @@ function traderView(traderAddr, sessionId) {
         panel("Arm an order", els.ticket, ".p-ticket"),
         panel("Events", els.events, ".p-events"),
         panel("Builder fees", els.fees, ".p-fees"),
+        panel("Alerts", alertsPanel(sessionId ? { session: sessionId } : { trader: traderAddr }), ".p-alerts"),
       ),
     ),
   ));
@@ -544,6 +546,89 @@ function traderView(traderAddr, sessionId) {
     els.streamState.textContent = st === "open" ? (sessionId ? "replaying" : "streaming") : st === "retrying" ? "reconnecting..." : "stream closed";
     els.streamState.className = `small ${st === "open" ? "ok" : "muted"}`;
   }).then((close) => { S.close = close; }).catch((e) => { els.streamState.textContent = `no stream: ${e.message}`; });
+}
+
+// ---------- alerts ----------
+const NOTIFY_KEY = "ratchet.notify";
+function alertsPanel(topic) {
+  const supported = "Notification" in window;
+  let notifyOn = supported && Notification.permission === "granted" && localStorage.getItem(NOTIFY_KEY) === "1";
+  const notifyRow = h("div.row");
+  const reg = h("div.stack");
+  const err = h("p.bad.small", { hidden: true });
+  const fail = (e) => { err.textContent = e.message; err.hidden = false; };
+
+  function renderNotify() {
+    const perm = supported ? Notification.permission : "unsupported";
+    notifyRow.replaceChildren(
+      perm === "unsupported" ? h("span.small.muted", "This browser can't show notifications.")
+        : perm === "denied" ? h("span.small.muted", "Notifications are blocked for this site in the browser's settings.")
+        : notifyOn ? h("span.row", h("span.small.ok", "Browser notifications on"),
+            h("button.plate.plate-sm.plate-line", { type: "button", onclick: () => { notifyOn = false; localStorage.removeItem(NOTIFY_KEY); renderNotify(); } }, "Turn off"))
+        : h("button.plate.plate-sm", { type: "button", onclick: async () => {
+            if (await Notification.requestPermission() === "granted") { notifyOn = true; localStorage.setItem(NOTIFY_KEY, "1"); }
+            renderNotify();
+          } }, "Notify me in this browser"));
+  }
+
+  function outcome(o) {
+    if (!o) return "";
+    return o.ok ? `Last: HTTP ${o.status} after ${o.attempts} attempt${o.attempts === 1 ? "" : "s"}.` : `Last failed after ${o.attempts} attempt${o.attempts === 1 ? "" : "s"}: ${o.error || `HTTP ${o.status}`}.`;
+  }
+  function renderReg(r) {
+    err.hidden = true;
+    if (!r || !r.webhook_url) {
+      const url = h("input", { type: "url", placeholder: "https://your-webhook", autocomplete: "off", spellcheck: "false", "aria-label": "Webhook URL", required: true });
+      const save = h("button.plate", { type: "submit" }, "Save");
+      reg.replaceChildren(h("form.paste", { onsubmit: async (ev) => {
+        ev.preventDefault(); save.disabled = true;
+        try { renderReg(await api.alertRegister(topic, url.value.trim())); } catch (e) { fail(e); } finally { save.disabled = false; }
+      } }, url, save));
+      return;
+    }
+    const d = r.webhook;
+    const remove = h("button.plate.plate-sm.plate-line", { type: "button", onclick: async () => {
+      try { await api.alertRemove(topic); renderReg(null); } catch (e) { fail(e); }
+    } }, "Remove");
+    reg.replaceChildren(
+      h("p.small", h("code", r.webhook_url)),
+      h("p.small.muted", `${fmt.num(d.delivered)} delivered, ${fmt.num(d.failed)} failed, ${fmt.num(d.dropped)} dropped. ${outcome(d.last)}`),
+      h("div.row", remove));
+  }
+  async function load() {
+    try { renderReg(await api.alerts(topic)); } catch (e) { reg.replaceChildren(h("p.small.muted", `Alerts aren't available on this server: ${e.message}`)); }
+  }
+
+  const test = h("button.plate.plate-sm", { type: "button", onclick: async () => {
+    test.disabled = true; err.hidden = true;
+    try {
+      const o = (await api.alertTest(topic)).webhook;
+      toast(o ? (o.ok ? `Test alert delivered to the webhook: HTTP ${o.status}.` : `Test alert didn't reach the webhook: ${o.error || `HTTP ${o.status}`}.`) : "Test alert sent.");
+      await load();
+    } catch (e) { fail(e); } finally { test.disabled = false; }
+  } }, "Send a test alert");
+
+  const root = h("div.stack");
+  let refresh = 0;
+  alertStream(topic, (a) => {
+    if (notifyOn && Notification.permission === "granted") {
+      try { new Notification(a.title, { body: a.detail, tag: a.order_id || a.event }); } catch { /* some browsers only notify from a service worker */ }
+    }
+    clearTimeout(refresh); refresh = setTimeout(load, 1500);
+  }).then((close) => {
+    if (!root.isConnected) return close();
+    S.closeAlerts = () => { clearTimeout(refresh); close(); };
+  }).catch(() => {});
+
+  renderNotify(); load();
+  root.append(
+    h("p.small.muted", "Order armed, stop moved, fired, filled, closed, cancelled or failed."),
+    notifyRow,
+    h("div.field", h("span", "Webhook (JSON POST per alert)"), reg),
+    h("div.row", test),
+    err,
+    h("p.small.muted", "The server keeps webhooks in memory; a restart forgets them."));
+  return root;
 }
 
 // ---------- order ticket ----------
