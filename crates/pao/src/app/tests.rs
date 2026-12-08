@@ -835,3 +835,36 @@ async fn health_says_which_delegate_signer_is_on() {
     let (_, body) = call(&app, "GET", "/api/health", None).await;
     assert_eq!(body["delegate_signer"], "privy");
 }
+
+#[tokio::test]
+async fn the_ui_is_served_for_revalidation_so_a_cdn_never_mixes_versions() {
+    let app = router(
+        AppState::new(
+            APP_KEY.parse().unwrap(),
+            Access::new([127, 0, 0, 1].into(), 8400, &[PUBLIC.into()]),
+            crate::runtime::testing::spawn_runtime().0,
+        ),
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("web"),
+    );
+    for uri in ["/", "/app.js", "/app.css"] {
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(uri)
+                    .header("host", "127.0.0.1:8400")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "{uri}");
+        assert_eq!(
+            res.headers()
+                .get("cache-control")
+                .map(|v| v.to_str().unwrap()),
+            Some("no-cache"),
+            "{uri}"
+        );
+    }
+}
