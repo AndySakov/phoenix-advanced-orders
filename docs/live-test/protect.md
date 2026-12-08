@@ -12,3 +12,8 @@
   59.84 once the mark reaches 61.04 (+2%)"; it fires only if SOL trades there.
 - Failure: same with `"kind":"breakeven","params":{"trigger_profit_pct":0}` -> 400
   `trigger_profit_pct must be over 0 and under 100`.
+- Shadow runs (terminal, from `~/Code/rust/pao-live`; simulated only):
+  `cargo run -q --bin shadow -- protect aABWRcogguMZm6HQWbhstYDbTehVj3iWtf58M9W2zrB 150` -> 4 positions planned,
+  3 stops simulated `err none`, ZEC `KeptLive`.
+  `cargo run -q --bin shadow -- breakeven 4jFc9mvciEyVPYmtRMkvt9x935i7K75uj55GwngHvMAF SOL 2 61.10` -> `Moved`,
+  stop after `[(1, 5984)]`. With `live` instead of 61.10: "hasn't reached the trigger".
