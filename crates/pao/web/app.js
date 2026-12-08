@@ -34,11 +34,12 @@ const fmt = {
 
 // Server-written details (order and step text) carry runtime terms; say them the way a trader would.
 const PLAIN = [
-  [/Phoenix's keeper fires the native stop/g, "Phoenix fills the stop"],
-  [/Phoenix's keeper fires it/g, "Phoenix fills it"],
-  [/Phoenix's keeper would fill the native leg/g, "Phoenix fills the take-profit order"],
+  [/Phoenix's keeper fires the native stop/g, "Phoenix would fill the stop"],
+  [/Phoenix's keeper fires it and retires/g, "Phoenix would fill it and retire"],
+  [/Phoenix's keeper fires it/g, "Phoenix would fill it"],
+  [/Phoenix's keeper would fill the native leg/g, "Phoenix would fill the take-profit order"],
   [/\bthe backstop closed (\d+) times/g, "Ratchet tried closing it $1 times"],
-  [/\s*\((?:not simulated|shadow mode[^)]*|the trader's own)\)/g, ""],
+  [/\s*\((?:shadow mode[^)]*|the trader's own)\)/g, ""],
   [/[;,]?\s*backstop due at slot \d+/g, ""],
   [/\s*(?:at|@) slot \d+/g, ""],
   [/\bslot \d+/g, ""],
