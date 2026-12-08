@@ -46,6 +46,15 @@ pub(crate) struct Fake {
     pub executes: RefCell<u32>,
     /// What `execute` makes of a placement for a live trader; `None`: shadow mode.
     pub placed: Option<crate::live::Outcome>,
+    /// Sends held from an earlier run, and whether they have settled.
+    pub restart: Restart,
+}
+
+/// What a test sees of sends an earlier run left pending.
+#[derive(Clone, Default)]
+pub(crate) struct Restart {
+    pub holds: std::sync::Arc<std::sync::Mutex<Vec<(Pubkey, String, u64)>>>,
+    pub settled: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Fake {
@@ -68,11 +77,35 @@ impl Fake {
             sending: false,
             executes: RefCell::default(),
             placed: None,
+            restart: Restart::default(),
         }
     }
 }
 
 impl Shadow for Fake {
+    async fn hold(&self, trader: Pubkey, pending: &crate::persist::PendingSend) {
+        self.restart.holds.lock().unwrap().push((
+            trader,
+            pending.signature.clone(),
+            pending.last_valid_block_height,
+        ));
+    }
+
+    async fn release(&self, trader: Pubkey) -> bool {
+        let held = self
+            .restart
+            .holds
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(t, ..)| *t == trader);
+        !held
+            || self
+                .restart
+                .settled
+                .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     async fn execute(&self, who: &TraderInfo, tx: &Tx) -> SimResult {
         *self.executes.borrow_mut() += 1;
         if self.sending && matches!(tx, Tx::Close { .. }) {
@@ -222,6 +255,30 @@ pub(crate) fn spawn_runtime_with(fills: bool) -> (Runtime, std::sync::mpsc::Rece
         move || Ok((Fake::new(fills), TestMarks(feeds))),
         metadata(),
         demo,
+    )
+    .unwrap();
+    (rt, subscribed)
+}
+
+/// A runtime on the fake shadow (closes fill) that resumes from and keeps to `store`.
+pub(crate) fn spawn_stored(
+    store: std::sync::Arc<crate::persist::Store>,
+    restart: Restart,
+) -> (Runtime, std::sync::mpsc::Receiver<Feed>) {
+    let (feeds, subscribed) = std::sync::mpsc::channel();
+    let demo = DemoConfig {
+        tape: std::sync::Arc::new(tape()),
+        trader: trader(),
+    };
+    let rt = Runtime::spawn_stored(
+        move || {
+            let mut fake = Fake::new(true);
+            fake.restart = restart;
+            Ok((fake, TestMarks(feeds)))
+        },
+        metadata(),
+        demo,
+        Some(store),
     )
     .unwrap();
     (rt, subscribed)

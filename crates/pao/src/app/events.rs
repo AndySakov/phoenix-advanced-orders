@@ -16,9 +16,27 @@ const TRADERS: usize = 1_000;
 #[derive(Default)]
 pub struct History {
     by_trader: BTreeMap<String, VecDeque<(u64, Event)>>,
+    /// Where each trader's events are kept for the next run.
+    store: Option<Arc<crate::persist::Store>>,
 }
 
 impl History {
+    /// The events `store` kept, keeping every new one there.
+    pub fn restored(store: Arc<crate::persist::Store>) -> Self {
+        let by_trader = store
+            .events()
+            .into_iter()
+            .map(|(trader, events)| {
+                let skip = events.len().saturating_sub(KEPT);
+                (trader, events.into_iter().skip(skip).collect())
+            })
+            .collect();
+        Self {
+            by_trader,
+            store: Some(store),
+        }
+    }
+
     /// Keeps `p` if it is about a trader (not a demo session) and isn't a mark.
     pub fn push(&mut self, p: Published, at_ms: u64) {
         let (Some(trader), None) = (p.trader, p.session) else {
@@ -35,13 +53,19 @@ impl History {
                 .map(|(k, _)| k.clone());
             if let Some(k) = stalest {
                 self.by_trader.remove(&k);
+                if let Some(store) = &self.store {
+                    store.remove_events(&k);
+                }
             }
         }
-        let q = self.by_trader.entry(trader).or_default();
-        if q.len() == KEPT {
+        let q = self.by_trader.entry(trader.clone()).or_default();
+        while q.len() >= KEPT {
             q.pop_front();
         }
         q.push_back((at_ms, p.event));
+        if let Some(store) = &self.store {
+            store.save_events(&trader, q);
+        }
     }
 
     /// `trader`'s events, oldest first, each as the stream sends it plus `at_ms`.
@@ -140,5 +164,40 @@ mod tests {
         assert_eq!(h.of("T0").len(), 2);
         assert_eq!(h.of("T1"), Vec::<Value>::new());
         assert_eq!(h.of("new").len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod restart {
+    use super::*;
+    use crate::persist::Store;
+
+    #[test]
+    fn a_restart_keeps_each_traders_last_200_events() {
+        let dir = crate::persist::test_dir("events");
+        let mut h = History::restored(Arc::new(Store::open(&dir).unwrap()));
+        for n in 0..230 {
+            h.push(
+                Published {
+                    trader: Some("T".into()),
+                    session: None,
+                    event: Event::Step {
+                        order_id: "ord-1".into(),
+                        kind: "trailing".into(),
+                        step: "ratcheted".into(),
+                        slot: n,
+                        detail: format!("step {n}"),
+                    },
+                },
+                1_000 + n,
+            );
+        }
+        let before = h.of("T");
+        drop(h);
+        let h = History::restored(Arc::new(Store::open(&dir).unwrap()));
+        assert_eq!(h.of("T"), before);
+        assert_eq!(before.len(), 200);
+        assert_eq!(before[0]["slot"], 30);
+        assert_eq!(before[0]["at_ms"], 1_030);
     }
 }

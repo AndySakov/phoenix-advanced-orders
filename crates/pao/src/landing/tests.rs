@@ -1023,3 +1023,39 @@ async fn mainnet_smoke() {
         Settled::Pending
     );
 }
+
+#[tokio::test]
+async fn each_signature_is_recorded_before_it_is_sent() {
+    let rpc = FakeRpc::new(
+        &[(H1, 150)],
+        vec![Plan::lands_after(1, status(42, Confirmation::Confirmed))],
+    );
+    let signer = FakeSigner::default();
+    let recorded = Mutex::new(Vec::new());
+    let record = |sig: &str, last_valid: u64| {
+        recorded
+            .lock()
+            .unwrap()
+            .push((sig.to_string(), last_valid, rpc.sent().len()));
+        Ok(())
+    };
+    land_inner(&rpc, &signer, build, fast(), &record)
+        .await
+        .unwrap();
+    let signed = signer.signed();
+    assert_eq!(
+        *recorded.lock().unwrap(),
+        vec![(sig_of(&signed[0]), 150, 0)]
+    );
+}
+
+#[tokio::test]
+async fn a_signature_that_cant_be_recorded_is_not_sent() {
+    let rpc = FakeRpc::new(&[(H1, 150)], vec![]);
+    let refuse = |_: &str, _: u64| anyhow::bail!("disk full");
+    let err = land_inner(&rpc, &FakeSigner::default(), build, fast(), &refuse)
+        .await
+        .unwrap_err();
+    assert_eq!(err.to_string(), "disk full");
+    assert_eq!(rpc.sent(), Vec::<Vec<u8>>::new());
+}

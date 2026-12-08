@@ -461,6 +461,14 @@ pub trait Shadow {
     fn landings(&self) -> Option<mpsc::UnboundedReceiver<Landing>> {
         None
     }
+    /// Sends nothing for `trader` until `pending`, a live send an earlier run left without a
+    /// final status, settles.
+    async fn hold(&self, _trader: Pubkey, _pending: &crate::persist::PendingSend) {}
+    /// Whether `trader` has no send that may still land, settling a held one if the chain
+    /// says it has settled.
+    async fn release(&self, _trader: Pubkey) -> bool {
+        true
+    }
     /// Phoenix's margin for `trader` and its funding rate on `symbols` (Hawkeye). The world's
     /// `seq` and `after_shadow_fill` are left for it to set.
     async fn health(&self, _trader: Pubkey, _symbols: &[String]) -> anyhow::Result<HealthRead> {
@@ -517,14 +525,15 @@ impl Runtime {
     /// from [`DEMO_TAPE`], Phoenix's live mark feed, and `builder` as the Flight builder.
     /// Run from the repository root.
     pub fn mainnet(builder: Pubkey) -> anyhow::Result<Self> {
-        Self::mainnet_live(builder, None)
+        Self::mainnet_live(builder, None, None)
     }
 
     /// [`Runtime::mainnet`], sending for real for `live`'s traders through their Privy
-    /// wallets.
+    /// wallets, and keeping orders and pending sends in `store` across restarts.
     pub fn mainnet_live(
         builder: Pubkey,
         live: Option<(crate::live::LiveConfig, Arc<crate::privy::Privy>)>,
+        store: Option<Arc<crate::persist::Store>>,
     ) -> anyhow::Result<Self> {
         let metadata: &'static PhoenixMetadata = Box::leak(Box::new(
             crate::executor::metadata_from_json(&std::fs::read("data/exchange/exchange.json")?)?,
@@ -534,16 +543,18 @@ impl Runtime {
             tape: Arc::new(recorded_marks(&std::fs::read(DEMO_TAPE)?)?),
             trader: DEMO_TRADER.parse()?,
         };
-        Self::spawn(
+        let saved = store.clone();
+        Self::spawn_stored(
             move || {
-                let store = crate::executor::store_from_json(&snapshot)?;
+                let exchange = crate::executor::store_from_json(&snapshot)?;
                 Ok((
-                    ChainShadow::new(metadata, store, builder).with_live(live),
+                    ChainShadow::new(metadata, exchange, builder).with_live(live, saved),
                     LiveMarks::default(),
                 ))
             },
             metadata,
             demo,
+            store,
         )
     }
 
@@ -553,6 +564,21 @@ impl Runtime {
         make: impl FnOnce() -> anyhow::Result<(S, M)> + Send + 'static,
         metadata: &'static PhoenixMetadata,
         demo: DemoConfig,
+    ) -> anyhow::Result<Self>
+    where
+        S: Shadow + 'static,
+        M: MarkSource + 'static,
+    {
+        Self::spawn_stored(make, metadata, demo, None)
+    }
+
+    /// [`Runtime::spawn`], resuming the orders `store` kept and keeping every change there.
+    /// Before anything is sent for a trader, a send an earlier run left pending must settle.
+    pub fn spawn_stored<S, M>(
+        make: impl FnOnce() -> anyhow::Result<(S, M)> + Send + 'static,
+        metadata: &'static PhoenixMetadata,
+        demo: DemoConfig,
+        store: Option<Arc<crate::persist::Store>>,
     ) -> anyhow::Result<Self>
     where
         S: Shadow + 'static,
@@ -586,7 +612,7 @@ impl Runtime {
                         }
                     };
                     let _ = ready_tx.send(Ok(()));
-                    world::drive(shadow, marks, metadata, demo, cmd_rx, tx, v).await;
+                    world::drive(shadow, marks, metadata, demo, cmd_rx, tx, v, store).await;
                 });
             })?;
         ready_rx

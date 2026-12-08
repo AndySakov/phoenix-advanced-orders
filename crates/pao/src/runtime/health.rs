@@ -537,6 +537,7 @@ mod tests {
                 tx,
                 session: None,
                 views: None,
+                store: None,
             },
             "o",
         );
@@ -665,6 +666,7 @@ mod tests {
                 tx,
                 session: None,
                 views: None,
+                store: None,
             },
             "o",
         );
