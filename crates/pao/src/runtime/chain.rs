@@ -21,7 +21,9 @@ use crate::executor::{
     unsigned_transaction,
 };
 use crate::landing::Landed;
-use crate::live::{Attempt, Build, Gate, LiveConfig, LiveSim, Outcome, SimulateExact as _, Ticket, Wire};
+use crate::live::{
+    Attempt, Build, Gate, LiveConfig, LiveSim, Outcome, SimulateExact as _, Ticket, Wire,
+};
 use crate::mark::MarkTick;
 use crate::privy::Privy;
 use crate::rpc::SolanaRpc;
@@ -634,7 +636,12 @@ struct ChainWire {
 }
 
 impl ChainWire {
-    async fn simulate_live(&self, tx: &[u8], trader: Pubkey, symbol: &str) -> anyhow::Result<LiveSim> {
+    async fn simulate_live(
+        &self,
+        tx: &[u8],
+        trader: Pubkey,
+        symbol: &str,
+    ) -> anyhow::Result<LiveSim> {
         let sim = simulate_exact(&self.rpc, tx, &[trader]).await?;
         if let Some(e) = &sim.err {
             return Ok(LiveSim {
