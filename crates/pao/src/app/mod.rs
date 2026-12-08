@@ -498,10 +498,19 @@ async fn list_orders(
 
 async fn cancel_order(
     State(state): State<AppState>,
+    Extension(client): Extension<limit::Client>,
     Path(id): Path<String>,
 ) -> Result<Json<OrderView>, ApiError> {
     let order = {
         let mut inner = state.inner.lock().expect("unpoisoned");
+        // Only whoever placed an order may cancel it (until wallet sign-in exists, "whoever"
+        // is the client: the visitor's IP behind the tunnel).
+        if inner.placed_by.get(&id).is_some_and(|c| *c != client.0) {
+            return Err(ApiError(
+                StatusCode::FORBIDDEN,
+                format!("order {id} was placed by someone else"),
+            ));
+        }
         let o = inner
             .orders
             .get_mut(&id)

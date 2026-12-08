@@ -520,7 +520,8 @@ async fn a_client_holds_at_most_twenty_live_orders() {
         body["error"],
         "you have 20 live orders: cancel one to arm another"
     );
-    let (status, _) = call(&app, "DELETE", "/api/orders/o1", None).await;
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    let (status, _) = call_with(&app, "DELETE", "/api/orders/o1", None, &me).await;
     assert_eq!(status, StatusCode::OK);
     // Someone else can still arm on the same trader.
     let (status, _) = call_with(
@@ -532,4 +533,22 @@ async fn a_client_holds_at_most_twenty_live_orders() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn only_whoever_placed_an_order_can_cancel_it() {
+    let app = app();
+    let order = json!({ "trader": TRADER, "symbol": "SOL", "kind": "trailing", "params": { "trail_bps": 80 } });
+    let alice = [("cf-connecting-ip", "198.51.100.1")];
+    let mallory = [("cf-connecting-ip", "198.51.100.66")];
+    let (_, body) = call_with(&app, "POST", "/api/orders", Some(order), &alice).await;
+    assert_eq!(body["order_id"], "o1");
+    let (status, body) = call_with(&app, "DELETE", "/api/orders/o1", None, &mallory).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["error"], "order o1 was placed by someone else");
+    let (_, list) = call(&app, "GET", "/api/orders", None).await;
+    assert_eq!(list[0]["state"], "armed");
+    let (status, body) = call_with(&app, "DELETE", "/api/orders/o1", None, &alice).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["state"], "cancelled");
 }
