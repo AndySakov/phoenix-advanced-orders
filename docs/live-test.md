@@ -1,5 +1,7 @@
 # Live test steps
 
+The live instance runs origin/main at http://127.0.0.1:8400.
+
 ## [delegation]
 Until `pao app` serves `/api/delegate`, from `~/Code/rust/pao-live`:
 - `cargo run -q --bin pao -- delegation delegate 4oHE2SqJ4udbdGFWodYpBPFbb9GKa9icqT92h4f3zYMZ PFaQCgKcY7Zq46Svam4GPveopudgUUD8cTvTXjjpibG --app-key 11111111111111111111111111111112`
@@ -20,3 +22,13 @@ Until `pao app` serves the UI: `python3 -m http.server 8411 --bind 127.0.0.1 -d 
 - Ticket: Trail 6000 is refused ("1 to 5,000 bps", the server's range).
 - Builder fees: "What would a close pay?" with 10000 USDC of SOL shows Phoenix's taker fee and the builder's 5 bps of the rest. Before the fees route lands it says "the server returned no estimate". (failure case)
 - Positions with no Phoenix mark show "no mark", not 0.
+
+## app-server
+- http://127.0.0.1:8400/api/health: `mode: "shadow"`, the builder, `builder_onboarded: false`,
+  and `stubs` listing what is still stubbed.
+- http://127.0.0.1:8400/api/stream?trader=EqnDH7VgPmY4bbtgUkCirb4cy3DzfuX41W5r3dBdTurU: a
+  SOL mark arrives every second. Failure case: http://127.0.0.1:8400/api/stream answers 400
+  `give one of trader= or session=`.
+- `curl -XPOST -H 'content-type: application/json' -d '{"speed":16}' http://127.0.0.1:8400/api/demo`
+  returns a `session_id`; open `/api/stream?session=<id>` to see the tape's SOL and BTC marks.
+- http://127.0.0.1:8400/api/trader/not-a-key: 400 `trader is not a Solana address`.
