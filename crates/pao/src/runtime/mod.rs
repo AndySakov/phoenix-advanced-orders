@@ -13,6 +13,7 @@
 
 mod chain;
 mod machine;
+mod scale_out;
 mod world;
 
 use std::collections::BTreeMap;
@@ -30,6 +31,9 @@ use crate::trailing::PositionSide;
 
 /// The recording the demo replays.
 pub const DEMO_TAPE: &str = "data/marks/sol-btc-fresh-600s.det";
+
+/// When [`DEMO_TAPE`] was recorded.
+pub const DEMO_TAPE_RECORDED: &str = "2026-12-06";
 
 /// The demo's default trader: a public SOL long with a delegated position authority and a
 /// live native stop, used by the saved `pao demo` runs over the same recording.
@@ -70,6 +74,16 @@ pub enum OrderSpec {
     DrawdownGuard {
         max_loss_usdc: f64,
     },
+    ScaleOut {
+        levels: Vec<ScaleLevel>,
+    },
+}
+
+/// One `scale_out` level: close `pct` percent of the position (as armed) at `price`.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ScaleLevel {
+    pub price: f64,
+    pub pct: u8,
 }
 
 fn default_min_step() -> u64 {
@@ -93,6 +107,7 @@ impl OrderSpec {
             OrderSpec::Bracket { .. } => "bracket",
             OrderSpec::TimeExit { .. } => "time_exit",
             OrderSpec::DrawdownGuard { .. } => "drawdown_guard",
+            OrderSpec::ScaleOut { .. } => "scale_out",
         }
     }
 }
@@ -307,9 +322,14 @@ pub trait Shadow {
     async fn simulate(&self, who: &TraderInfo, tx: &Tx) -> SimResult;
 }
 
-/// Starts mark subscriptions: each mark of `symbols` goes to `out`.
+/// Mark subscriptions.
+#[allow(async_fn_in_trait)]
 pub trait MarkSource {
+    /// Starts sending each mark of `symbols` to `out`.
     fn subscribe(&mut self, symbols: &[String], out: mpsc::Sender<MarkTick>) -> anyhow::Result<()>;
+    /// Each of `symbols`' mark now, as far as it can tell within a few seconds (missing ones
+    /// are left out).
+    async fn latest(&mut self, symbols: &[String]) -> BTreeMap<String, f64>;
 }
 
 /// The demo's recording and default trader.
