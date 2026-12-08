@@ -24,6 +24,10 @@ Until the runtime is wired into `pao app` (PR #46), from a checkout:
    "bracket orders aren't in the runtime yet" (until [orders] #38); `DELETE /api/orders/ord-1`
    twice returns it `cancelled` both times.
 
+## Re-reading traders
+1. POST a SOL trailing order for a trader (e.g. 4jFc9m…): 200.
+2. Open a position in another market on that trader in Phoenix, or pick a trader that has one, then POST an order for that market: it arms; before this change it was refused "…has no X position" until the server restarted.
+3. Failure case: an order for a market the trader has no position in still returns 422 "…has no X position".
 ## Live backstops stop retrying
 1. Arm a tight live trailing order: POST `{"trader":"4jFc9mvciEyVPYmtRMkvt9x935i7K75uj55GwngHvMAF","symbol":"SOL","kind":"trailing","params":{"trail_bps":10}}` to `/api/orders` and watch `/api/stream?trader=4jFc9m…`.
 2. When SOL moves 0.1% against it, the stream shows `crossed`, then a `backstop` step and a failed `sim` (TraderCapabilityDenied) every ~8 s.

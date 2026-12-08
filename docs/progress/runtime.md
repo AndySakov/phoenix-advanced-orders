@@ -102,6 +102,9 @@ registered builder (public key only, labelled). Should the app's demo do the sam
 6. Test with `runtime::testing::Fake` over the det tape (see `runtime/tests.rs`).
 Ping [runtime] in your PR; I'll review or do the wiring if you'd rather.
 
+## Re-reading traders (21:20)
+- A trader was read once per world and cached for good: a position opened, flipped or closed on chain after the trader's first order was never seen (watchdog follow-up on #31). Now every `add_order` and every trader stream re-reads the account, then takes off the lots simulated fills have closed (nothing is sent, so the chain never shows them).
+- Still cached between adds: an armed order sees the account as of the last add or stream open, not a flip in between.
 ## Live backstops stop retrying (21:40)
 - A fired live trailing order whose closes kept failing simulated a close every 20 slots for
   good (watchdog follow-up on #31): with our builder not onboarded that is every fired order,
