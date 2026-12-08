@@ -1,0 +1,27 @@
+builder: stand-in E32qxm1PAH47vF3adQZR387PcSLseEYvuE9nPEy59pfJ (someone else's, public key only)
+  its trader account can receive Flight fees
+trader PFaQCgKcY7Zq46Svam4GPveopudgUUD8cTvTXjjpibG at slot 479072306: SOL Long 302 base lots
+  position authority 9MY9U5Vmoqo2Reb2PPBsAp1LP8piQURiS6K25ys4SthQ (signs; simulated, never sent)
+  level 56.5 30%: 90 lots of the 302 at arming
+  level 56.75 30%: 91 lots of the 302 at arming
+  level 57 40%: 121 lots of the 302 at arming
+live mark 59.2 at slot 479072310
+recording data/marks/sol-btc-600s.det: marks are the recording's; IOC limits are from today's mark 59.2, simulations run against the account and book as they are now
+
+slot 477548697  fired: SOL 56.53 reached 56.5; 90 lots owed; client order id 0x136865df0b4999202683e97b59464f61
+slot 477548698  close 90 of 302 lots reduce-only, limit 58.6080
+    sim at slot 479072311: ok, Some(190671) CU, 1 fill(s): [filled 90 lots for 53289000 quote lots], position after 212, builder fee 26635 quote lots from PFaQCgKcY7Zq46Svam4GPveopudgUUD8cTvTXjjpibG to 8yg2JR7UxPgyjkLrT35pCAtvJ5HfwsBMVLUzbqdsAvoM
+    the engine reads 212 lots next (302 less what the simulations filled; each simulation starts from the real 302)
+slot 477548699  taken: the position reads 212 lots; 2 level(s) left
+slot 477549475  fired: SOL 56.78 reached 56.75; 91 lots owed; client order id 0x18dcbd4f5b684f35660a0f4f342fbc8e
+slot 477549476  close 91 of 212 lots reduce-only, limit 58.6080
+    sim at slot 479072312: ok, Some(205133) CU, 1 fill(s): [filled 91 lots for 53881100 quote lots], position after 211, builder fee 26931 quote lots from PFaQCgKcY7Zq46Svam4GPveopudgUUD8cTvTXjjpibG to 8yg2JR7UxPgyjkLrT35pCAtvJ5HfwsBMVLUzbqdsAvoM
+    the engine reads 121 lots next (302 less what the simulations filled; each simulation starts from the real 302)
+slot 477549477  taken: the position reads 121 lots; 1 level(s) left
+slot 477550792  fired: SOL 57 reached 57; 121 lots owed; client order id 0xa585ec1e5ad8a9fcb70559e29a91a725
+slot 477550793  close 121 of 121 lots reduce-only, limit 58.6080
+    sim at slot 479072313: ok, Some(217956) CU, 1 fill(s): [filled 121 lots for 71644100 quote lots], position after 181, builder fee 35809 quote lots from PFaQCgKcY7Zq46Svam4GPveopudgUUD8cTvTXjjpibG to 8yg2JR7UxPgyjkLrT35pCAtvJ5HfwsBMVLUzbqdsAvoM
+    the engine reads 0 lots next (302 less what the simulations filled; each simulation starts from the real 302)
+slot 477550794  taken: the position reads 0 lots; 0 level(s) left
+
+3 simulated transaction(s) for 3 level(s); position at the end 0 lots (started 302); nothing sent
