@@ -196,6 +196,7 @@ pub fn router(state: AppState, web_dir: &std::path::Path) -> Router {
         .route("/api/sample-traders", get(sample_traders))
         .route("/api/delegate", post(delegate))
         .route("/api/revoke", post(revoke))
+        .route("/api/delegate/verify", post(verify_delegation))
         .route("/api/orders", post(create_order).get(list_orders))
         .route("/api/orders/{id}", delete(cancel_order))
         .route("/api/demo", post(demo))
@@ -402,16 +403,78 @@ async fn sample_traders(Query(q): Query<SymbolQuery>) -> Json<Vec<SampleTrader>>
     Json(stub::samples(q.symbol.as_deref().unwrap_or("SOL")))
 }
 
-async fn delegate(Json(req): Json<OwnerTrader>) -> Result<Json<Review>, ApiError> {
-    pubkey(&req.owner, "owner")?;
-    pubkey(&req.trader, "trader")?;
-    Ok(Json(stub::review("delegate")))
+async fn delegate(
+    State(state): State<AppState>,
+    Json(req): Json<OwnerTrader>,
+) -> Result<Json<crate::delegation::Review>, ApiError> {
+    let owner = pubkey(&req.owner, "owner")?;
+    let trader = pubkey(&req.trader, "trader")?;
+    let app_key = pubkey(&state.app_key, "app key")?;
+    let rpc = crate::rpc::SolanaRpc::from_env();
+    crate::delegation::prepare_delegate(&rpc, owner, trader, app_key)
+        .await
+        .map(Json)
+        .map_err(rpc_failed)
 }
 
-async fn revoke(Json(req): Json<OwnerTrader>) -> Result<Json<Review>, ApiError> {
-    pubkey(&req.owner, "owner")?;
-    pubkey(&req.trader, "trader")?;
-    Ok(Json(stub::review("revoke")))
+async fn revoke(Json(req): Json<OwnerTrader>) -> Result<Json<crate::delegation::Review>, ApiError> {
+    let owner = pubkey(&req.owner, "owner")?;
+    let trader = pubkey(&req.trader, "trader")?;
+    let rpc = crate::rpc::SolanaRpc::from_env();
+    crate::delegation::prepare_revoke(&rpc, owner, trader)
+        .await
+        .map(Json)
+        .map_err(rpc_failed)
+}
+
+#[derive(Deserialize)]
+struct VerifyRequest {
+    owner: String,
+    trader: String,
+    action: String,
+    signature: String,
+    reviewed_lamports_out: Option<u64>,
+}
+
+/// Reads a delegation or revoke the user's wallet sent back from chain.
+async fn verify_delegation(
+    State(state): State<AppState>,
+    Json(req): Json<VerifyRequest>,
+) -> Result<Json<crate::delegation::Landed>, ApiError> {
+    let owner = pubkey(&req.owner, "owner")?;
+    let trader = pubkey(&req.trader, "trader")?;
+    let action = match req.action.as_str() {
+        "delegate" => crate::delegation::Action::Delegate {
+            app_key: pubkey(&state.app_key, "app key")?,
+        },
+        "revoke" => crate::delegation::Action::Revoke,
+        other => return Err(bad(format!("action is delegate or revoke, not {other}"))),
+    };
+    if !bs58::decode(&req.signature)
+        .into_vec()
+        .is_ok_and(|s| s.len() == 64)
+    {
+        return Err(bad(format!("not a signature: {}", req.signature)));
+    }
+    let rpc = crate::rpc::SolanaRpc::from_env();
+    crate::delegation::verify(
+        &rpc,
+        owner,
+        trader,
+        action,
+        &req.signature,
+        req.reviewed_lamports_out,
+    )
+    .await
+    .map(Json)
+    .map_err(rpc_failed)
+}
+
+fn rpc_failed(e: anyhow::Error) -> ApiError {
+    ApiError(
+        StatusCode::BAD_GATEWAY,
+        format!("reading the chain failed: {e}"),
+    )
 }
 
 async fn create_order(
