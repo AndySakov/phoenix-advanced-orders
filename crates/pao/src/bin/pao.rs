@@ -764,6 +764,12 @@ async fn main() -> anyhow::Result<()> {
     if argv.first().map(String::as_str) == Some("delegation") {
         return delegation::run(argv[1..].to_vec()).await;
     }
+    if argv.first().map(String::as_str) == Some("app") {
+        return pao::app::run_cli(argv[1..].to_vec()).await;
+    }
+    if argv.first().map(String::as_str) == Some("account") {
+        return pao::account::cli(&argv[1..]).await;
+    }
     if argv.first().map(String::as_str) == Some("fees") {
         return pao::fees::run(argv[1..].to_vec()).await;
     }
