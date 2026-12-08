@@ -1,9 +1,11 @@
-//! `pao app`: the HTTP API and static UI for the user half of PAO, in shadow mode.
+//! `pao app`: the HTTP API and static UI of Ratchet (advanced orders for Phoenix), the user
+//! half of PAO, in shadow mode.
 //!
 //! JSON over HTTP (contract in `types.rs`), server-sent events on `/api/stream`, and the UI
 //! from `crates/pao/web/` at `/`. Nothing here signs or sends: delegate and revoke return an
 //! unsigned transaction for the user's own wallet, after checks and a simulation.
 
+mod limit;
 mod stub;
 pub mod types;
 
@@ -19,7 +21,7 @@ use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{delete, get, post};
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use futures::Stream;
 use serde::Deserialize;
 use serde_json::json;
@@ -34,13 +36,22 @@ use types::*;
 
 pub const DEFAULT_PORT: u16 = 8400;
 pub const GH_PAGES_ORIGIN: &str = "https://andysakov.github.io";
+pub const LANDING_ORIGIN: &str = "https://ratchet.teminife.com";
 const MAX_BODY: usize = 16 * 1024;
+const MAX_DEMOS: usize = 4;
+const MAX_DEMOS_PER_CLIENT: usize = 1;
+const MAX_STREAMS: usize = 200;
+const MAX_STREAMS_PER_CLIENT: usize = 8;
+const MAX_ORDERS: usize = 2_000;
+const MAX_LIVE_ORDERS_PER_CLIENT: usize = 20;
 const TAPE: &str = "data/marks/sol-btc-fresh-600s.det";
 
 pub struct Config {
     pub bind: std::net::IpAddr,
     pub port: u16,
     pub web_dir: PathBuf,
+    /// Public names this server answers to, e.g. through a Cloudflare Tunnel.
+    pub public_hosts: Vec<String>,
 }
 
 impl Default for Config {
@@ -49,6 +60,7 @@ impl Default for Config {
             bind: [127, 0, 0, 1].into(),
             port: DEFAULT_PORT,
             web_dir: PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/web")),
+            public_hosts: Vec::new(),
         }
     }
 }
@@ -67,16 +79,75 @@ pub struct AppState {
     /// The recorded tape's new marks (repeats dropped), with arrival ms, for the replay demo.
     tape: Arc<Vec<(u64, MarkTick)>>,
     app_key: String,
+    access: Arc<Access>,
+    limiter: Arc<limit::Limiter>,
+    demos: Arc<limit::Slots>,
+    streams: Arc<limit::Slots>,
+}
+
+/// Who may call: the `Host` values this server answers to (anything else is DNS
+/// rebinding), and the browser origins that may call it cross-site.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Access {
+    hosts: Vec<String>,
+    origins: Vec<String>,
+}
+
+impl Access {
+    /// A server on `bind:port`, also reachable as each of `public_hosts` over https.
+    pub fn new(bind: std::net::IpAddr, port: u16, public_hosts: &[String]) -> Self {
+        let mut hosts = vec![format!("127.0.0.1:{port}"), format!("localhost:{port}")];
+        if !bind.is_loopback() && !bind.is_unspecified() {
+            hosts.push(SocketAddr::new(bind, port).to_string());
+        }
+        let mut origins = vec![GH_PAGES_ORIGIN.to_string(), LANDING_ORIGIN.to_string()];
+        for h in public_hosts {
+            hosts.push(h.clone());
+            origins.push(format!("https://{h}"));
+        }
+        Self { hosts, origins }
+    }
+
+    pub fn host_ok(&self, host: &str) -> bool {
+        self.hosts.iter().any(|h| h == host)
+    }
+
+    /// The listed sites, and pages served from this machine.
+    pub fn origin_ok(&self, origin: &str) -> bool {
+        self.origins.iter().any(|o| o == origin)
+            || ["http://127.0.0.1:", "http://localhost:"].iter().any(|p| {
+                origin
+                    .strip_prefix(p)
+                    .is_some_and(|port| port.parse::<u16>().is_ok())
+            })
+    }
+}
+
+/// A public host name as given to `--public-host`: a bare DNS name, lowercased.
+pub fn public_host(s: &str) -> anyhow::Result<String> {
+    let h = s.trim().to_ascii_lowercase();
+    anyhow::ensure!(
+        !h.is_empty()
+            && h.len() <= 253
+            && h.split('.').count() >= 2
+            && h.split('.')
+                .all(|l| !l.is_empty() && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')),
+        "--public-host takes a bare name like ratchet-app.teminife.com, got {s:?}"
+    );
+    Ok(h)
 }
 
 #[derive(Default)]
 struct Inner {
     orders: BTreeMap<String, OrderView>,
+    /// Who placed each order, for the per-client cap.
+    placed_by: BTreeMap<String, String>,
     next_id: u64,
+    next_session: u64,
 }
 
 impl AppState {
-    pub fn new(tape: Vec<(u64, MarkTick)>, app_key: Pubkey) -> Self {
+    pub fn new(tape: Vec<(u64, MarkTick)>, app_key: Pubkey, access: Access) -> Self {
         // The feed repeats each market's last mark about every 50 ms: keep only new ones.
         let mut seen: BTreeMap<String, (u64, u32)> = BTreeMap::new();
         let tape = tape
@@ -91,6 +162,10 @@ impl AppState {
             events: broadcast::channel(1024).0,
             tape: Arc::new(tape),
             app_key: app_key.to_string(),
+            access: Arc::new(access),
+            limiter: Arc::default(),
+            demos: limit::Slots::new(MAX_DEMOS_PER_CLIENT, MAX_DEMOS),
+            streams: limit::Slots::new(MAX_STREAMS_PER_CLIENT, MAX_STREAMS),
         }
     }
 
@@ -128,37 +203,95 @@ pub fn router(state: AppState, web_dir: &std::path::Path) -> Router {
         .route("/api/stream", get(stream))
         .route("/api/fees", get(fees))
         .layer(RequestBodyLimitLayer::new(MAX_BODY))
-        .layer(cors());
+        .layer(cors(state.access.clone()));
     let app = if web_dir.join("index.html").is_file() {
         api.fallback_service(ServeDir::new(web_dir))
     } else {
         api.route("/", get(no_ui))
     };
-    app.with_state(state)
+    app.layer(axum::middleware::from_fn_with_state(state.clone(), guard))
+        .with_state(state)
 }
 
-fn cors() -> CorsLayer {
+/// Refuses a request whose `Host` isn't this server (DNS rebinding), a state-changing
+/// request from a browser page on another site (CSRF; a request without `Origin` isn't from
+/// a page, so it passes), and a client over its rate.
+async fn guard(
+    State(state): State<AppState>,
+    mut req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let peer = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<SocketAddr>>()
+        .map(|c| c.0);
+    match check(&state, req.method(), req.uri().path(), req.headers(), peer) {
+        Ok(client) => {
+            req.extensions_mut().insert(client);
+            next.run(req).await
+        }
+        Err(refused) => refused,
+    }
+}
+
+fn check(
+    state: &AppState,
+    method: &Method,
+    path: &str,
+    headers: &axum::http::HeaderMap,
+    peer: Option<SocketAddr>,
+) -> Result<limit::Client, Response> {
+    let header = |name| headers.get(name).and_then(|v| v.to_str().ok());
+    let mut host = headers.get_all(header::HOST).iter();
+    let one_host = match (host.next(), host.next()) {
+        (Some(h), None) => h.to_str().ok(),
+        _ => None,
+    };
+    if !one_host.is_some_and(|h| state.access.host_ok(h)) {
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            format!("forbidden host: open http://{}", state.access.hosts[0]),
+        )
+        .into_response());
+    }
+    let changes = ![Method::GET, Method::HEAD, Method::OPTIONS].contains(method);
+    if changes && header(header::ORIGIN).is_some_and(|o| !state.access.origin_ok(o)) {
+        return Err(ApiError(StatusCode::FORBIDDEN, "forbidden origin".into()).into_response());
+    }
+    let client = limit::Client::of(
+        peer,
+        header(axum::http::HeaderName::from_static("cf-connecting-ip")),
+    );
+    if let Err(secs) = state.limiter.take(
+        &client.0,
+        limit::Class::of(method, path),
+        std::time::Instant::now(),
+    ) {
+        let mut r = ApiError(
+            StatusCode::TOO_MANY_REQUESTS,
+            format!("too many requests: try again in {secs} s"),
+        )
+        .into_response();
+        r.headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from(secs));
+        return Err(r);
+    }
+    Ok(client)
+}
+
+fn cors(access: Arc<Access>) -> CorsLayer {
     CorsLayer::new()
-        .allow_origin(AllowOrigin::predicate(|origin: &HeaderValue, _| {
-            origin.to_str().is_ok_and(allowed_origin)
+        .allow_origin(AllowOrigin::predicate(move |origin: &HeaderValue, _| {
+            origin.to_str().is_ok_and(|o| access.origin_ok(o))
         }))
         .allow_methods([Method::GET, Method::POST, Method::DELETE])
         .allow_headers([header::CONTENT_TYPE])
 }
 
-/// The gh-pages site and pages served from this machine may call the API from a browser.
-pub fn allowed_origin(origin: &str) -> bool {
-    origin == GH_PAGES_ORIGIN
-        || ["http://127.0.0.1:", "http://localhost:"].iter().any(|p| {
-            origin
-                .strip_prefix(p)
-                .is_some_and(|port| port.parse::<u16>().is_ok())
-        })
-}
+const USAGE: &str =
+    "usage: pao app [--port 8400] [--bind 127.0.0.1] [--web DIR] [--public-host NAME]...";
 
-const USAGE: &str = "usage: pao app [--port 8400] [--bind 127.0.0.1] [--web DIR]";
-
-/// `pao app [--port N] [--bind ADDR] [--web DIR]`.
+/// `pao app [--port N] [--bind ADDR] [--web DIR] [--public-host NAME]...`.
 pub async fn run_cli(mut args: Vec<String>) -> anyhow::Result<()> {
     let mut take = |flag: &str| -> anyhow::Result<Option<String>> {
         let Some(i) = args.iter().position(|a| a == flag) else {
@@ -179,6 +312,9 @@ pub async fn run_cli(mut args: Vec<String>) -> anyhow::Result<()> {
     if let Some(w) = take("--web")? {
         config.web_dir = w.into();
     }
+    while let Some(h) = take("--public-host")? {
+        config.public_hosts.push(public_host(&h)?);
+    }
     anyhow::ensure!(args.is_empty(), "{USAGE}");
     serve(config).await
 }
@@ -186,13 +322,29 @@ pub async fn run_cli(mut args: Vec<String>) -> anyhow::Result<()> {
 pub async fn serve(config: Config) -> anyhow::Result<()> {
     let tape = tape_marks(&std::fs::read(TAPE)?)?;
     let app_key = crate::delegate::delegate_pubkey(std::path::Path::new("keys"))?;
-    let state = AppState::new(tape, app_key);
+    let access = Access::new(config.bind, config.port, &config.public_hosts);
+    let state = AppState::new(tape, app_key, access);
+    // The first sample scan takes about 30 s on public RPC: start it now so it's cached by the
+    // time someone opens the read-only demo.
+    tokio::spawn(async {
+        if let Ok(metadata) = crate::account::exchange_metadata() {
+            let rpc = crate::rpc::SolanaRpc::from_env();
+            let _ = crate::account::sample_traders(&rpc, metadata, "SOL", 10).await;
+        }
+    });
     let app = router(state, &config.web_dir);
     let addr = SocketAddr::new(config.bind, config.port);
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    println!("PAO app (shadow mode): http://{addr}");
+    println!("Ratchet, advanced orders for Phoenix (shadow mode): http://{addr}");
+    for h in &config.public_hosts {
+        println!("  also answering as https://{h}");
+    }
     println!("Every transaction is simulated against mainnet; nothing is sent from here.");
-    axum::serve(listener, app).await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await?;
     Ok(())
 }
 
@@ -221,7 +373,8 @@ fn now_ms() -> u64 {
 
 async fn no_ui() -> Html<&'static str> {
     Html(
-        "<!doctype html><title>PAO</title><p>PAO app server, shadow mode. The UI isn't built \
+        "<!doctype html><title>Ratchet</title><p>Ratchet, advanced orders for Phoenix. Shadow \
+         mode: every transaction is simulated against mainnet; nothing is sent. The UI isn't built \
          yet (crates/pao/web/index.html). The API is at <a href=/api/health>/api/health</a>.",
     )
 }
@@ -237,16 +390,41 @@ async fn health(State(state): State<AppState>) -> Json<Health> {
     })
 }
 
-async fn wallet_traders(Path(owner): Path<String>) -> Result<Json<Vec<TraderView>>, ApiError> {
-    let owner = pubkey(&owner, "owner")?;
-    Ok(Json(vec![stub::trader(owner)]))
+/// A chain or Phoenix API read that failed upstream: 502 with the reason.
+fn upstream(e: anyhow::Error) -> ApiError {
+    ApiError(StatusCode::BAD_GATEWAY, format!("{e:#}"))
 }
 
-async fn trader(Path(trader): Path<String>) -> Result<Json<TraderView>, ApiError> {
+async fn wallet_traders(
+    State(state): State<AppState>,
+    Path(owner): Path<String>,
+) -> Result<Json<Vec<TraderView>>, ApiError> {
+    let owner = pubkey(&owner, "owner")?;
+    let metadata = crate::account::exchange_metadata().map_err(upstream)?;
+    let rpc = crate::rpc::SolanaRpc::from_env();
+    let views = crate::account::read_wallet(&rpc, metadata, owner, state.app_key.parse().ok())
+        .await
+        .map_err(upstream)?;
+    Ok(Json(views.into_iter().map(Into::into).collect()))
+}
+
+async fn trader(
+    State(state): State<AppState>,
+    Path(trader): Path<String>,
+) -> Result<Json<TraderView>, ApiError> {
     let trader = pubkey(&trader, "trader")?;
-    let mut t = stub::trader(stub::OWNER.parse().expect("valid"));
-    t.trader = trader.to_string();
-    Ok(Json(t))
+    let metadata = crate::account::exchange_metadata().map_err(upstream)?;
+    let rpc = crate::rpc::SolanaRpc::from_env();
+    crate::account::read_trader(&rpc, metadata, trader, state.app_key.parse().ok())
+        .await
+        .map_err(upstream)?
+        .map(|v| Json(v.into()))
+        .ok_or_else(|| {
+            ApiError(
+                StatusCode::NOT_FOUND,
+                format!("no Phoenix trader account at {trader}"),
+            )
+        })
 }
 
 #[derive(Deserialize)]
@@ -254,8 +432,17 @@ struct SymbolQuery {
     symbol: Option<String>,
 }
 
-async fn sample_traders(Query(q): Query<SymbolQuery>) -> Json<Vec<SampleTrader>> {
-    Json(stub::samples(q.symbol.as_deref().unwrap_or("SOL")))
+async fn sample_traders(Query(q): Query<SymbolQuery>) -> Result<Json<Vec<SampleTrader>>, ApiError> {
+    let symbol = q.symbol.as_deref().unwrap_or("SOL");
+    let metadata = crate::account::exchange_metadata().map_err(upstream)?;
+    if metadata.get_market(symbol).is_none() {
+        return Err(bad(format!("unknown market {symbol}")));
+    }
+    let rpc = crate::rpc::SolanaRpc::from_env();
+    let samples = crate::account::sample_traders(&rpc, metadata, symbol, 10)
+        .await
+        .map_err(upstream)?;
+    Ok(Json(samples.into_iter().map(Into::into).collect()))
 }
 
 async fn delegate(
@@ -334,6 +521,7 @@ fn rpc_failed(e: anyhow::Error) -> ApiError {
 
 async fn create_order(
     State(state): State<AppState>,
+    Extension(client): Extension<limit::Client>,
     Json(req): Json<NewOrder>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let trader = pubkey(&req.trader, "trader")?.to_string();
@@ -344,6 +532,34 @@ async fn create_order(
     }
     let order = {
         let mut inner = state.inner.lock().expect("unpoisoned");
+        let live = |o: &OrderView| matches!(o.state, OrderState::Armed | OrderState::Fired);
+        let mine = inner
+            .placed_by
+            .iter()
+            .filter(|(id, c)| **c == client.0 && inner.orders.get(*id).is_some_and(live))
+            .count();
+        if mine >= MAX_LIVE_ORDERS_PER_CLIENT {
+            return Err(ApiError(
+                StatusCode::TOO_MANY_REQUESTS,
+                format!(
+                    "you have {MAX_LIVE_ORDERS_PER_CLIENT} live orders: cancel one to arm another"
+                ),
+            ));
+        }
+        if inner.orders.len() >= MAX_ORDERS {
+            // Forget the oldest finished order to make room; refuse if every one is live.
+            let oldest = inner
+                .orders
+                .values()
+                .filter(|o| !live(o))
+                .min_by_key(|o| o.created_ms)
+                .map(|o| o.order_id.clone())
+                .ok_or_else(|| {
+                    ApiError(StatusCode::SERVICE_UNAVAILABLE, "order book is full".into())
+                })?;
+            inner.orders.remove(&oldest);
+            inner.placed_by.remove(&oldest);
+        }
         inner.next_id += 1;
         let order = OrderView {
             order_id: format!("o{}", inner.next_id),
@@ -355,6 +571,9 @@ async fn create_order(
             created_ms: now_ms(),
         };
         inner.orders.insert(order.order_id.clone(), order.clone());
+        inner
+            .placed_by
+            .insert(order.order_id.clone(), client.0.clone());
         order
     };
     let id = order.order_id.clone();
@@ -384,10 +603,19 @@ async fn list_orders(
 
 async fn cancel_order(
     State(state): State<AppState>,
+    Extension(client): Extension<limit::Client>,
     Path(id): Path<String>,
 ) -> Result<Json<OrderView>, ApiError> {
     let order = {
         let mut inner = state.inner.lock().expect("unpoisoned");
+        // Only whoever placed an order may cancel it (until wallet sign-in exists, "whoever"
+        // is the client: the visitor's IP behind the tunnel).
+        if inner.placed_by.get(&id).is_some_and(|c| *c != client.0) {
+            return Err(ApiError(
+                StatusCode::FORBIDDEN,
+                format!("order {id} was placed by someone else"),
+            ));
+        }
         let o = inner
             .orders
             .get_mut(&id)
@@ -409,9 +637,9 @@ async fn cancel_order(
 
 async fn demo(
     State(state): State<AppState>,
-    body: Option<Json<DemoRequest>>,
+    Extension(client): Extension<limit::Client>,
+    Json(req): Json<DemoRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let req = body.map(|b| b.0).unwrap_or_default();
     if let Some(t) = &req.trader {
         pubkey(t, "trader")?;
     }
@@ -419,8 +647,29 @@ async fn demo(
     if !(speed.is_finite() && (0.5..=64.0).contains(&speed)) {
         return Err(bad("speed must be 0.5..=64"));
     }
-    let session_id = format!("s{}", now_ms());
-    tokio::spawn(stub::replay_marks(state.clone(), session_id.clone(), speed));
+    let slot = state.demos.take(&client).map_err(|r| {
+        ApiError(
+            StatusCode::TOO_MANY_REQUESTS,
+            match r {
+                limit::Refused::Client => {
+                    "your demo is still running: watch it or wait for it to end".into()
+                }
+                limit::Refused::Everyone => {
+                    format!("{MAX_DEMOS} demos are already running: wait for one to finish")
+                }
+            },
+        )
+    })?;
+    let session_id = {
+        let mut inner = state.inner.lock().expect("unpoisoned");
+        inner.next_session += 1;
+        format!("s{}", inner.next_session)
+    };
+    let (s, id) = (state.clone(), session_id.clone());
+    tokio::spawn(async move {
+        stub::replay_marks(s, id, speed).await;
+        drop(slot);
+    });
     Ok(Json(json!({ "session_id": session_id })))
 }
 
@@ -432,6 +681,7 @@ struct StreamQuery {
 
 async fn stream(
     State(state): State<AppState>,
+    Extension(client): Extension<limit::Client>,
     Query(q): Query<StreamQuery>,
 ) -> Result<Sse<impl Stream<Item = Result<SseEvent, Infallible>>>, ApiError> {
     let topic = match (q.trader, q.session) {
@@ -439,6 +689,16 @@ async fn stream(
         (None, Some(s)) => Topic::Session(s),
         _ => return Err(bad("give one of trader= or session=")),
     };
+    let slot = state.streams.take(&client).map_err(|r| match r {
+        limit::Refused::Client => ApiError(
+            StatusCode::TOO_MANY_REQUESTS,
+            format!("you have {MAX_STREAMS_PER_CLIENT} streams open: close one"),
+        ),
+        limit::Refused::Everyone => ApiError(
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("{MAX_STREAMS} streams are open: try again shortly"),
+        ),
+    })?;
     let rx = state.events.subscribe();
     let ticker = matches!(topic, Topic::Trader(_)).then(|| {
         let mut i = tokio::time::interval(Duration::from_secs(1));
@@ -446,8 +706,8 @@ async fn stream(
         i
     });
     let s = futures::stream::unfold(
-        (rx, ticker, 0usize, state, topic),
-        |(mut rx, mut ticker, mut n, state, topic)| async move {
+        (rx, ticker, 0usize, state, topic, slot),
+        |(mut rx, mut ticker, mut n, state, topic, slot)| async move {
             loop {
                 let next = tokio::select! {
                     r = rx.recv() => match r {
@@ -462,7 +722,7 @@ async fn stream(
                 };
                 if let Some(e) = next {
                     let sse = SseEvent::default().data(serde_json::to_string(&e).expect("json"));
-                    return Some((Ok(sse), (rx, ticker, n, state, topic)));
+                    return Some((Ok(sse), (rx, ticker, n, state, topic, slot)));
                 }
             }
         },
