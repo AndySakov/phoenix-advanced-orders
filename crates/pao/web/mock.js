@@ -84,7 +84,7 @@ export function createMock() {
       if (b.kind !== "drawdown_guard" && !t.positions.some((p) => p.symbol === b.symbol)) throw new Error(`no ${b.symbol} position on this trader`);
       if ((b.kind === "trailing" || b.kind === "bracket") && !(b.params.trail_bps >= 1 && b.params.trail_bps <= 5000)) throw new Error("trail_bps must be between 1 and 5000");
       const id = `ord-${++seq}`;
-      const o = { view: { order_id: id, trader: b.trader, symbol: b.symbol, kind: b.kind, params: b.params, state: "armed", detail: "armed in shadow mode", created_ms: Date.now() }, high: null, stop: null, last: 0 };
+      const o = { view: { order_id: id, trader: b.trader, symbol: b.symbol, kind: b.kind, params: b.params, state: "armed", detail: "armed", created_ms: Date.now() }, high: null, stop: null, last: 0 };
       orders.set(id, o);
       emit({ type: "order", order: orderView(o) });
       return { order_id: id };
@@ -164,7 +164,7 @@ export function createMock() {
     o.view.state = "fired"; o.view.detail = why;
     emit({ type: "step", order_id: o.view.order_id, kind: o.view.kind, step: "fired", slot, detail: why });
     emit({ type: "sim", order_id: o.view.order_id, ok: true, units: 88120, error: null, fill: { lots, avg_price: m, quote_usdc: quote, phoenix_fee_usdc: pfee, builder_fee_usdc: bfee }, stop_after: null });
-    o.view.state = "done"; o.view.detail = `${why}; closed ${pct}% in simulation`;
+    o.view.state = "done"; o.view.detail = `${why}; closed ${pct}%`;
     emit({ type: "order", order: orderView(o) });
   }
   setInterval(step, 500);
