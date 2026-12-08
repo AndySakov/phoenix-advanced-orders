@@ -1,4 +1,4 @@
-//! `pao app`: the HTTP API and static UI of Ratchet (advanced orders for Phoenix), the user
+//! `pao app`: the HTTP API and static UI of Ratchet (smart orders for Phoenix), the user
 //! half of PAO, in shadow mode.
 //!
 //! JSON over HTTP (contract in `types.rs`), server-sent events on `/api/stream`, and the UI
@@ -376,7 +376,7 @@ pub async fn serve(config: Config) -> anyhow::Result<()> {
     let app = router(state, &config.web_dir);
     let addr = SocketAddr::new(config.bind, config.port);
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    println!("Ratchet, advanced orders for Phoenix (shadow mode): http://{addr}");
+    println!("Ratchet, smart orders for Phoenix (shadow mode): http://{addr}");
     for h in &config.public_hosts {
         println!("  also answering as https://{h}");
     }
@@ -408,7 +408,7 @@ fn pubkey(s: &str, what: &str) -> Result<Pubkey, ApiError> {
 
 async fn no_ui() -> Html<&'static str> {
     Html(
-        "<!doctype html><title>Ratchet</title><p>Ratchet, advanced orders for Phoenix. Shadow \
+        "<!doctype html><title>Ratchet</title><p>Ratchet, smart orders for Phoenix. Shadow \
          mode: every transaction is simulated against mainnet; nothing is sent. The UI isn't built \
          yet (crates/pao/web/index.html). The API is at <a href=/api/health>/api/health</a>.",
     )
