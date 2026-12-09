@@ -195,9 +195,10 @@ fn owner_session() -> Arc<super::super::auth::Auth> {
     let owner: solana_pubkey::Pubkey = TRADER.parse().unwrap();
     let auth = super::super::auth::Auth::new(
         Arc::new(move |_| Box::pin(async move { Ok(Some(owner)) })),
+        Arc::new(move |_| Box::pin(async move { Ok(vec![owner]) })),
         Arc::new(|| 0),
     );
-    auth.insert_session(SESSION, owner, ORIGIN);
+    auth.insert_session(SESSION, owner, ORIGIN, &[TRADER]);
     Arc::new(auth)
 }
 

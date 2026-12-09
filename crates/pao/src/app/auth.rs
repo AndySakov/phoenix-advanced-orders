@@ -9,11 +9,14 @@
 //!    owner's. Only then is the nonce recorded as used. The answer sets [`COOKIE`]: httpOnly,
 //!    Secure, SameSite=Strict, good for [`SESSION_TTL_MS`], bound to the owner wallet and to
 //!    the Origin that signed in.
-//! 4. A request that needs the owner carries the cookie from that same Origin, and the
-//!    trader's on-chain owner (read at most [`OWNER_TTL_MS`] ago) must be the session's
-//!    wallet, so an owner change ends access within that time.
+//!    The wallet's trader accounts are read from chain at this point: a wallet that owns none
+//!    gets no session, and the session covers only those traders.
+//! 4. A request that needs the owner carries the cookie from that same Origin, the trader
+//!    must be one of the session's, and its on-chain owner (read at most [`OWNER_TTL_MS`]
+//!    ago) must still be the session's wallet, so an owner change ends access within that
+//!    time. Nothing else is looked up for a signed-in wallet.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
 use axum::extract::State;
@@ -37,6 +40,9 @@ pub const OWNER_TTL_MS: u64 = 30_000;
 /// Reads a trader account's owner wallet from chain; `None`: no such trader.
 pub type OwnerOf =
     Arc<dyn Fn(Pubkey) -> BoxFuture<'static, anyhow::Result<Option<Pubkey>>> + Send + Sync>;
+/// Reads the trader accounts a wallet owns from chain.
+pub type TradersOf =
+    Arc<dyn Fn(Pubkey) -> BoxFuture<'static, anyhow::Result<Vec<Pubkey>>> + Send + Sync>;
 /// Unix milliseconds.
 pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
 
@@ -46,10 +52,13 @@ pub struct Session {
     /// The page origin that signed in; requests from any other are refused.
     pub origin: String,
     pub expires_ms: u64,
+    /// The traders the wallet owned at sign-in: the only ones the session reaches.
+    pub traders: BTreeSet<Pubkey>,
 }
 
 pub struct Auth {
     owner_of: OwnerOf,
+    traders_of: TradersOf,
     clock: Clock,
     /// Keys the challenges' HMACs; drawn at start, so a restart voids sign-ins in progress.
     key: [u8; 32],
@@ -61,9 +70,10 @@ pub struct Auth {
 }
 
 impl Auth {
-    pub fn new(owner_of: OwnerOf, clock: Clock) -> Self {
+    pub fn new(owner_of: OwnerOf, traders_of: TradersOf, clock: Clock) -> Self {
         Self {
             owner_of,
+            traders_of,
             clock,
             key: random_bytes(),
             used: Mutex::default(),
@@ -82,6 +92,17 @@ impl Auth {
                     Ok(crate::account::read_trader(&rpc, metadata, trader, None)
                         .await?
                         .map(|v| v.owner))
+                })
+            }),
+            Arc::new(|owner| {
+                Box::pin(async move {
+                    let metadata = crate::account::exchange_metadata()?;
+                    let rpc = crate::rpc::SolanaRpc::from_env();
+                    Ok(crate::account::read_wallet(&rpc, metadata, owner, None)
+                        .await?
+                        .into_iter()
+                        .map(|v| v.trader)
+                        .collect())
                 })
             }),
             Arc::new(now_ms),
@@ -125,6 +146,16 @@ impl Auth {
     ) -> Result<Session, ApiError> {
         let s = self.session_of(headers)?;
         let trader = pubkey(trader, "trader")?;
+        // No chain read for a trader the wallet didn't own at sign-in.
+        if !s.traders.contains(&trader) {
+            return Err(ApiError(
+                StatusCode::FORBIDDEN,
+                format!(
+                    "{} didn't own trader {trader} when it signed in: if it does now, sign in again",
+                    s.owner
+                ),
+            ));
+        }
         match self.owner_now(trader).await {
             Ok(Some(o)) if o == s.owner => Ok(s),
             Ok(Some(o)) => Err(ApiError(
@@ -181,7 +212,7 @@ impl Auth {
         }
     }
 
-    fn session(
+    async fn session(
         &self,
         domain: &str,
         origin: Option<&str>,
@@ -234,11 +265,31 @@ impl Auth {
             }
             used.insert(fields.nonce, fields.expires_ms);
         }
+        let traders: BTreeSet<Pubkey> = (self.traders_of)(fields.owner)
+            .await
+            .map_err(|e| {
+                ApiError(
+                    StatusCode::BAD_GATEWAY,
+                    format!("couldn't read {}'s trader accounts: {e:#}", fields.owner),
+                )
+            })?
+            .into_iter()
+            .collect();
+        if traders.is_empty() {
+            return Err(ApiError(
+                StatusCode::FORBIDDEN,
+                format!(
+                    "{} owns no Phoenix trader account: open one at Phoenix, then sign in",
+                    fields.owner
+                ),
+            ));
+        }
         let token = hex(&random_bytes());
         let s = Session {
             owner: fields.owner,
             origin: origin.to_string(),
             expires_ms: now + SESSION_TTL_MS,
+            traders,
         };
         let mut sessions = self.sessions.lock().expect("unpoisoned");
         sessions.retain(|_, s| s.expires_ms > now);
@@ -457,13 +508,15 @@ async fn session(
     Json(req): Json<SessionRequest>,
 ) -> Result<Response, ApiError> {
     let origin = headers.get(header::ORIGIN).and_then(|o| o.to_str().ok());
-    let (token, s) = auth.session(
-        domain(&headers),
-        origin,
-        &req.message,
-        &req.mac,
-        &req.signature,
-    )?;
+    let (token, s) = auth
+        .session(
+            domain(&headers),
+            origin,
+            &req.message,
+            &req.mac,
+            &req.signature,
+        )
+        .await?;
     let mut r = Json(SessionView {
         owner: s.owner.to_string(),
         expires_ms: s.expires_ms,
@@ -498,13 +551,14 @@ async fn sign_out(State(auth): State<Arc<Auth>>, headers: HeaderMap) -> Response
 #[cfg(test)]
 impl Auth {
     /// A live session of `owner` under `token`, signed in from `origin`, without signing.
-    pub fn insert_session(&self, token: &str, owner: Pubkey, origin: &str) {
+    pub fn insert_session(&self, token: &str, owner: Pubkey, origin: &str, traders: &[&str]) {
         self.sessions.lock().expect("unpoisoned").insert(
             token.into(),
             Session {
                 owner,
                 origin: origin.into(),
                 expires_ms: u64::MAX,
+                traders: traders.iter().map(|t| t.parse().expect("pubkey")).collect(),
             },
         );
     }
