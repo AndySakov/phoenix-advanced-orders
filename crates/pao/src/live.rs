@@ -413,6 +413,8 @@ fn check_resting(c: &Check, after: i64, closing: Side) -> Result<(), String> {
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct LiveSim {
     pub error: Option<String>,
+    /// `error` is the network's, not a program's: see [`Outcome::retry`].
+    pub retry: bool,
     pub units: Option<u64>,
     /// The trader's base lots in the market after.
     pub position_after: Option<i64>,
@@ -1037,9 +1039,21 @@ pub struct Outcome {
     pub refused: Option<String>,
     /// Why landing failed after the guards passed.
     pub error: Option<String>,
+    /// Nothing was sent because the network failed (an RPC error, or a blockhash it didn't
+    /// recognise): the same send may go through later. A refusal by a program or a limit is
+    /// not one.
+    pub retry: bool,
 }
 
 impl Outcome {
+    /// Not sent: the network failed before the send, so trying again may work.
+    pub fn unreached(why: String) -> Self {
+        Self {
+            retry: true,
+            ..Self::refused(why)
+        }
+    }
+
     pub fn refused(why: String) -> Self {
         warn(&format!("not sent: {why}"));
         Self {
@@ -1047,6 +1061,7 @@ impl Outcome {
             status: None,
             refused: Some(why),
             error: None,
+            retry: false,
         }
     }
 
@@ -1085,16 +1100,21 @@ pub async fn prepare<W: Wire>(
     let blockhash = wire
         .latest_blockhash()
         .await
-        .map_err(|e| Outcome::refused(format!("couldn't read a blockhash: {e:#}")))?;
+        .map_err(|e| Outcome::unreached(format!("couldn't read a blockhash: {e:#}")))?;
     let unsigned = crate::landing::wire(&live_transaction(&a.ixs, a.signer, blockhash));
     let market_orders = market_orders(&unsigned).map_err(Outcome::refused)?;
     let conditional_orders = conditional_orders(&unsigned).map_err(Outcome::refused)?;
     let sim = wire
         .simulate(&unsigned, a.trader, &symbol)
         .await
-        .map_err(|e| Outcome::refused(format!("couldn't simulate: {e:#}")))?;
+        .map_err(|e| Outcome::unreached(format!("couldn't simulate: {e:#}")))?;
     if let Some(e) = sim.error {
-        return Err(Outcome::refused(format!("the simulation failed: {e}")));
+        let why = format!("the simulation failed: {e}");
+        return Err(if sim.retry {
+            Outcome::unreached(why)
+        } else {
+            Outcome::refused(why)
+        });
     }
     let check = Check {
         trader: a.trader,
@@ -1164,6 +1184,7 @@ pub fn outcome(landed: anyhow::Result<Landed>) -> Outcome {
                 signature: Some(l.signature),
                 status: Some(status.into()),
                 refused: None,
+                retry: false,
             }
         }
         Err(e) => {
@@ -1178,6 +1199,11 @@ pub fn outcome(landed: anyhow::Result<Landed>) -> Outcome {
                 status: Some(status.into()),
                 refused: None,
                 error: Some(format!("{e:#}")),
+                // Both blockhashes expired and nothing landed: the network's doing.
+                retry: matches!(
+                    e.downcast_ref::<LandError>(),
+                    Some(LandError::Expired { .. })
+                ),
             }
         }
     }

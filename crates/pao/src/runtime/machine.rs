@@ -74,6 +74,11 @@ pub(crate) trait Machine {
     /// read from chain after (index, trigger), `None` if the read doesn't show it. An order
     /// that replaces its stop replaces this one next.
     fn on_stop_landed(&mut self, _symbol: &str, _stop: Option<(u8, u64)>) {}
+    /// `tx` wasn't sent because the network failed (`why`). Returns whether this order tries
+    /// again by itself; if not, it stops.
+    fn on_unsent(&mut self, _tx: &Tx, _why: &str) -> bool {
+        false
+    }
 }
 
 /// Builds the machine for `spec` on `symbol` of `trader`, or says why it can't be armed.
@@ -141,6 +146,7 @@ pub(crate) fn build(
                 tries: 0,
                 stop: None,
                 recalled_high: None,
+                on_chain: live.map(|(_, t)| t),
                 backstop: None,
                 state: OrderState::Armed,
                 detail,
@@ -284,6 +290,8 @@ struct TrailingOrder {
     stop: Option<TrailingStop>,
     /// The best mark an earlier run saw: the trail arms from it, never from a worse mark.
     recalled_high: Option<u64>,
+    /// The trigger of the stop on chain as last placed or read; `None`: none.
+    on_chain: Option<u64>,
     backstop: Option<Backstop>,
     state: OrderState,
     detail: String,
@@ -474,8 +482,26 @@ impl Machine for TrailingOrder {
         out
     }
 
-    fn on_sim(&mut self, _: &Ctx<'_>, _: &Tx, _: &SimResult) -> Vec<Intent> {
+    fn on_sim(&mut self, _: &Ctx<'_>, tx: &Tx, sim: &SimResult) -> Vec<Intent> {
+        if let (Tx::PlaceStop { trigger, .. }, true) = (tx, sim.ok) {
+            self.on_chain = Some(*trigger);
+            if let Some(s) = self.stop.as_mut() {
+                s.placed();
+            }
+        }
         Vec::new()
+    }
+
+    fn on_unsent(&mut self, tx: &Tx, why: &str) -> bool {
+        let (Tx::PlaceStop { .. }, Some(s)) = (tx, self.stop.as_mut()) else {
+            return false;
+        };
+        if self.state.is_terminal() || self.state == OrderState::Fired {
+            return false;
+        }
+        s.unsent(self.on_chain);
+        self.detail = format!("the stop wasn't moved, the network failed: {why}. Trying again");
+        true
     }
 
     fn state(&self) -> (OrderState, String) {
@@ -508,6 +534,7 @@ impl Machine for TrailingOrder {
     fn on_stop_landed(&mut self, symbol: &str, stop: Option<(u8, u64)>) {
         if symbol == self.symbol {
             self.live = stop;
+            self.on_chain = stop.map(|(_, t)| t);
         }
     }
 }

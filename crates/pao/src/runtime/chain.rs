@@ -270,6 +270,7 @@ impl ChainShadow {
                 status: Some(SENDING.into()),
                 refused: None,
                 error: None,
+                retry: false,
             }),
             ..SimResult::default()
         }
@@ -643,7 +644,7 @@ impl Shadow for ChainShadow {
                     Err(e) => {
                         return refused_sim(
                             SimResult::default(),
-                            Outcome::refused(format!("couldn't read the trader: {e:#}")),
+                            Outcome::unreached(format!("couldn't read the trader: {e:#}")),
                         );
                     }
                 };
@@ -901,6 +902,7 @@ pub async fn simulate_live(
     if sim.err.is_some() {
         return Ok(LiveSim {
             error: Some(crate::report::sim_error(&sim)),
+            retry: crate::report::sim_retry(&sim),
             units: sim.units_consumed,
             logs: sim.logs,
             ..LiveSim::default()
@@ -933,6 +935,7 @@ pub async fn simulate_live(
         });
     Ok(LiveSim {
         error: None,
+        retry: false,
         units: sim.units_consumed,
         position_after,
         fill_usdc,

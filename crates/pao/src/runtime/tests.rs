@@ -1123,6 +1123,7 @@ async fn a_live_send_lands_off_the_tick_loop_and_its_result_comes_back_as_events
                     status: Some("confirmed".into()),
                     refused: None,
                     error: None,
+                    retry: false,
                 }),
                 ..SimResult::default()
             },
@@ -1817,6 +1818,7 @@ async fn a_refused_live_placement_says_not_placed_and_ends_the_order() {
             status: None,
             refused: Some("the shadow simulation failed: custom program error: 0x1".into()),
             error: None,
+            retry: false,
         }),
         live: true,
         ..Fake::new(true)
@@ -1856,6 +1858,7 @@ async fn a_live_placement_names_its_stop_only_once_it_lands() {
             status: Some(super::chain::SENDING.into()),
             refused: None,
             error: None,
+            retry: false,
         }),
         ..Fake::new(true)
     });
@@ -1884,6 +1887,7 @@ async fn a_live_placement_names_its_stop_only_once_it_lands() {
                     status: Some("confirmed".into()),
                     refused: None,
                     error: None,
+                    retry: false,
                 }),
                 ..SimResult::default()
             },
@@ -1906,6 +1910,7 @@ async fn a_live_placement_that_fails_to_land_says_not_placed() {
             status: Some(super::chain::SENDING.into()),
             refused: None,
             error: None,
+            retry: false,
         }),
         live: true,
         ..Fake::new(true)
@@ -1926,6 +1931,7 @@ async fn a_live_placement_that_fails_to_land_says_not_placed() {
                     status: Some("failed".into()),
                     refused: None,
                     error: Some("the RPC refused it: BlockhashNotFound".into()),
+                    retry: false,
                 }),
                 ..SimResult::default()
             },
@@ -2070,6 +2076,7 @@ async fn a_live_ratchet_replaces_the_stop_the_last_placement_landed() {
             status: Some(super::chain::SENDING.into()),
             refused: None,
             error: None,
+            retry: false,
         }),
         ..Fake::new(true)
     };
@@ -2110,6 +2117,7 @@ async fn a_live_ratchet_replaces_the_stop_the_last_placement_landed() {
                             status: Some("confirmed".into()),
                             refused: None,
                             error: None,
+                            retry: false,
                         }),
                         ..SimResult::default()
                     },
@@ -2134,6 +2142,7 @@ async fn a_scale_out_whose_legs_may_still_land_keeps_them() {
             status: Some(super::chain::SENDING.into()),
             refused: None,
             error: None,
+            retry: false,
         }),
         ..Fake::new(true)
     };
@@ -2174,6 +2183,7 @@ async fn a_scale_out_whose_legs_may_still_land_keeps_them() {
                     status: Some("sent".into()),
                     refused: None,
                     error: Some("5ig has no status yet and may still land".into()),
+                    retry: false,
                 }),
                 ..SimResult::default()
             },
@@ -2271,6 +2281,7 @@ async fn a_placement_that_lands_late_is_the_stop_the_next_ratchet_replaces() {
             status: Some(super::chain::SENDING.into()),
             refused: None,
             error: None,
+            retry: false,
         }),
         live: true,
         ..Fake::new(true)
@@ -2312,6 +2323,7 @@ async fn a_placement_that_lands_late_is_the_stop_the_next_ratchet_replaces() {
                     status: Some("sent".into()),
                     refused: None,
                     error: Some("5ig has no status yet and may still land".into()),
+                    retry: false,
                 }),
                 ..SimResult::default()
             },
@@ -2339,6 +2351,7 @@ async fn a_failed_read_after_a_landing_is_retried_before_the_next_ratchet() {
             status: Some(super::chain::SENDING.into()),
             refused: None,
             error: None,
+            retry: false,
         }),
         ..Fake::new(true)
     };
@@ -2380,6 +2393,7 @@ async fn a_failed_read_after_a_landing_is_retried_before_the_next_ratchet() {
                     status: Some("confirmed".into()),
                     refused: None,
                     error: None,
+                    retry: false,
                 }),
                 ..SimResult::default()
             },
@@ -2409,6 +2423,7 @@ async fn a_simulated_order_on_a_live_trader_never_sends() {
             status: Some("confirmed".into()),
             refused: None,
             error: None,
+            retry: false,
         }),
         ..Fake::new(true)
     });
@@ -2757,6 +2772,7 @@ fn sending() -> Option<crate::live::Outcome> {
         status: Some(super::chain::SENDING.into()),
         refused: None,
         error: None,
+        retry: false,
     })
 }
 
@@ -2772,6 +2788,7 @@ fn landing(status: &str, error: Option<&str>) -> Landing {
                 status: Some(status.into()),
                 refused: None,
                 error: error.map(str::to_string),
+                retry: false,
             }),
             ..SimResult::default()
         },
@@ -2796,6 +2813,7 @@ async fn a_refused_first_send_never_opens_the_order() {
             status: None,
             refused: Some("the shadow simulation failed: the fee payer has no SOL account".into()),
             error: None,
+            retry: false,
         }),
         live: true,
         ..Fake::new(true)
@@ -2991,4 +3009,96 @@ async fn a_live_orders_pre_send_check_is_not_a_transaction() {
             .count();
         assert_eq!(sims > 0, simulate, "simulate={simulate}");
     }
+}
+
+/// A ratchet the network kept from sending (a blockhash the node didn't know) doesn't stop
+/// the trail: it stays armed and places the same stop again after its backoff.
+#[tokio::test]
+async fn a_ratchet_the_network_failed_to_send_is_tried_again() {
+    let mut fake = Fake::new(true);
+    fake.live = true;
+    fake.placed = Some(crate::live::Outcome {
+        signature: Some("5ig".into()),
+        status: Some("confirmed".into()),
+        refused: None,
+        error: None,
+        retry: false,
+    });
+    fake.info.get_mut().positions = BTreeMap::from([("SOL".to_string(), -16)]);
+    fake.info.get_mut().stops = BTreeMap::from([("SOL".to_string(), vec![(3, 6006)])]);
+    let fake = Rc::new(fake);
+    let (mut world, mut rx) = live_world(fake.clone());
+    let id = world
+        .add(
+            NewOrder {
+                simulate: false,
+                trader: DEMO_TRADER.into(),
+                symbol: "SOL".into(),
+                spec: OrderSpec::Trailing {
+                    trail_bps: 80,
+                    min_step_ticks: 5,
+                    min_interval_slots: 25,
+                    backstop_slots: 20,
+                },
+            },
+            0,
+        )
+        .await
+        .unwrap();
+    let tick = |slot: u64, mark_price: f64| MarkTick {
+        symbol: "SOL".into(),
+        slot,
+        slot_index: 0,
+        mark_price,
+    };
+    // Arms over the stop at 60.06: the trail's first stop is no tighter.
+    world.on_tick(&tick(1_000, 59.60), 1_000).await;
+    fake.unreached
+        .borrow_mut()
+        .push("the simulation failed: the network didn't recognise the recent blockhash".into());
+    world.on_tick(&tick(1_100, 59.40), 1_100).await;
+    let mut last = || {
+        let mut order = None;
+        while let Ok(p) = rx.try_recv() {
+            if let Event::Order { order: o } = p.event
+                && o.order_id == id
+            {
+                order = Some(o);
+            }
+        }
+        order.unwrap()
+    };
+    let order = last();
+    assert_eq!(order.state, OrderState::Armed, "{}", order.detail);
+    assert_eq!(
+        order.detail,
+        "the stop wasn't moved, the network failed: the simulation failed: the network didn't \
+         recognise the recent blockhash. Trying again"
+    );
+    // Backoff: 25 slots doubled once. Not yet at 1,149; at 1,150 it places 59.88 again,
+    // the mark unchanged. Placed, the interval is back to 25 slots: 59.67 at 1,175.
+    world.on_tick(&tick(1_149, 59.40), 1_149).await;
+    assert_eq!(fake.sims.borrow().len(), 1, "still backing off");
+    world.on_tick(&tick(1_150, 59.40), 1_150).await;
+    world.on_tick(&tick(1_175, 59.19), 1_175).await;
+    let placed: Vec<_> = fake
+        .sims
+        .borrow()
+        .iter()
+        .filter_map(|tx| match tx {
+            Tx::PlaceStop {
+                trigger, replace, ..
+            } => Some((*trigger, *replace)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        placed,
+        vec![(5988, Some(3)), (5988, Some(3)), (5967, Some(3))]
+    );
+    let order = last();
+    assert_eq!(
+        (order.state, order.detail.as_str()),
+        (OrderState::Armed, "native stop at 59.67")
+    );
 }

@@ -121,6 +121,8 @@ enum Unplaced {
     Waiting(String),
     /// Refused before sending, or failed: nothing is on Phoenix, and the order ends.
     Not(String),
+    /// Not sent because the network failed: the order may try again.
+    Retry(String),
 }
 
 impl Unplaced {
@@ -137,6 +139,9 @@ impl Unplaced {
         Some(match (out.status.as_deref(), &out.refused, &out.error) {
             (Some(super::chain::SENDING), ..) => {
                 Self::Waiting("sending to Phoenix, waiting for the chain to confirm".into())
+            }
+            (_, why, e) if out.retry => {
+                Self::Retry(why.as_ref().or(e.as_ref()).cloned().unwrap_or_default())
             }
             (_, Some(why), _) => Self::Not(why.clone()),
             (Some("sent"), _, e) => Self::Waiting(format!(
@@ -816,6 +821,7 @@ impl<S: Shadow> World<S> {
                     self.orders[i].sent = true;
                     if !matches!(tx, Tx::Close { .. }) && sim.live.is_some() {
                         self.orders[i].live = Unplaced::of(&tx, &sim);
+                        self.retry_unsent(i, &tx);
                     }
                     if sim
                         .live
@@ -928,6 +934,16 @@ impl<S: Shadow> World<S> {
         }
     }
 
+    /// Hands a send the network kept from going out back to its order, which tries again if
+    /// it can; one that can't stops, as for any other placement that wasn't made.
+    fn retry_unsent(&mut self, i: usize, tx: &Tx) {
+        let e = &mut self.orders[i];
+        if let Some(Unplaced::Retry(why)) = &e.live {
+            let why = why.clone();
+            e.live = (!e.machine.on_unsent(tx, &why)).then_some(Unplaced::Not(why));
+        }
+    }
+
     /// A live send finished landing: re-read the trader from chain, publish the result and
     /// hand it to its order, as if the simulation had just returned.
     pub async fn on_landed(&mut self, l: super::Landing) {
@@ -954,6 +970,7 @@ impl<S: Shadow> World<S> {
         };
         if !matches!(tx, Tx::Close { .. }) {
             self.orders[i].live = Unplaced::of(&tx, &l.sim);
+            self.retry_unsent(i, &tx);
         }
         self.orders[i].sent = true;
         let placed = match &tx {
@@ -1102,6 +1119,7 @@ impl<S: Shadow> World<S> {
                         status: Some("confirmed".into()),
                         refused: None,
                         error: None,
+                        retry: false,
                     }),
                     ..SimResult::default()
                 }
@@ -1115,6 +1133,7 @@ impl<S: Shadow> World<S> {
                         status: Some("failed".into()),
                         refused: None,
                         error: Some(error),
+                        retry: false,
                     }),
                     ..SimResult::default()
                 }

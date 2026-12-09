@@ -48,6 +48,9 @@ pub(crate) struct Fake {
     pub placed: Option<crate::live::Outcome>,
     /// What `is_live` says for the trader.
     pub live: bool,
+    /// Placements `execute` refuses first with this network failure, one each, before the
+    /// rest go as `placed` says.
+    pub unreached: RefCell<Vec<String>>,
     /// The mark each `execute` was given.
     pub marks: RefCell<Vec<Option<u64>>>,
     /// What `resolved` says for a send that may still land.
@@ -87,6 +90,7 @@ impl Fake {
             executes: RefCell::default(),
             placed: None,
             live: false,
+            unreached: RefCell::default(),
             resolved: RefCell::default(),
             marks: RefCell::default(),
             failing_reads: std::cell::Cell::new(0),
@@ -125,7 +129,18 @@ impl Shadow for Fake {
                     status: Some(super::chain::SENDING.into()),
                     refused: None,
                     error: None,
+                    retry: false,
                 }),
+                ..SimResult::default()
+            };
+        }
+        if !matches!(tx, Tx::Close { .. }) && !self.unreached.borrow().is_empty() {
+            self.sims.borrow_mut().push(tx.clone());
+            let why = self.unreached.borrow_mut().remove(0);
+            return SimResult {
+                ok: false,
+                error: Some(format!("Live: not sent: {why}")),
+                live: Some(crate::live::Outcome::unreached(why)),
                 ..SimResult::default()
             };
         }
@@ -179,6 +194,7 @@ impl Shadow for Fake {
                     status: Some("confirmed".into()),
                     refused: None,
                     error: None,
+                    retry: false,
                 }),
                 ..SimResult::default()
             };
