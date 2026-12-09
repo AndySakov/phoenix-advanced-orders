@@ -1195,7 +1195,7 @@ function ticket(V, { onArmed, isReplay }) {
     let f = [];
     switch (V.kind) {
       case "trailing":
-        f = [num("trail_bps", "Trail (bps)", 80, { min: 1, max: 5000, step: 1 }),
+        f = [num("trail_bps", "Trail (bps)", 80, { min: 10, max: 5000, step: 1 }),
           h("details.more", h("summary", "Advanced"),
             num("min_step_ticks", "Smallest stop move (ticks)", 5, { min: 1, step: 1 }),
             num("min_interval_slots", "Wait between moves (blocks)", 25, { min: 0, step: 1 }),
@@ -1212,7 +1212,7 @@ function ticket(V, { onArmed, isReplay }) {
         break;
       }
       case "bracket":
-        f = [num("trail_bps", "Trail (bps)", 80, { min: 1, max: 5000, step: 1 }),
+        f = [num("trail_bps", "Trail (bps)", 80, { min: 10, max: 5000, step: 1 }),
           num("take_profit_price", "Take profit at", m ? nice(m * (long ? 1.03 : 0.97)) : "", { min: 0 })];
         break;
       case "time_exit": {
@@ -1240,7 +1240,7 @@ function ticket(V, { onArmed, isReplay }) {
         f = [num("trigger_profit_pct", "Move stop to entry after (%)", 2, { min: 0.01, max: 99.99, step: 0.1 })];
         break;
       case "auto_protect":
-        f = [num("trail_bps", "Trail (bps)", 150, { min: 1, max: 5000, step: 1 }),
+        f = [num("trail_bps", "Trail (bps)", 150, { min: 10, max: 5000, step: 1 }),
           sel("cover", "Cover", [["all", "all, incl. later"], ["held", positions.length ? `held now: ${positions.map((x) => x.symbol).join(", ")}` : "held now"]], "all")];
         break;
       case "scale_out": {
@@ -1271,7 +1271,7 @@ function ticket(V, { onArmed, isReplay }) {
       case "trailing": {
         const p = { trail_bps: Math.round(n("trail_bps")) };
         for (const k of ["min_step_ticks", "min_interval_slots", "backstop_slots"]) if (v(k) !== "") p[k] = Math.round(n(k));
-        if (!(p.trail_bps >= 1 && p.trail_bps <= 5000)) return { error: "Trail must be 1 to 5,000 bps." };
+        if (!(p.trail_bps >= 10 && p.trail_bps <= 5000)) return { error: "Trail must be 10 to 5,000 bps: a live stop must sit at least 0.1% from the mark." };
         return { symbol: s, params: p };
       }
       case "cross": {
@@ -1284,7 +1284,7 @@ function ticket(V, { onArmed, isReplay }) {
       }
       case "bracket": {
         const p = { trail_bps: Math.round(n("trail_bps")), take_profit_price: n("take_profit_price") };
-        if (!(p.trail_bps >= 1 && p.trail_bps <= 5000)) return { error: "Trail must be 1 to 5,000 bps." };
+        if (!(p.trail_bps >= 10 && p.trail_bps <= 5000)) return { error: "Trail must be 10 to 5,000 bps: a live stop must sit at least 0.1% from the mark." };
         if (!(p.take_profit_price > 0)) return { error: "Set a take-profit price." };
         const m = mark(s);
         if (m && (isLong() ? p.take_profit_price <= m : p.take_profit_price >= m)) return { error: `Take profit must be ${isLong() ? "above" : "below"} the mark (${fmt.price(m)}) for a ${pos().side}.` };
@@ -1338,7 +1338,7 @@ function ticket(V, { onArmed, isReplay }) {
       }
       case "auto_protect": {
         const p = { trail_bps: Math.round(n("trail_bps")) };
-        if (!(p.trail_bps >= 1 && p.trail_bps <= 5000)) return { error: "Trail must be 1 to 5,000 bps." };
+        if (!(p.trail_bps >= 10 && p.trail_bps <= 5000)) return { error: "Trail must be 10 to 5,000 bps: a live stop must sit at least 0.1% from the mark." };
         if (v("cover") === "held") {
           if (!positions.length) return { error: "No positions are held now: cover every market instead." };
           p.symbols = positions.map((x) => x.symbol);
@@ -1358,7 +1358,7 @@ function ticket(V, { onArmed, isReplay }) {
     switch (V.kind) {
       case "trailing": {
         const bps = n("trail_bps");
-        const stop = m != null && bps >= 1 && bps <= 5000 ? trailStop(m, bps, long) : null;
+        const stop = m != null && bps >= 10 && bps <= 5000 ? trailStop(m, bps, long) : null;
         return `A stop on Phoenix follows ${fmt.pct(bps)} ${long ? "below the highest" : "above the lowest"} price and never loosens. ${now}${stop != null ? `, so it would start at ${fmt.price(stop)}` : ""}. If the stop only partly fills, Ratchet closes the rest right after.`;
       }
       case "cross": {
@@ -1370,7 +1370,7 @@ function ticket(V, { onArmed, isReplay }) {
       }
       case "bracket": {
         const bps = n("trail_bps");
-        const stop = m != null && bps >= 1 && bps <= 5000 ? trailStop(m, bps, long) : null;
+        const stop = m != null && bps >= 10 && bps <= 5000 ? trailStop(m, bps, long) : null;
         return `Trailing stop ${fmt.pct(bps)} behind the best mark${stop != null ? ` (starts at ${fmt.price(stop)})` : ""}, and take profit at ${fmt.price(n("take_profit_price"))}. Whichever comes first closes the ${side}; the other is cancelled. ${now}.`;
       }
       case "time_exit": {

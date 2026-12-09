@@ -378,7 +378,10 @@ async fn impossible_order_params_are_refused() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(body["error"], "trail_bps must be 1..=5000");
+    assert_eq!(
+        body["error"],
+        "trail_bps must be 10..=5000: a live stop must sit at least 0.1% from the mark"
+    );
     let (status, _) = call(
         &app,
         "POST",
@@ -833,7 +836,7 @@ async fn bad_protect_and_breakeven_params_are_refused() {
         (
             "auto_protect",
             json!({ "trail_bps": 6000 }),
-            "trail_bps must be 1..=5000",
+            "trail_bps must be 10..=5000: a live stop must sit at least 0.1% from the mark",
         ),
     ] {
         let (status, body) = call(
@@ -847,6 +850,70 @@ async fn bad_protect_and_breakeven_params_are_refused() {
         assert_eq!(body["error"], error);
     }
 }
+/// A trail puts its stop that far from the best mark: under 0.1%, nearer than a live stop may
+/// sit, so it isn't armed. 0.1% is.
+#[test]
+fn a_trail_under_a_tenth_of_a_percent_is_refused_at_arming() {
+    for (spec, ok) in [
+        (
+            OrderSpec::Trailing {
+                trail_bps: 9,
+                min_step_ticks: 5,
+                min_interval_slots: 25,
+                backstop_slots: 20,
+            },
+            false,
+        ),
+        (
+            OrderSpec::Trailing {
+                trail_bps: 10,
+                min_step_ticks: 5,
+                min_interval_slots: 25,
+                backstop_slots: 20,
+            },
+            true,
+        ),
+        (
+            OrderSpec::Bracket {
+                trail_bps: 9,
+                take_profit_price: 70.0,
+            },
+            false,
+        ),
+        (
+            OrderSpec::Bracket {
+                trail_bps: 10,
+                take_profit_price: 70.0,
+            },
+            true,
+        ),
+        (
+            OrderSpec::AutoProtect {
+                trail_bps: 9,
+                symbols: None,
+            },
+            false,
+        ),
+        (
+            OrderSpec::AutoProtect {
+                trail_bps: 10,
+                symbols: None,
+            },
+            true,
+        ),
+    ] {
+        let want = if ok {
+            Ok(())
+        } else {
+            Err(
+                "trail_bps must be 10..=5000: a live stop must sit at least 0.1% from the mark"
+                    .to_string(),
+            )
+        };
+        assert_eq!(super::types::validate(&spec), want, "{spec:?}");
+    }
+}
+
 fn fees_state() -> AppState {
     let state = AppState::new(
         APP_KEY.parse().unwrap(),

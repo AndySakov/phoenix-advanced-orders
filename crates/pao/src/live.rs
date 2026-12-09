@@ -205,8 +205,62 @@ pub struct Check {
     pub simulated_fill_usdc: f64,
 }
 
-/// The limits that don't depend on history: allowlist, market, reduce-only, notional.
+/// Why the checks refused a send.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// It breaks a limit: the same send would break it again.
+    Final(String),
+    /// A trigger too close to the mark on chain, or no fresh mark to hold it against. The mark
+    /// moves, so the same send may pass later.
+    Mark(String),
+}
+
+/// What a send the mark on chain held back says, ahead of why.
+pub const MARK_HELD: &str = "held back by the mark on chain: ";
+
+/// Whether `why`, the reason a send wasn't sent, is the mark on chain's (see
+/// [`Refusal::Mark`]) rather than the network's.
+pub fn held_by_mark(why: &str) -> bool {
+    why.contains(MARK_HELD)
+}
+
+/// A send the mark on chain held back: a trigger too close to it, no fresh mark, or a mark
+/// that couldn't be read. Kept in an error's chain, it makes the send one to try again.
+#[derive(Debug)]
+pub struct MarkWait(pub String);
+
+impl std::fmt::Display for MarkWait {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{MARK_HELD}{}", self.0)
+    }
+}
+
+impl std::error::Error for MarkWait {}
+
+/// Whether `e` is, or was caused by, a [`MarkWait`].
+pub fn waits_on_mark(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.is::<MarkWait>())
+}
+
+/// [`check`], with either refusal in words.
 pub fn check_limits(config: &LiveConfig, c: &Check) -> Result<(), String> {
+    check(config, c).map_err(|r| match r {
+        Refusal::Final(why) | Refusal::Mark(why) => why,
+    })
+}
+
+/// The limits that don't depend on history: allowlist, market, reduce-only, notional, then
+/// each trigger against the mark on chain.
+pub fn check(config: &LiveConfig, c: &Check) -> Result<(), Refusal> {
+    fixed_limits(config, c).map_err(Refusal::Final)?;
+    let closing = if c.before > 0 { Side::Ask } else { Side::Bid };
+    for o in &c.conditional_orders {
+        check_against_mark(c.mark, closing, o).map_err(Refusal::Mark)?;
+    }
+    Ok(())
+}
+
+fn fixed_limits(config: &LiveConfig, c: &Check) -> Result<(), String> {
     if !config.is_live(&c.trader) {
         return Err(format!("{} is not a live trader", c.trader));
     }
@@ -334,7 +388,6 @@ fn check_conditional_orders(c: &Check, held: u64, closing: Side) -> Result<(), S
                 g.trigger, l.trigger
             ));
         }
-        check_against_mark(c.mark, closing, o)?;
         match (o.base_lots, o.percent) {
             (Some(lots), None) if lots > 0 && lots <= held => {}
             (Some(lots), None) => {
@@ -559,8 +612,17 @@ impl<S: LiveSigner> LiveSigner for SimulateFirst<'_, S> {
                 mark: sim.mark,
                 ..check.clone()
             };
-            check_limits(&self.ticket.config, &check)
-                .map_err(|e| anyhow::anyhow!("refused to sign the final transaction: {e}"))?;
+            match self::check(&self.ticket.config, &check) {
+                Ok(()) => {}
+                Err(Refusal::Final(e)) => {
+                    anyhow::bail!("refused to sign the final transaction: {e}")
+                }
+                Err(Refusal::Mark(e)) => {
+                    return Err(
+                        MarkWait(format!("refused to sign the final transaction: {e}")).into(),
+                    );
+                }
+            }
             self.signer.sign(tx).await
         })
     }
@@ -1059,9 +1121,10 @@ pub struct Outcome {
     pub refused: Option<String>,
     /// Why landing failed after the guards passed.
     pub error: Option<String>,
-    /// Nothing was sent because the network failed (an RPC error, or a blockhash it didn't
-    /// recognise): the same send may go through later. A refusal by a program or a limit is
-    /// not one.
+    /// Nothing was sent, for a reason that may pass: the network failed (an RPC error, or a
+    /// blockhash it didn't recognise), or the mark on chain held a trigger back
+    /// ([`held_by_mark`]). The same send may go through later. A refusal by a program or any
+    /// other limit is not one.
     pub retry: bool,
 }
 
@@ -1072,6 +1135,12 @@ impl Outcome {
             retry: true,
             ..Self::refused(why)
         }
+    }
+
+    /// Not sent: the mark on chain held a trigger back ([`Refusal::Mark`]). It moves, so
+    /// trying again may work.
+    pub fn wait(why: String) -> Self {
+        Self::unreached(format!("{MARK_HELD}{why}"))
     }
 
     pub fn refused(why: String) -> Self {
@@ -1151,6 +1220,9 @@ pub async fn prepare<W: Wire>(
         notional_bound_usdc: a.notional_bound_usdc,
         simulated_fill_usdc: sim.fill_usdc,
     };
+    if let Err(Refusal::Mark(why)) = self::check(gate.config(), &check) {
+        return Err(Outcome::wait(why));
+    }
     gate.reserve(wire, &check, now_ms())
         .await
         .map_err(Outcome::refused)
@@ -1220,11 +1292,13 @@ pub fn outcome(landed: anyhow::Result<Landed>) -> Outcome {
                 refused: None,
                 error: Some(format!("{e:#}")),
                 // Both blockhashes expired and nothing landed, or Privy couldn't be reached
-                // to sign: the network's doing.
+                // to sign: the network's doing. Or the mark on chain held a trigger back
+                // right before signing.
                 retry: matches!(
                     e.downcast_ref::<LandError>(),
                     Some(LandError::Expired { .. })
-                ) || crate::rpc::transient(&e),
+                ) || crate::rpc::transient(&e)
+                    || waits_on_mark(&e),
             }
         }
     }
