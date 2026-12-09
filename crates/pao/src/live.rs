@@ -37,6 +37,9 @@ const HOUR_MS: u64 = 3_600_000;
 pub struct LiveConfig {
     pub traders: BTreeSet<Pubkey>,
     pub max_usdc: f64,
+    /// `RATCHET_LIVE_ALL=1`: every trader is live (its owner can still simulate an order),
+    /// not only `traders`.
+    pub all: bool,
 }
 
 impl LiveConfig {
@@ -48,6 +51,22 @@ impl LiveConfig {
         traders: Option<&str>,
         max_usdc: Option<&str>,
     ) -> anyhow::Result<Option<Self>> {
+        Self::from_vars_all(kill, traders, max_usdc, None)
+    }
+
+    /// [`Self::from_vars`] with `RATCHET_LIVE_ALL`: `1`, `true` or `on` makes every trader
+    /// live. The kill switch still wins.
+    pub fn from_vars_all(
+        kill: Option<&str>,
+        traders: Option<&str>,
+        max_usdc: Option<&str>,
+        all: Option<&str>,
+    ) -> anyhow::Result<Option<Self>> {
+        let all = match all.map(str::trim).unwrap_or_default() {
+            "" | "0" | "false" | "off" => false,
+            "1" | "true" | "on" => true,
+            a => anyhow::bail!("RATCHET_LIVE_ALL: {a} is not 1 or 0"),
+        };
         if kill.is_some_and(|k| matches!(k.trim(), "0" | "false" | "off")) {
             return Ok(None);
         }
@@ -61,7 +80,7 @@ impl LiveConfig {
                     .map_err(|_| anyhow::anyhow!("RATCHET_LIVE_TRADERS: {t} is not an address"))
             })
             .collect::<anyhow::Result<BTreeSet<_>>>()?;
-        if traders.is_empty() {
+        if traders.is_empty() && !all {
             return Ok(None);
         }
         let max_usdc = match max_usdc.map(str::trim).filter(|m| !m.is_empty()) {
@@ -74,20 +93,25 @@ impl LiveConfig {
                     anyhow::anyhow!("RATCHET_LIVE_MAX_USDC: {m} is not a positive number")
                 })?,
         };
-        Ok(Some(Self { traders, max_usdc }))
+        Ok(Some(Self {
+            traders,
+            max_usdc,
+            all,
+        }))
     }
 
     pub fn from_env() -> anyhow::Result<Option<Self>> {
         let get = |k| std::env::var(k).ok();
-        Self::from_vars(
+        Self::from_vars_all(
             get("RATCHET_LIVE").as_deref(),
             get("RATCHET_LIVE_TRADERS").as_deref(),
             get("RATCHET_LIVE_MAX_USDC").as_deref(),
+            get("RATCHET_LIVE_ALL").as_deref(),
         )
     }
 
     pub fn is_live(&self, trader: &Pubkey) -> bool {
-        self.traders.contains(trader)
+        self.all || self.traders.contains(trader)
     }
 
     /// The live traders, shortened (`27M9…BpUh`).

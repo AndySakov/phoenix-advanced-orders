@@ -104,7 +104,7 @@ export function createMock() {
   }
 
   const routes = [
-    ["GET", /^\/api\/health$/, () => ({ ok: true, mode: liveTraders.length ? "live" : "shadow", live_traders: liveTraders, app_key: APP_KEY, builder: BUILDER, builder_onboarded: true })],
+    ["GET", /^\/api\/health$/, () => ({ ok: true, mode: liveTraders.length ? "live" : "shadow", live_traders: liveTraders, live_all: false, app_key: APP_KEY, builder: BUILDER, builder_onboarded: true })],
     ["GET", /^\/api\/wallet\/([^/]+)\/traders$/, ([owner]) => {
       if (empty) return [];
       const addr = fakeAddress(`mine${owner}`);
@@ -148,10 +148,10 @@ export function createMock() {
         throw new Error(`${shared ? `This ${shared} position` : "This account"} already has ${from} (${x.view.order_id}). Cancel it first: two orders moving one stop on Phoenix would undo each other.`);
       }
       const id = `ord-${++seq}`;
-      const o = { view: { order_id: id, trader: b.trader, symbol: b.symbol, kind: b.kind, params: b.params, state: "armed", detail: "armed", created_ms: Date.now() }, high: null, stop: null, last: 0 };
+      const o = { view: { order_id: id, trader: b.trader, symbol: b.symbol, kind: b.kind, params: b.params, state: "armed", detail: "armed", created_ms: Date.now(), simulate: !t.live || !!b.simulate }, high: null, stop: null, last: 0 };
       orders.set(id, o);
       emit({ type: "order", order: orderView(o) });
-      return { order_id: id, live: !!t.live };
+      return { order_id: id, live: !o.view.simulate, simulate: o.view.simulate };
     }],
     ["GET", /^\/api\/events$/, (_, __, q) => history.get(q.get("trader")) || []],
     ["GET", /^\/api\/templates$/, () => [
@@ -246,14 +246,14 @@ export function createMock() {
           o.stop = round(want); o.last = slot;
           emit({ type: "step", order_id: o.view.order_id, kind: o.view.kind, step: first ? "armed" : "ratchet", slot, detail: `stop ${first ? "placed" : "moved"} to ${o.stop.toFixed(2)}, ${(bps / 100).toFixed(2)}% behind the best mark ${o.high.toFixed(2)}` });
           const sim = { type: "sim", order_id: o.view.order_id, ok: true, units: 41230 + Math.floor(Math.random() * 900), error: null, fill: null, stop_after: o.stop };
-          if (t.live && refuse) {
+          if (t.live && refuse && !o.view.simulate) {
             const why = "the shadow simulation failed: FAILED at instruction 1: custom program error: 0x1f";
             emit({ ...sim, ok: false, stop_after: null, error: `Live: not sent: ${why}`, live: true, refused: why });
             o.view.state = "error"; o.view.detail = `not placed: ${why}`;
             emit({ type: "order", order: orderView(o) });
             continue;
           }
-          t.live ? sendLive(sim) : emit(sim);
+          t.live && !o.view.simulate ? sendLive(sim) : emit({ ...sim, simulated: true });
         }
         if (o.view.kind === "bracket" && (long ? m >= o.view.params.take_profit_price : m <= o.view.params.take_profit_price)) fire(o, pos, m, `mark reached the take-profit ${o.view.params.take_profit_price}`);
       } else if (o.view.kind === "cross") {
@@ -287,7 +287,7 @@ export function createMock() {
     o.view.state = "fired"; o.view.detail = why;
     emit({ type: "step", order_id: o.view.order_id, kind: o.view.kind, step: "fired", slot, detail: why });
     const sim = { type: "sim", order_id: o.view.order_id, ok: true, units: 88120, error: null, fill: { lots, avg_price: m, quote_usdc: quote, phoenix_fee_usdc: pfee, builder_fee_usdc: bfee }, stop_after: null };
-    if (traders.get(o.view.trader)?.live) {
+    if (traders.get(o.view.trader)?.live && !o.view.simulate) {
       if (quote > LIVE_MAX_USDC) {
         const why = `notional cap: could fill ${quote.toFixed(2)} USDC, the cap is ${LIVE_MAX_USDC.toFixed(2)}`;
         emit({ ...sim, ok: false, fill: null, error: `Live: not sent: ${why}`, live: true, refused: why });
@@ -300,7 +300,7 @@ export function createMock() {
         emit({ type: "order", order: orderView(o) });
         return;
       }
-    } else emit(sim);
+    } else emit({ ...sim, simulated: true });
     fees += bfee; fills += 1;
     o.view.state = "done"; o.view.detail = `${why}; closed ${pct}%`;
     emit({ type: "order", order: orderView(o) });

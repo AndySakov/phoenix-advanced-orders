@@ -73,33 +73,17 @@ p { margin: 0; }
 .stack > * + * { margin-top: 10px; }
 
 /* Frame */
-.simflag, .mockflag, .stubflag {
+.mockflag, .stubflag {
   display: inline-flex; align-items: center; gap: 6px; padding: 2px 8px; border-radius: 999px;
   border: 1px solid var(--line-2); color: var(--muted);
   font: 500 0.72rem/1.4 var(--sans); white-space: nowrap; cursor: help;
 }
-.simflag::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--muted); }
-.simflag.live { color: var(--live); border-color: rgba(245, 177, 76, 0.55); background: var(--live-dim); font-weight: 600; }
-.simflag.live::before { background: var(--live); box-shadow: 0 0 0 0 rgba(245, 177, 76, 0.6); animation: livepulse 2s cubic-bezier(0.16, 1, 0.3, 1) infinite; }
-@keyframes livepulse { to { box-shadow: 0 0 0 5px rgba(245, 177, 76, 0); } }
-@media (prefers-reduced-motion: reduce) { .simflag.live::before { animation: none; } }
-.livetag {
-  display: inline-flex; align-items: center; padding: 1px 7px; border-radius: 4px;
-  border: 1px solid rgba(245, 177, 76, 0.55); background: var(--live-dim); color: var(--live);
-  font: 600 0.72rem/1.5 var(--sans); letter-spacing: 0.02em; white-space: nowrap; cursor: help;
-}
-.livetag.sm { padding: 0 5px; font-size: 0.6875rem; margin-inline: 6px; vertical-align: 1px; }
-td.what .livetag.sm { margin-inline: 0 6px; }
 .sendline { display: flex; flex-wrap: wrap; gap: 4px 10px; margin-top: 3px; font-size: 0.75rem; color: var(--muted); }
 .sendline .st { color: var(--text); font-weight: 500; }
 .sendline .st.ok { color: var(--green); }
 .sendline .st.bad { color: var(--red); }
 .sendline .why { color: var(--text); }
 .acct-grid td.what.neg .sendline .why { color: var(--text); }
-.livewarn { margin: 0; padding: 10px 12px; border: 1px solid rgba(245, 177, 76, 0.45); background: var(--live-dim); border-radius: 5px; font-size: 0.8125rem; line-height: 1.5; color: var(--text); }
-.livewarn strong { color: var(--live); font-weight: 600; }
-.plate-primary.plate-live { background: var(--live); border-color: var(--live); color: #1a1206; }
-.plate-primary.plate-live:hover { background: #ffc46a; border-color: #ffc46a; }
 .mockflag, .stubflag { border-style: dashed; border-radius: 4px; font-family: var(--mono); color: var(--text); }
 .frame {
   position: sticky; top: 0; z-index: 20;
@@ -413,3 +397,10 @@ input[type="checkbox"] { width: auto; min-height: 0; accent-color: var(--green);
 .review > details { margin: 2px 0 14px; }
 .landed-ok > p, .landed-ok > div > p { margin: 0 0 10px; }
 .landed-ok > a { display: inline-block; margin-top: 4px; }
+
+.simrow { display: grid; gap: 4px; }
+.simrow .check { display: inline-flex; align-items: center; gap: 8px; font-size: 0.875rem; cursor: pointer; width: fit-content; }
+.simrow .check input { accent-color: var(--green); width: 16px; height: 16px; margin: 0; }
+.simrow .check input:disabled { cursor: not-allowed; }
+.simrow .check:has(input:disabled) { cursor: not-allowed; }
+.simrow p { margin: 0; }

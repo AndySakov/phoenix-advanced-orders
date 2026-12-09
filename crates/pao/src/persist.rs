@@ -546,6 +546,7 @@ mod tests {
             state: OrderState::Armed,
             detail: "armed".into(),
             created_ms: 1,
+            simulate: true,
         }
     }
 

@@ -159,6 +159,9 @@ pub struct NewOrder {
     pub symbol: String,
     #[serde(flatten)]
     pub spec: OrderSpec,
+    /// Built and simulated exactly like a live order, and never sent, whoever the trader.
+    #[serde(default)]
+    pub simulate: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -190,6 +193,9 @@ pub struct OrderView {
     pub state: OrderState,
     pub detail: String,
     pub created_ms: u64,
+    /// Never sent: every transaction is only simulated.
+    #[serde(default)]
+    pub simulate: bool,
 }
 
 /// A simulated fill, in USDC.
@@ -250,6 +256,9 @@ pub struct LiveView {
     pub status: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refused: Option<String>,
+    /// Simulated only, not sent: a simulated order's, a trader's outside live mode, a demo's.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub simulated: bool,
 }
 
 impl From<&crate::live::Outcome> for LiveView {
@@ -259,6 +268,7 @@ impl From<&crate::live::Outcome> for LiveView {
             signature: o.signature.clone(),
             status: o.status.clone(),
             refused: o.refused.clone(),
+            simulated: false,
         }
     }
 }
