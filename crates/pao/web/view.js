@@ -52,3 +52,16 @@ export function simRow(e, { o, demo, prevStop, held, filled, price }) {
   return { kind: "orders", bad: true, text: `${name}: transaction failed, ${e.error || "unknown"}` };
 }
 
+// Open orders are the ones still working; the rest ended. A dismissed ended order stays findable, set apart.
+export const OPEN_STATES = new Set(["placing", "armed", "fired"]);
+export const isStopped = (o) => o.state === "error" && /^stopped:/.test(o.detail || "");
+export function splitOrders(orders, dismissed = new Set()) {
+  const byNew = (a, b) => (b.created_ms || 0) - (a.created_ms || 0);
+  const all = [...orders].sort(byNew);
+  const ended = all.filter((o) => !OPEN_STATES.has(o.state));
+  return {
+    open: all.filter((o) => OPEN_STATES.has(o.state)),
+    ended: ended.filter((o) => !dismissed.has(o.order_id)),
+    dismissed: ended.filter((o) => dismissed.has(o.order_id)),
+  };
+}
