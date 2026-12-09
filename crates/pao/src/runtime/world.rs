@@ -92,7 +92,28 @@ struct Entry {
     quiet: u32,
     /// The machine's memory as last saved (or recalled from an earlier run).
     memory: Option<serde_json::Value>,
+    /// Its sends have failed on the network, the last one included.
+    net: Option<NetFail>,
 }
+
+/// An order's sends the network kept from going out, in a row.
+struct NetFail {
+    /// When the first of them failed (tick milliseconds).
+    since_ms: u64,
+    failures: u32,
+    /// The slot from which the held sends go again.
+    due_slot: u64,
+    why: String,
+    /// Sends to try again, each with the lots open on its side when it was held; empty when
+    /// the order tries again by itself.
+    held: Vec<(Tx, u64)>,
+}
+
+/// Slots before an unsent send goes again, doubled for each failure in a row (at most
+/// [`MAX_BACKOFF`] times), as a trailing stop's ratchet interval is.
+const RETRY_SLOTS: u64 = 25;
+/// How long an order's sends may fail on the network in a row before it stops.
+pub(crate) const GIVE_UP_MS: u64 = 30 * 60_000;
 
 /// Ticks a placing order may run without sending before it counts as placed with nothing to
 /// send (a time exit, a cross waiting for its level).
@@ -121,8 +142,8 @@ enum Unplaced {
     Waiting(String),
     /// Refused before sending, or failed: nothing is on Phoenix, and the order ends.
     Not(String),
-    /// Not sent because the network failed: the order may try again.
-    Retry(String),
+    /// Its sends failed on the network for [`GIVE_UP_MS`]: the order stops, saying this.
+    GaveUp(String),
 }
 
 impl Unplaced {
@@ -139,9 +160,6 @@ impl Unplaced {
         Some(match (out.status.as_deref(), &out.refused, &out.error) {
             (Some(super::chain::SENDING), ..) => {
                 Self::Waiting("sending to Phoenix, waiting for the chain to confirm".into())
-            }
-            (_, why, e) if out.retry => {
-                Self::Retry(why.as_ref().or(e.as_ref()).cloned().unwrap_or_default())
             }
             (_, Some(why), _) => Self::Not(why.clone()),
             (Some("sent"), _, e) => Self::Waiting(format!(
@@ -310,6 +328,7 @@ impl<S: Shadow> World<S> {
                 sent: false,
                 quiet: 0,
                 memory,
+                net: None,
             });
         }
     }
@@ -593,6 +612,7 @@ impl<S: Shadow> World<S> {
             sent: false,
             quiet: 0,
             memory: None,
+            net: None,
         });
         Ok(id)
     }
@@ -708,6 +728,10 @@ impl<S: Shadow> World<S> {
             if self.orders[i].view.state.is_terminal() || self.orders[i].waiting {
                 continue;
             }
+            self.resend_held(i, tick.slot).await;
+            if self.orders[i].view.state.is_terminal() {
+                continue;
+            }
             let intents = {
                 let e = &mut self.orders[i];
                 let ctx = Ctx {
@@ -785,6 +809,9 @@ impl<S: Shadow> World<S> {
                         );
                         continue;
                     }
+                    if let Some(n) = self.orders[i].net.as_mut() {
+                        n.held.retain(|(held, _)| !same_send(held, &tx));
+                    }
                     let key = (trader, tx.symbol().to_string());
                     let close = matches!(tx, Tx::Close { .. });
                     if close && !self.in_flight.insert(key.clone()) {
@@ -819,10 +846,7 @@ impl<S: Shadow> World<S> {
                     self.sims.0 += 1;
                     self.sims.1 += u64::from(!sim.ok);
                     self.orders[i].sent = true;
-                    if !matches!(tx, Tx::Close { .. }) && sim.live.is_some() {
-                        self.orders[i].live = Unplaced::of(&tx, &sim);
-                        self.retry_unsent(i, &tx);
-                    }
+                    let unsent = self.network(i, &tx, &sim, slot);
                     if sim
                         .live
                         .as_ref()
@@ -845,6 +869,11 @@ impl<S: Shadow> World<S> {
                     }
                     if close {
                         self.in_flight.remove(&key);
+                    }
+                    if unsent {
+                        let event = self.sim_event(order_id, &tx, &sim);
+                        self.out.send(Some(&trader), event);
+                        continue;
                     }
                     if sim.fill.is_some_and(|f| f.base_lots > 0) && self.needs_health(&trader) {
                         self.margin_after_fill(&info, &tx).await;
@@ -902,8 +931,19 @@ impl<S: Shadow> World<S> {
                     "stopped: a later send wasn't placed: {why}. What it placed before stays on Phoenix"
                 );
             }
+            Some(Unplaced::GaveUp(why)) => {
+                state = OrderState::Error;
+                detail = why.clone();
+            }
             Some(Unplaced::Waiting(why)) if !state.is_terminal() => {
                 detail = why.clone();
+                if placing {
+                    state = OrderState::Placing;
+                }
+            }
+            _ if !state.is_terminal() && e.net.as_ref().is_some_and(|n| !n.held.is_empty()) => {
+                let why = e.net.as_ref().map(|n| n.why.as_str()).unwrap_or_default();
+                detail = format!("not sent, the network failed: {why}. Trying again");
                 if placing {
                     state = OrderState::Placing;
                 }
@@ -934,14 +974,150 @@ impl<S: Shadow> World<S> {
         }
     }
 
-    /// Hands a send the network kept from going out back to its order, which tries again if
-    /// it can; one that can't stops, as for any other placement that wasn't made.
-    fn retry_unsent(&mut self, i: usize, tx: &Tx) {
-        let e = &mut self.orders[i];
-        if let Some(Unplaced::Retry(why)) = &e.live {
-            let why = why.clone();
-            e.live = (!e.machine.on_unsent(tx, &why)).then_some(Unplaced::Not(why));
+    /// What live send `tx` of order `i` left, as `sim` says. Returns whether the network kept
+    /// it from going out: then the order tries it again, by itself or from what this holds
+    /// once its backoff passes, unless its sends have failed so for [`GIVE_UP_MS`], when it
+    /// stops. Any other outcome ends the order's run of network failures.
+    fn network(&mut self, i: usize, tx: &Tx, sim: &SimResult, slot: u64) -> bool {
+        let Some(out) = sim.live.as_ref() else {
+            return false;
+        };
+        if !out.retry {
+            let e = &mut self.orders[i];
+            if out.status.as_deref() != Some(super::chain::SENDING) {
+                e.net = None;
+            }
+            if !matches!(tx, Tx::Close { .. }) {
+                e.live = Unplaced::of(tx, sim);
+            }
+            return false;
         }
+        let why = out
+            .refused
+            .clone()
+            .or_else(|| out.error.clone())
+            .unwrap_or_default();
+        let trader = &self.traders[&self.orders[i].trader];
+        let symbol = tx.symbol();
+        let stop = match trader.stops.get(symbol).and_then(|s| s.first()) {
+            Some(&(_, t)) => format!(
+                "the stop on Phoenix is still at {}",
+                self.metadata.get_market_calculator(symbol).map_or_else(
+                    || format!("{t} ticks"),
+                    |c| { format!("{}", c.ticks_to_price(Ticks::new(t))) }
+                )
+            ),
+            None => format!("there is no {symbol} stop on Phoenix"),
+        };
+        let open = match tx {
+            Tx::Close { side, .. } => {
+                machine::open_lots(trader.positions.get(symbol).copied().unwrap_or(0), *side)
+            }
+            _ => 0,
+        };
+        let now = self.now_ms;
+        let e = &mut self.orders[i];
+        e.live = None;
+        let n = e.net.get_or_insert_with(|| NetFail {
+            since_ms: now,
+            failures: 0,
+            due_slot: 0,
+            why: String::new(),
+            held: Vec::new(),
+        });
+        n.failures = (n.failures + 1).min(crate::trailing::MAX_BACKOFF);
+        n.due_slot = slot + (RETRY_SLOTS << n.failures);
+        n.why.clone_from(&why);
+        n.held.retain(|(held, _)| !same_send(held, tx));
+        if now.saturating_sub(n.since_ms) >= GIVE_UP_MS {
+            n.held.clear();
+            e.live = Some(Unplaced::GaveUp(format!(
+                "stopped after {} minutes of network failures; {stop}",
+                GIVE_UP_MS / 60_000
+            )));
+        } else if !e.machine.on_unsent(tx, &why) {
+            n.held.push((tx.clone(), open));
+        }
+        true
+    }
+
+    /// Sends order `i` again that the network kept from going out, once their backoff has
+    /// passed by `slot`. A close goes at the current mark; if its position shrank meanwhile,
+    /// the order hears it wasn't sent and sizes it again from the position now.
+    async fn resend_held(&mut self, i: usize, slot: u64) {
+        let e = &self.orders[i];
+        let trader = e.trader;
+        let Some(n) = e
+            .net
+            .as_ref()
+            .filter(|n| !n.held.is_empty() && slot >= n.due_slot)
+        else {
+            return;
+        };
+        // `run` would skip them now, and they would be lost: they wait for the next mark.
+        if self.landing.contains_key(&trader)
+            || self.unread_stops.contains_key(&e.view.order_id)
+            || n.held.iter().any(|(tx, _)| {
+                matches!(tx, Tx::Close { .. })
+                    && self.in_flight.contains(&(trader, tx.symbol().to_string()))
+            })
+        {
+            return;
+        }
+        let why = n.why.clone();
+        let held = self.orders[i]
+            .net
+            .as_mut()
+            .map(|n| std::mem::take(&mut n.held))
+            .unwrap_or_default();
+        let mut intents = Vec::new();
+        for (tx, open_then) in held {
+            let Tx::Close {
+                symbol,
+                side,
+                base_lots,
+                mark,
+                client_order_id,
+            } = tx
+            else {
+                intents.push(Intent::Tx(tx));
+                continue;
+            };
+            let positions = &self.traders[&trader].positions;
+            if machine::open_lots(positions.get(&symbol).copied().unwrap_or(0), side) < open_then {
+                let tx = Tx::Close {
+                    symbol,
+                    side,
+                    base_lots,
+                    mark,
+                    client_order_id,
+                };
+                let sim = SimResult {
+                    error: Some(format!(
+                        "not sent, the network failed: {why}; the position has shrunk since"
+                    )),
+                    ..SimResult::default()
+                };
+                let e = &mut self.orders[i];
+                let ctx = Ctx {
+                    metadata: self.metadata,
+                    marks: &self.marks,
+                    positions,
+                    health: self.health.get(&trader).map(|(_, h)| h),
+                    now_ms: self.now_ms,
+                };
+                intents.extend(e.machine.on_sim(&ctx, &tx, &sim));
+                continue;
+            }
+            intents.push(Intent::Tx(Tx::Close {
+                mark: self.marks.get(&symbol).copied().unwrap_or(mark),
+                symbol,
+                side,
+                base_lots,
+                client_order_id,
+            }));
+        }
+        self.run(i, slot, intents).await;
     }
 
     /// A live send finished landing: re-read the trader from chain, publish the result and
@@ -968,11 +1144,12 @@ impl<S: Shadow> World<S> {
         else {
             return;
         };
-        if !matches!(tx, Tx::Close { .. }) {
-            self.orders[i].live = Unplaced::of(&tx, &l.sim);
-            self.retry_unsent(i, &tx);
-        }
         self.orders[i].sent = true;
+        if self.network(i, &tx, &l.sim, slot) {
+            self.run(i, slot, Vec::new()).await;
+            self.remember_all();
+            return;
+        }
         let placed = match &tx {
             Tx::PlaceStop {
                 symbol, trigger, ..
@@ -1642,4 +1819,10 @@ pub(crate) async fn drive<S: Shadow + 'static, M: MarkSource>(
             Some(tick) = ticks.recv() => live.on_tick(&tick, now_ms()).await,
         }
     }
+}
+
+/// Whether `a` and `b` are the same kind of send on the same market: a later one replaces an
+/// earlier one held to try again.
+fn same_send(a: &Tx, b: &Tx) -> bool {
+    std::mem::discriminant(a) == std::mem::discriminant(b) && a.symbol() == b.symbol()
 }

@@ -1199,11 +1199,12 @@ pub fn outcome(landed: anyhow::Result<Landed>) -> Outcome {
                 status: Some(status.into()),
                 refused: None,
                 error: Some(format!("{e:#}")),
-                // Both blockhashes expired and nothing landed: the network's doing.
+                // Both blockhashes expired and nothing landed, or Privy couldn't be reached
+                // to sign: the network's doing.
                 retry: matches!(
                     e.downcast_ref::<LandError>(),
                     Some(LandError::Expired { .. })
-                ),
+                ) || crate::rpc::transient(&e),
             }
         }
     }

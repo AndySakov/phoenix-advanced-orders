@@ -490,7 +490,18 @@ impl Client {
             })),
             "sign",
         )
-        .await?;
+        .await
+        .map_err(|e| match e.downcast_ref::<reqwest::Error>() {
+            Some(_) => crate::rpc::Unreachable(format!("Privy sign: {e:#}")).into(),
+            None => e,
+        })?;
+        if status == 429 || (500..600).contains(&status) {
+            return Err(crate::rpc::Unreachable(format!(
+                "Privy sign: {status} {}",
+                message(&body)
+            ))
+            .into());
+        }
         if (400..500).contains(&status) {
             return Ok(Signed::Refused {
                 status,
