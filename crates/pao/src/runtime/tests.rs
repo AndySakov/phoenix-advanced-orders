@@ -3077,3 +3077,402 @@ async fn a_ratchet_the_network_failed_to_send_is_tried_again() {
         (OrderState::Armed, "native stop at 59.67")
     );
 }
+
+/// The order's last published view, from the events since the last call.
+fn last_view(rx: &mut broadcast::Receiver<Published>, id: &str) -> OrderView {
+    let mut order = None;
+    while let Ok(p) = rx.try_recv() {
+        if let Event::Order { order: o } = p.event
+            && o.order_id == id
+        {
+            order = Some(o);
+        }
+    }
+    order.expect("an order event")
+}
+
+fn sol(slot: u64, mark_price: f64) -> MarkTick {
+    MarkTick {
+        symbol: "SOL".into(),
+        slot,
+        slot_index: 0,
+        mark_price,
+    }
+}
+
+fn live_order(spec: OrderSpec) -> NewOrder {
+    NewOrder {
+        simulate: false,
+        trader: DEMO_TRADER.into(),
+        symbol: "SOL".into(),
+        spec,
+    }
+}
+
+const DOWN: &str = "couldn't read a blockhash: 503 from the RPC";
+
+/// A breakeven whose stop the network kept from going out holds it and sends it again after
+/// the backoff, instead of stopping. Its first send not out yet, it is still placing.
+#[tokio::test]
+async fn a_breakeven_stop_the_network_failed_to_send_goes_again() {
+    let mut fake = Fake::new(true);
+    fake.live = true;
+    fake.placed = Some(crate::live::Outcome {
+        signature: Some("5ig".into()),
+        status: Some("confirmed".into()),
+        refused: None,
+        error: None,
+        retry: false,
+    });
+    fake.info.get_mut().entries = BTreeMap::from([("SOL".to_string(), (482, -298_840_000))]);
+    fake.unreached = std::cell::RefCell::new(vec![DOWN.into()]);
+    let fake = Rc::new(fake);
+    let (mut world, mut rx) = live_world(fake.clone());
+    let id = world
+        .add(
+            live_order(OrderSpec::Breakeven {
+                trigger_profit_pct: 2.0,
+            }),
+            0,
+        )
+        .await
+        .unwrap();
+    world.on_tick(&sol(1_000, 63.30), 1_000).await;
+    let order = last_view(&mut rx, &id);
+    assert_eq!(
+        (order.state, order.detail.as_str()),
+        (
+            OrderState::Placing,
+            "not sent, the network failed: couldn't read a blockhash: 503 from the RPC. Trying again"
+        )
+    );
+    world.on_tick(&sol(1_049, 63.30), 1_049).await;
+    assert_eq!(fake.sims.borrow().len(), 1, "still backing off");
+    world.on_tick(&sol(1_050, 63.30), 1_050).await;
+    let stop = Tx::PlaceStop {
+        symbol: "SOL".into(),
+        side: PositionSide::Long,
+        trigger: 6200,
+        replace: Some(1),
+    };
+    assert_eq!(*fake.sims.borrow(), vec![stop.clone(), stop]);
+    let order = last_view(&mut rx, &id);
+    assert_eq!(
+        (order.state, order.detail.as_str()),
+        (OrderState::Done, "native stop at entry 62")
+    );
+}
+
+/// A time exit's close the network kept from going out isn't one of its three tries: it goes
+/// again after a backoff that doubles each time, at the mark then, until it is sent.
+#[tokio::test]
+async fn a_close_the_network_failed_to_send_goes_again_at_the_mark_then() {
+    let mut fake = Fake::new(true);
+    fake.live = true;
+    fake.chain_after = Some(0);
+    fake.unreached = std::cell::RefCell::new(vec![DOWN.into(); 4]);
+    let fake = Rc::new(fake);
+    let (mut world, mut rx) = live_world(fake.clone());
+    let id = world
+        .add(
+            live_order(OrderSpec::TimeExit {
+                at_unix_ms: 1_000,
+                close_pct: 100.0,
+            }),
+            0,
+        )
+        .await
+        .unwrap();
+    // Fails at 1,000, 1,050, 1,150 and 1,350; sent at 1,750 (50, 100, 200, 400 slots apart).
+    for (slot, price) in [
+        (1_000, 60.00),
+        (1_049, 60.10),
+        (1_050, 60.20),
+        (1_149, 60.30),
+        (1_150, 60.40),
+        (1_350, 60.50),
+        (1_749, 60.60),
+        (1_750, 60.70),
+    ] {
+        world.on_tick(&sol(slot, price), slot).await;
+        if slot == 1_350 {
+            let order = last_view(&mut rx, &id);
+            assert_eq!(
+                (order.state, order.detail.as_str()),
+                (
+                    OrderState::Placing,
+                    "not sent, the network failed: couldn't read a blockhash: 503 from the RPC. Trying again"
+                )
+            );
+        }
+    }
+    let closes: Vec<_> = fake
+        .sims
+        .borrow()
+        .iter()
+        .map(|tx| match tx {
+            Tx::Close {
+                base_lots, mark, ..
+            } => (*base_lots, *mark),
+            tx => panic!("{tx:?}"),
+        })
+        .collect();
+    assert_eq!(
+        closes,
+        vec![
+            (482, 6000),
+            (482, 6020),
+            (482, 6040),
+            (482, 6050),
+            (482, 6070)
+        ]
+    );
+    world.on_tick(&sol(1_751, 60.70), 4_000).await;
+    let order = last_view(&mut rx, &id);
+    assert_eq!(
+        (order.state, order.detail.as_str()),
+        (OrderState::Done, "done: closed 100%")
+    );
+}
+
+/// A close held while the network was down isn't sent from the older size once the position
+/// has shrunk: the order sizes it again from the position now.
+#[tokio::test]
+async fn a_held_close_is_sized_again_when_the_position_shrank() {
+    let mut fake = Fake::new(true);
+    fake.live = true;
+    fake.chain_after = Some(0);
+    fake.unreached = std::cell::RefCell::new(vec![DOWN.into()]);
+    let fake = Rc::new(fake);
+    let (mut world, _rx) = live_world(fake.clone());
+    world
+        .add(
+            live_order(OrderSpec::TimeExit {
+                at_unix_ms: 1_000,
+                close_pct: 100.0,
+            }),
+            0,
+        )
+        .await
+        .unwrap();
+    world.on_tick(&sol(1_000, 60.00), 1_000).await;
+    // The keeper fills 282 lots meanwhile; the next read shows it.
+    fake.info.borrow_mut().positions.insert("SOL".into(), 200);
+    world.on_tick(&sol(1_050, 60.20), 10_000).await;
+    world.on_tick(&sol(1_051, 60.20), 10_001).await;
+    let sizes: Vec<_> = fake
+        .sims
+        .borrow()
+        .iter()
+        .filter_map(|tx| match tx {
+            Tx::Close { base_lots, .. } => Some(*base_lots),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sizes, vec![482, 200]);
+}
+
+/// Auto-protect hands a stop the network kept from going out to the trailing stop that asked
+/// for it, which places its trail again itself.
+#[tokio::test]
+async fn auto_protect_lets_its_trailing_stop_retry_an_unsent_placement() {
+    let mut fake = Fake::new(true);
+    fake.live = true;
+    fake.placed = Some(crate::live::Outcome {
+        signature: Some("5ig".into()),
+        status: Some("confirmed".into()),
+        refused: None,
+        error: None,
+        retry: false,
+    });
+    fake.unreached = std::cell::RefCell::new(vec![DOWN.into()]);
+    let fake = Rc::new(fake);
+    let (mut world, mut rx) = live_world(fake.clone());
+    let id = world
+        .add(
+            live_order(OrderSpec::AutoProtect {
+                trail_bps: 80,
+                symbols: None,
+            }),
+            0,
+        )
+        .await
+        .unwrap();
+    world.on_tick(&sol(1_000, 60.00), 1_000).await;
+    world.on_tick(&sol(1_001, 60.00), 1_001).await;
+    let order = last_view(&mut rx, &id);
+    assert_eq!(
+        (order.state, order.detail.as_str()),
+        (
+            OrderState::Armed,
+            "SOL: the stop wasn't moved, the network failed: couldn't read a blockhash: 503 from \
+             the RPC. Trying again"
+        )
+    );
+}
+
+/// After 30 minutes of network failures in a row an order stops, and says where its stop on
+/// Phoenix still is, instead of trying forever.
+#[tokio::test]
+async fn an_order_stops_after_thirty_minutes_of_network_failures() {
+    let mut fake = Fake::new(true);
+    fake.live = true;
+    fake.placed = Some(crate::live::Outcome {
+        signature: Some("5ig".into()),
+        status: Some("confirmed".into()),
+        refused: None,
+        error: None,
+        retry: false,
+    });
+    fake.info.get_mut().positions = BTreeMap::from([("SOL".to_string(), -16)]);
+    fake.info.get_mut().stops = BTreeMap::from([("SOL".to_string(), vec![(3, 6006)])]);
+    fake.unreached = std::cell::RefCell::new(vec![DOWN.into(); 100]);
+    let fake = Rc::new(fake);
+    let (mut world, mut rx) = live_world(fake.clone());
+    let id = world
+        .add(
+            live_order(OrderSpec::Trailing {
+                trail_bps: 80,
+                min_step_ticks: 5,
+                min_interval_slots: 25,
+                backstop_slots: 20,
+            }),
+            0,
+        )
+        .await
+        .unwrap();
+    world.on_tick(&sol(1_000, 59.60), 1_000).await;
+    // The first failure at 1 s, then one every five minutes, each past its backoff.
+    for k in 0..=5u64 {
+        world
+            .on_tick(&sol(1_100 + 2_000 * k, 59.40), 1_000 + 300_000 * k)
+            .await;
+    }
+    let order = last_view(&mut rx, &id);
+    assert_eq!(order.state, OrderState::Armed, "{}", order.detail);
+    assert_eq!(fake.sims.borrow().len(), 6);
+    world.on_tick(&sol(13_100, 59.40), 1_000 + 1_800_000).await;
+    let order = last_view(&mut rx, &id);
+    assert_eq!(
+        (order.state, order.detail.as_str()),
+        (
+            OrderState::Error,
+            "stopped after 30 minutes of network failures; the stop on Phoenix is still at 60.06"
+        )
+    );
+    world.on_tick(&sol(20_000, 59.40), 1_000 + 2_400_000).await;
+    assert_eq!(fake.sims.borrow().len(), 7, "nothing more once stopped");
+}
+
+/// A trail resumed after a restart over the stop it landed itself names it as its own stop,
+/// not the trader's.
+#[test]
+fn a_trail_resumed_over_its_own_stop_says_so() {
+    let mut info = Fake::new(true).info.into_inner();
+    info.positions = BTreeMap::from([("SOL".to_string(), -16)]);
+    info.stops = BTreeMap::from([("SOL".to_string(), vec![(3, 6006)])]);
+    let spec = OrderSpec::Trailing {
+        trail_bps: 80,
+        min_step_ticks: 5,
+        min_interval_slots: 25,
+        backstop_slots: 20,
+    };
+    let build = || super::machine::build(&spec, "SOL", &info, metadata(), "o1", None).unwrap();
+    let marks = BTreeMap::from([("SOL".to_string(), 5960)]);
+    let ctx = super::machine::Ctx {
+        metadata: metadata(),
+        marks: &marks,
+        positions: &info.positions,
+        health: None,
+        now_ms: 0,
+    };
+    let landed = SimResult {
+        ok: true,
+        live: Some(crate::live::Outcome {
+            signature: Some("5ig".into()),
+            status: Some("confirmed".into()),
+            refused: None,
+            error: None,
+            retry: false,
+        }),
+        ..SimResult::default()
+    };
+    let mut before = build();
+    before.on_sim(
+        &ctx,
+        &Tx::PlaceStop {
+            symbol: "SOL".into(),
+            side: PositionSide::Short,
+            trigger: 6006,
+            replace: Some(3),
+        },
+        &landed,
+    );
+    let memory = before.memory().unwrap();
+    let detail = |recall: Option<&serde_json::Value>| {
+        let mut m = build();
+        if let Some(memory) = recall {
+            m.recall(memory);
+        }
+        m.on_mark(&ctx, &sol(1_000, 59.60), 5960);
+        m.state()
+    };
+    assert_eq!(
+        detail(Some(&memory)),
+        (OrderState::Armed, "native stop at 60.06".into())
+    );
+    assert_eq!(
+        detail(None),
+        (
+            OrderState::Armed,
+            "native stop at 60.06 (the trader's own)".into()
+        )
+    );
+}
+
+/// A held close that comes due while another send of its trader is still landing waits for
+/// the next mark instead of being skipped and lost.
+#[tokio::test]
+async fn a_held_close_waits_while_another_send_of_its_trader_lands() {
+    let mut fake = Fake::new(true);
+    fake.live = true;
+    fake.placed = sending();
+    fake.chain_after = Some(0);
+    fake.info.get_mut().entries = BTreeMap::from([("SOL".to_string(), (482, -298_840_000))]);
+    fake.unreached = std::cell::RefCell::new(vec![DOWN.into()]);
+    let fake = Rc::new(fake);
+    let (mut world, _rx) = live_world(fake.clone());
+    world
+        .add(
+            live_order(OrderSpec::TimeExit {
+                at_unix_ms: 1_000,
+                close_pct: 100.0,
+            }),
+            0,
+        )
+        .await
+        .unwrap();
+    world
+        .add(
+            live_order(OrderSpec::Breakeven {
+                trigger_profit_pct: 2.0,
+            }),
+            0,
+        )
+        .await
+        .unwrap();
+    // The close fails on the network; then the breakeven's stop goes out and is landing
+    // when the close comes due.
+    world.on_tick(&sol(1_000, 60.00), 1_000).await;
+    world.on_tick(&sol(1_010, 63.30), 1_010).await;
+    world.on_tick(&sol(1_050, 63.30), 1_050).await;
+    world.on_landed(landing("confirmed", None)).await;
+    world.on_tick(&sol(1_051, 63.30), 1_051).await;
+    let closes = fake
+        .sims
+        .borrow()
+        .iter()
+        .filter(|tx| matches!(tx, Tx::Close { .. }))
+        .count();
+    assert_eq!(closes, 2);
+}

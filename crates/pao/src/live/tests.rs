@@ -549,6 +549,14 @@ async fn execute_sends_nothing_when_the_simulation_fails_or_a_limit_refuses() {
 
 #[tokio::test]
 async fn a_landing_failure_is_reported_failed_not_landed() {
+    assert!(
+        !outcome(Err(LandError::Rejected {
+            signature: "a".into(),
+            message: "no".into()
+        }
+        .into()))
+        .retry
+    );
     let wire = FakeWire {
         land: Err(LandError::Expired {
             signatures: vec!["a".into(), "b".into()],
@@ -1449,4 +1457,87 @@ mod restart {
                 .is_ok()
         );
     }
+}
+
+/// Privy couldn't be reached to sign: nothing went out, so the order tries again. A refusal
+/// to sign is Privy's answer, not the network's.
+#[test]
+fn an_unreachable_signer_is_the_networks_fault() {
+    let unreachable = outcome(Err(anyhow::Error::new(crate::rpc::Unreachable(
+        "Privy sign: 503 overloaded".into(),
+    ))));
+    assert_eq!(
+        (unreachable.retry, unreachable.error.as_deref()),
+        (true, Some("Privy sign: 503 overloaded"))
+    );
+    assert!(!outcome(Err(anyhow::anyhow!("Privy refused to sign (400): policy"))).retry);
+}
+
+/// The signing simulation's RPC fails reading the mark.
+struct MarkDown;
+
+impl SimulateExact for MarkDown {
+    fn simulate_exact<'a>(
+        &'a self,
+        _: &'a [u8],
+        _: Pubkey,
+        _: &'a str,
+    ) -> futures::future::BoxFuture<'a, anyhow::Result<LiveSim>> {
+        Box::pin(async {
+            Err(
+                anyhow::Error::new(crate::rpc::Unreachable("503 from the RPC".into()))
+                    .context("couldn't read the SOL mark on chain"),
+            )
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_mark_the_rpc_could_not_read_at_signing_is_tried_again() {
+    let ixs = stop_attempt_ixs(6_000).await;
+    let tx = Tx::PlaceStop {
+        symbol: "SOL".into(),
+        side: PositionSide::Long,
+        trigger: 6_000,
+        replace: None,
+    };
+    let mut wire = FakeWire::ok(482);
+    wire.sim.fill_usdc = 0.0;
+    wire.sim.resting_after = Some(vec![falling(Some(482))]);
+    let ticket = prepare(
+        &mut Gate::new(config()),
+        &wire,
+        &Attempt {
+            trader: temi(),
+            signer: wallet(),
+            tx: &tx,
+            ixs: ixs.clone(),
+            before: 482,
+            asset_id: 0,
+            notional_bound_usdc: 0.0,
+        },
+    )
+    .await
+    .unwrap_or_else(|o| panic!("{o:?}"));
+    let privy = RecordingSigner::default();
+    let signed = SimulateFirst {
+        ticket: &ticket,
+        sim: &MarkDown,
+        signer: &privy,
+    }
+    .sign(live_transaction(
+        &ixs,
+        wallet(),
+        Hash::new_from_array([3; 32]),
+    ))
+    .await;
+    let out = outcome(signed.map(|_| unreachable!("nothing is signed")));
+    assert_eq!(
+        (out.retry, out.error.as_deref()),
+        (
+            true,
+            Some("couldn't read the SOL mark on chain: 503 from the RPC")
+        )
+    );
+    assert!(privy.signed.into_inner().unwrap().is_empty());
 }
