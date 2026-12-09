@@ -41,8 +41,9 @@ reduce-only IOC instead (`Breached`).
 
 **Keeper backstop.** After the stop crosses, the engine waits 20 slots (about 4-5 s,
 `--backstop-slots`), re-reads the position and closes whatever the keeper left with a
-reduce-only IOC sized to that read. A keeper fill that lands first makes the close smaller
-or refused, so it can't double up.
+reduce-only IOC sized to that read. Live, the send reads the chain again and closes what is
+left then, and cancels the crossed native stop in the same transaction, so the keeper's fill
+and the close can't both land: whichever is first, the other finds nothing to close.
 
 **Cross-market conditional** (`crates/pao/src/cross.rs`). One market's mark acts on a
 position in another: close a percentage with a Flight-wrapped reduce-only IOC, or place a
