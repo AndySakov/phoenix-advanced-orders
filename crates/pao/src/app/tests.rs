@@ -1327,6 +1327,99 @@ async fn cookies_cross_origin_only_from_the_app_and_landing_origins() {
     }
 }
 
+/// The GitHub Pages build is another site: the session cookie never reaches it, so it may read
+/// the API and nothing else.
+#[tokio::test]
+async fn the_github_pages_build_reads_and_changes_nothing() {
+    let allowed = |method: &str, path: &str, asks: Option<&str>| {
+        let mut r = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("host", "127.0.0.1:8400")
+            .header("origin", GH_PAGES_ORIGIN);
+        if let Some(m) = asks {
+            r = r.header("access-control-request-method", m);
+        }
+        let r = r.body(Body::empty()).unwrap();
+        async move {
+            let res = app().oneshot(r).await.unwrap();
+            (
+                res.status(),
+                res.headers()
+                    .get("access-control-allow-origin")
+                    .map(|v| v.to_str().unwrap().to_string()),
+            )
+        }
+    };
+    let ours = Some(GH_PAGES_ORIGIN.to_string());
+    assert_eq!(
+        allowed("GET", "/api/health", None).await,
+        (StatusCode::OK, ours.clone())
+    );
+    assert_eq!(
+        allowed("OPTIONS", "/api/sample-traders", Some("GET"))
+            .await
+            .1,
+        ours
+    );
+    assert_eq!(allowed("OPTIONS", "/api/demo", Some("POST")).await.1, None);
+    assert_eq!(
+        allowed("POST", "/api/demo", None).await,
+        (StatusCode::FORBIDDEN, None)
+    );
+}
+
+/// The app answers on two public names; a session is per name, so pages load on the first.
+#[tokio::test]
+async fn a_second_public_host_sends_page_loads_to_the_first() {
+    let app = router(
+        AppState::new(
+            APP_KEY.parse().unwrap(),
+            Access::new(
+                [0, 0, 0, 0].into(),
+                8080,
+                &[PUBLIC.into(), "ratchet-app.fly.dev".into()],
+            ),
+            crate::runtime::testing::spawn_runtime().0,
+        )
+        .with_auth(test_auth()),
+        std::path::Path::new("/nonexistent"),
+    );
+    let get = |host: &'static str, uri: &'static str| {
+        let app = app.clone();
+        async move {
+            let res = app
+                .oneshot(
+                    Request::builder()
+                        .uri(uri)
+                        .header("host", host)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            (
+                res.status(),
+                res.headers()
+                    .get("location")
+                    .map(|v| v.to_str().unwrap().to_string()),
+            )
+        }
+    };
+    assert_eq!(
+        get("ratchet-app.fly.dev", "/?api=x").await,
+        (
+            StatusCode::PERMANENT_REDIRECT,
+            Some("https://ratchet-app.teminife.com/?api=x".into())
+        )
+    );
+    assert_eq!(
+        get("ratchet-app.fly.dev", "/api/health").await,
+        (StatusCode::OK, None)
+    );
+    assert_eq!(get(PUBLIC, "/").await, (StatusCode::OK, None));
+}
+
 /// (3) A challenge is stateless: an HMAC over the message. A forged or edited one, a used
 /// nonce, or a message for another host is refused; nothing caps how often the owner signs.
 #[tokio::test]

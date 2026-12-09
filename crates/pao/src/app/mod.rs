@@ -36,6 +36,9 @@ use types::*;
 
 pub const DEFAULT_PORT: u16 = 8400;
 pub const LANDING_ORIGIN: &str = "https://ratchet.teminife.com";
+/// The GitHub Pages build of the site. It is another site, so the session cookie never reaches
+/// it: it may read, and signing in and every change happen on the app itself.
+pub const GH_PAGES_ORIGIN: &str = "https://andysakov.github.io";
 const MAX_BODY: usize = 16 * 1024;
 const MAX_DEMOS: usize = 4;
 const MAX_DEMOS_PER_CLIENT: usize = 1;
@@ -175,6 +178,7 @@ impl Prefs {
 pub struct Access {
     hosts: Vec<String>,
     origins: Vec<String>,
+    public: Vec<String>,
 }
 
 impl Access {
@@ -189,11 +193,22 @@ impl Access {
             hosts.push(h.clone());
             origins.push(format!("https://{h}"));
         }
-        Self { hosts, origins }
+        Self {
+            hosts,
+            origins,
+            public: public_hosts.to_vec(),
+        }
     }
 
     pub fn host_ok(&self, host: &str) -> bool {
         self.hosts.iter().any(|h| h == host)
+    }
+
+    /// Where a page load on `host` belongs instead: the first public host, when `host` is
+    /// another public name of this server. Sessions are per host, so one name means one sign-in.
+    fn canonical(&self, host: &str) -> Option<&str> {
+        let (first, others) = self.public.split_first()?;
+        others.iter().any(|h| h == host).then_some(first.as_str())
     }
 
     /// The listed sites, and pages served from this machine.
@@ -429,7 +444,12 @@ async fn guard(
         .extensions()
         .get::<axum::extract::ConnectInfo<SocketAddr>>()
         .map(|c| c.0);
-    match check(&state, req.method(), req.uri().path(), req.headers(), peer) {
+    let uri = req
+        .uri()
+        .path_and_query()
+        .map_or("/", |p| p.as_str())
+        .to_string();
+    match check(&state, req.method(), &uri, req.headers(), peer) {
         Ok(client) => {
             req.extensions_mut().insert(client);
             next.run(req).await
@@ -441,7 +461,7 @@ async fn guard(
 fn check(
     state: &AppState,
     method: &Method,
-    path: &str,
+    uri: &str,
     headers: &axum::http::HeaderMap,
     peer: Option<SocketAddr>,
 ) -> Result<limit::Client, Response> {
@@ -451,13 +471,22 @@ fn check(
         (Some(h), None) => h.to_str().ok(),
         _ => None,
     };
-    if !one_host.is_some_and(|h| state.access.host_ok(h)) {
+    let Some(host) = one_host.filter(|h| state.access.host_ok(h)) else {
         return Err(ApiError(
             StatusCode::FORBIDDEN,
             format!("forbidden host: open http://{}", state.access.hosts[0]),
         )
         .into_response());
+    };
+    if [Method::GET, Method::HEAD].contains(method)
+        && !uri.starts_with("/api/")
+        && let Some(to) = state.access.canonical(host)
+    {
+        return Err(
+            axum::response::Redirect::permanent(&format!("https://{to}{uri}")).into_response(),
+        );
     }
+    let path = uri.split('?').next().unwrap_or(uri);
     let changes = ![Method::GET, Method::HEAD, Method::OPTIONS].contains(method);
     if changes && header(header::ORIGIN).is_some_and(|o| !state.access.origin_ok(o)) {
         return Err(ApiError(StatusCode::FORBIDDEN, "forbidden origin".into()).into_response());
@@ -485,9 +514,24 @@ fn check(
 
 fn cors(access: Arc<Access>) -> CorsLayer {
     CorsLayer::new()
-        .allow_origin(AllowOrigin::predicate(move |origin: &HeaderValue, _| {
-            origin.to_str().is_ok_and(|o| access.origin_ok(o))
-        }))
+        .allow_origin(AllowOrigin::predicate(
+            move |origin: &HeaderValue, parts| {
+                let reads = || {
+                    let m = if parts.method == Method::OPTIONS {
+                        parts
+                            .headers
+                            .get(header::ACCESS_CONTROL_REQUEST_METHOD)
+                            .and_then(|m| Method::from_bytes(m.as_bytes()).ok())
+                    } else {
+                        Some(parts.method.clone())
+                    };
+                    m.is_some_and(|m| m == Method::GET || m == Method::HEAD)
+                };
+                origin
+                    .to_str()
+                    .is_ok_and(|o| access.origin_ok(o) || (o == GH_PAGES_ORIGIN && reads()))
+            },
+        ))
         .allow_methods([Method::GET, Method::POST, Method::DELETE])
         .allow_headers([
             header::CONTENT_TYPE,

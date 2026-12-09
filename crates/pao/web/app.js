@@ -1,4 +1,4 @@
-import { api, stream, alertStream, MOCK, BASE, API_REFUSED } from "./api.js";
+import { api, stream, alertStream, MOCK, BASE, API_REFUSED, SIGN_IN_AT } from "./api.js";
 import { check as checkTx } from "./txcheck.js";
 import * as W from "./wallet.js";
 import { chart } from "./chart.js";
@@ -199,6 +199,10 @@ async function signInAsOwner(t) {
   const live = () => S.signedIn && S.signedIn.owner === t.owner && S.signedIn.expires_ms > Date.now() + 10_000;
   if (S.signedIn === undefined) S.signedIn = await api.signedIn().catch(() => null);
   if (live()) return;
+  if (SIGN_IN_AT) {
+    location.assign(`${SIGN_IN_AT}/${location.hash}`);
+    throw new Error(`signing in happens on the app: opening ${SIGN_IN_AT}`);
+  }
   if (!S.session) throw new Error("connect the wallet that owns this account first");
   const me = S.session.account.address;
   if (me !== t.owner) throw new Error(`only this account's owner wallet (${fmt.short(t.owner)}) can do this; ${fmt.short(me)} is connected`);
