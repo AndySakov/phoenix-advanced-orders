@@ -62,6 +62,10 @@ pub(crate) trait Machine {
     /// include its fill.
     fn on_sim(&mut self, ctx: &Ctx<'_>, tx: &Tx, sim: &SimResult) -> Vec<Intent>;
     fn state(&self) -> (OrderState, String);
+    /// A live placement this order sent for `symbol` landed; `stop` is the stop it placed as
+    /// read from chain after (index, trigger), `None` if the read doesn't show it. An order
+    /// that replaces its stop replaces this one next.
+    fn on_stop_landed(&mut self, _symbol: &str, _stop: Option<(u8, u64)>) {}
 }
 
 /// Builds the machine for `spec` on `symbol` of `trader`, or says why it can't be armed.
@@ -261,7 +265,8 @@ struct TrailingOrder {
     side: PositionSide,
     config: TrailConfig,
     /// The trader's live native stop (index, trigger): each placement replaces it. In shadow
-    /// mode the chain never changes, so it stays the one to replace.
+    /// mode the chain never changes, so it stays the one to replace; in live mode it becomes
+    /// the stop each placement lands.
     live: Option<(u8, u64)>,
     backstop_slots: u64,
     /// Backstop closes before giving up, if limited (the demo); `tries` made so far.
@@ -450,6 +455,12 @@ impl Machine for TrailingOrder {
 
     fn state(&self) -> (OrderState, String) {
         (self.state, self.detail.clone())
+    }
+
+    fn on_stop_landed(&mut self, symbol: &str, stop: Option<(u8, u64)>) {
+        if symbol == self.symbol {
+            self.live = stop;
+        }
     }
 }
 

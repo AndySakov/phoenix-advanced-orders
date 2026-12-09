@@ -163,6 +163,12 @@ impl Machine for AutoProtectMachine {
         };
         (state, self.detail.clone())
     }
+
+    fn on_stop_landed(&mut self, symbol: &str, stop: Option<(u8, u64)>) {
+        if let Some(child) = self.children.get_mut(symbol) {
+            child.on_stop_landed(symbol, stop);
+        }
+    }
 }
 
 pub(crate) struct BreakevenMachine {
@@ -285,5 +291,11 @@ impl Machine for BreakevenMachine {
 
     fn state(&self) -> (OrderState, String) {
         (self.state, self.detail.clone())
+    }
+
+    fn on_stop_landed(&mut self, symbol: &str, stop: Option<(u8, u64)>) {
+        if symbol == self.symbol {
+            self.live = stop;
+        }
     }
 }

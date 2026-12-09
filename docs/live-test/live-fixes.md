@@ -1,0 +1,4 @@
+# live-fixes
+
+1. One stop driver per position. At https://ratchet-app.teminife.com, on a trader with a SOL position and an entry price, arm a Trailing stop on SOL, then Breakeven on SOL: refused with "This SOL position already has a trailing stop (ord-N). Cancel it first: two orders moving one stop on Phoenix would undo each other." A Cross with a stop price is refused the same way. Cancel the trail, arm Breakeven, then a Trailing stop: refused with "… already has a breakeven order that moves its stop (ord-N) …".
+2. A stop placed in Phoenix's UI after arming (live trader only). On a live trader that has never had a Phoenix stop, arm a trailing stop, then place any stop in Phoenix's own UI. The next ratchet is not refused with "the shadow simulation failed: … AccountAlreadyInitialized". Before this fix it was.

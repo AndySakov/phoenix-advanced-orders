@@ -230,11 +230,11 @@ fn events_serialize_to_the_contract_shapes() {
             fill: None,
             stop_after: None,
             live: LiveView {
+                simulated: false,
                 live: Some(true),
                 signature: Some("sig".into()),
                 status: Some("confirmed".into()),
                 refused: None,
-                simulated: false,
             },
         })
         .unwrap(),
@@ -1987,6 +1987,269 @@ async fn a_second_trail_on_one_position_is_refused() {
         world.add(protect(Some(vec!["BTC".into()])), 0).await,
         Ok("o4".into())
     );
+}
+
+#[tokio::test]
+async fn breakeven_and_a_cross_stop_count_as_driving_the_stop() {
+    let mut fake = Fake::new(true);
+    fake.info.get_mut().entries = BTreeMap::from([("SOL".to_string(), (482, -298_840_000))]);
+    let (mut world, _rx) = live_world(Rc::new(fake));
+    let order = |spec| NewOrder {
+        simulate: false,
+        trader: DEMO_TRADER.into(),
+        symbol: "SOL".into(),
+        spec,
+    };
+    let breakeven = || {
+        order(OrderSpec::Breakeven {
+            trigger_profit_pct: 2.0,
+        })
+    };
+    let cross = |action| {
+        order(OrderSpec::Cross {
+            ref_symbol: "BTC".into(),
+            direction: super::Direction::Below,
+            level: 1.0,
+            action,
+        })
+    };
+    assert_eq!(world.add(trailing("SOL"), 0).await.unwrap(), "o1");
+    assert_eq!(
+        world.add(breakeven(), 0).await.unwrap_err(),
+        "This SOL position already has a trailing stop (o1). Cancel it first: two orders moving one stop on Phoenix would undo each other."
+    );
+    assert_eq!(
+        world
+            .add(cross(super::CrossAction::Stop { stop_price: 1.0 }), 0)
+            .await
+            .unwrap_err(),
+        "This SOL position already has a trailing stop (o1). Cancel it first: two orders moving one stop on Phoenix would undo each other."
+    );
+    // Orders that only close or take profit arm next to it.
+    world
+        .add(cross(super::CrossAction::Close { close_pct: 50.0 }), 0)
+        .await
+        .unwrap();
+    world
+        .add(
+            order(OrderSpec::LiquidationBuffer {
+                min_margin_ratio: 1.5,
+                trim_pct: 25.0,
+            }),
+            0,
+        )
+        .await
+        .unwrap();
+
+    world.cancel("o1").unwrap();
+    let be = world.add(breakeven(), 0).await.unwrap();
+    assert_eq!(
+        world.add(trailing("SOL"), 0).await.unwrap_err(),
+        format!(
+            "This SOL position already has a breakeven order that moves its stop ({be}). Cancel it first: two orders moving one stop on Phoenix would undo each other."
+        )
+    );
+}
+
+/// Live mode: each ratchet replaces the stop the last one landed, not the stop the trader had
+/// when the order was armed (here none, so every ratchet would have stacked a new stop).
+#[tokio::test]
+async fn a_live_ratchet_replaces_the_stop_the_last_placement_landed() {
+    let mut fake = Fake {
+        placed: Some(crate::live::Outcome {
+            signature: None,
+            status: Some(super::chain::SENDING.into()),
+            refused: None,
+            error: None,
+        }),
+        ..Fake::new(true)
+    };
+    fake.info.get_mut().stops.clear();
+    fake.info.get_mut().positions = BTreeMap::from([("SOL".to_string(), -482)]);
+    let fake = Rc::new(fake);
+    let (mut world, _rx) = live_world(fake.clone());
+    world.add(trailing("SOL"), 0).await.unwrap();
+    let tape = tape();
+    let placements = || {
+        fake.sims
+            .borrow()
+            .iter()
+            .filter_map(|tx| match tx {
+                Tx::PlaceStop {
+                    trigger, replace, ..
+                } => Some((*trigger, *replace)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut landed = 0;
+    for (slot, tick) in &tape {
+        world.on_tick(tick, *slot).await;
+        let p = placements();
+        if p.len() > landed {
+            let (trigger, _) = p[landed];
+            landed += 1;
+            fake.info.borrow_mut().stops =
+                BTreeMap::from([("SOL".to_string(), vec![(2 + landed as u8, trigger)])]);
+            world
+                .on_landed(Landing {
+                    trader: DEMO_TRADER.parse().unwrap(),
+                    sim: SimResult {
+                        ok: true,
+                        live: Some(crate::live::Outcome {
+                            signature: Some("5ig".into()),
+                            status: Some("confirmed".into()),
+                            refused: None,
+                            error: None,
+                        }),
+                        ..SimResult::default()
+                    },
+                })
+                .await;
+        }
+        if landed == 3 {
+            break;
+        }
+    }
+    let replaces: Vec<Option<u8>> = placements().iter().map(|(_, r)| *r).collect();
+    assert_eq!(replaces, vec![None, Some(3), Some(4)]);
+}
+
+/// A take-profit placement that was sent but not confirmed may still land: the scale-out
+/// must not treat it as refused and switch to taking profit with its own IOCs.
+#[tokio::test]
+async fn a_scale_out_whose_legs_may_still_land_keeps_them() {
+    let mut fake = Fake {
+        placed: Some(crate::live::Outcome {
+            signature: None,
+            status: Some(super::chain::SENDING.into()),
+            refused: None,
+            error: None,
+        }),
+        ..Fake::new(true)
+    };
+    fake.info.get_mut().positions = BTreeMap::from([("SOL".to_string(), -482)]);
+    let fake = Rc::new(fake);
+    let (mut world, mut rx) = live_world(fake.clone());
+    world
+        .add(
+            NewOrder {
+                simulate: false,
+                trader: DEMO_TRADER.into(),
+                symbol: "SOL".into(),
+                spec: OrderSpec::ScaleOut {
+                    levels: vec![super::ScaleLevel {
+                        price: 50.0,
+                        pct: 50,
+                    }],
+                },
+            },
+            0,
+        )
+        .await
+        .unwrap();
+    let tape = tape();
+    world.on_tick(&tape[0].1, tape[0].0).await;
+    assert!(matches!(
+        fake.sims.borrow()[..],
+        [Tx::PlaceTakeProfits { .. }]
+    ));
+    world
+        .on_landed(Landing {
+            trader: DEMO_TRADER.parse().unwrap(),
+            sim: SimResult {
+                ok: false,
+                error: Some("Live: sent, not confirmed".into()),
+                live: Some(crate::live::Outcome {
+                    signature: Some("5ig".into()),
+                    status: Some("sent".into()),
+                    refused: None,
+                    error: Some("5ig has no status yet and may still land".into()),
+                }),
+                ..SimResult::default()
+            },
+        })
+        .await;
+    let lines = drain(&mut rx);
+    assert!(
+        !lines.iter().any(|l| l.contains("legs_refused")),
+        "{lines:#?}"
+    );
+    assert_eq!(
+        lines
+            .iter()
+            .rfind(|l| l.starts_with("o1 order"))
+            .map(String::as_str),
+        Some("o1 order Armed: sent, not confirmed yet: 5ig has no status yet and may still land")
+    );
+}
+
+/// Phoenix's keeper fills a live trader's stop or take-profit leg without telling us: the
+/// world reads the trader again every 2 s, so a backstop doesn't close it a second time.
+#[tokio::test]
+async fn a_live_traders_position_is_read_again_while_it_has_orders() {
+    let fake = Rc::new(Fake {
+        live: true,
+        ..Fake::new(true)
+    });
+    let (mut world, _rx) = live_world(fake.clone());
+    world.add(trailing("SOL"), 0).await.unwrap();
+    let trader: Pubkey = DEMO_TRADER.parse().unwrap();
+    let tape = tape();
+    let (t0, tick) = &tape[0];
+    fake.info.borrow_mut().positions.insert("SOL".into(), 241);
+    world.on_tick(tick, *t0).await;
+    assert_eq!(world.position(&trader, "SOL"), Some(241));
+    fake.info.borrow_mut().positions.insert("SOL".into(), 100);
+    let later = |ms: u64| tape.iter().find(|(t, _)| *t >= t0 + ms).unwrap();
+    let (t, tick) = later(1_000);
+    world.on_tick(tick, *t).await;
+    assert_eq!(
+        world.position(&trader, "SOL"),
+        Some(241),
+        "not again within 2 s"
+    );
+    let (t, tick) = later(2_000);
+    world.on_tick(tick, *t).await;
+    assert_eq!(world.position(&trader, "SOL"), Some(100));
+}
+
+/// A live trader's close that wasn't sent (here: simulated only) leaves the position as the
+/// chain has it; a simulated fill must not be counted as closed.
+#[tokio::test]
+async fn a_live_traders_unsent_close_doesnt_count_as_closed() {
+    let fake = Rc::new(Fake {
+        live: true,
+        ..Fake::new(true)
+    });
+    let (mut world, _rx) = live_world(fake.clone());
+    world
+        .add(
+            NewOrder {
+                simulate: false,
+                trader: DEMO_TRADER.into(),
+                symbol: "SOL".into(),
+                spec: OrderSpec::TimeExit {
+                    at_unix_ms: 1,
+                    close_pct: 50.0,
+                },
+            },
+            0,
+        )
+        .await
+        .unwrap();
+    let tape = tape();
+    world.on_tick(&tape[0].1, tape[0].0).await;
+    assert!(
+        fake.sims
+            .borrow()
+            .iter()
+            .any(|tx| matches!(tx, Tx::Close { .. })),
+        "{:?}",
+        fake.sims.borrow()
+    );
+    let trader: Pubkey = DEMO_TRADER.parse().unwrap();
+    assert_eq!(world.position(&trader, "SOL"), Some(482));
 }
 
 /// A simulated order on a live trader is built and simulated like a live one and never sent:

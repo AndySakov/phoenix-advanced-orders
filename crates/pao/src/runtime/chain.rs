@@ -43,6 +43,7 @@ pub struct ChainShadow {
 
 /// Live mode's gate and signer.
 struct Live {
+    config: LiveConfig,
     gate: Arc<tokio::sync::Mutex<Gate>>,
     wire: ChainWire,
     /// Where spawned landings report back; the receiver goes to the live world.
@@ -65,6 +66,12 @@ impl ChainShadow {
         }
     }
 
+    /// Reads and simulates through `rpc` instead of the `RPC` environment variable's.
+    pub fn with_rpc(mut self, rpc: SolanaRpc) -> Self {
+        self.rpc = rpc;
+        self
+    }
+
     /// Sends for real for `live`'s traders; everyone else stays in shadow mode. Each send's
     /// signature goes to `store` before it goes to the RPC, and leaves once it settles.
     pub fn with_live(
@@ -75,9 +82,10 @@ impl ChainShadow {
         self.live = live.map(|(config, privy)| {
             let (done, landings) = mpsc::unbounded_channel();
             Live {
+                config: config.clone(),
                 gate: Arc::new(tokio::sync::Mutex::new(Gate::new(config))),
                 wire: ChainWire {
-                    rpc: Arc::new(SolanaRpc::from_env()),
+                    rpc: Arc::new(SolanaRpc::new(self.rpc.url())),
                     privy,
                     metadata: self.metadata,
                     builder_account: self.builder_account,
@@ -267,7 +275,6 @@ impl ChainShadow {
         who: &TraderInfo,
         tx: &Tx,
     ) -> anyhow::Result<Result<(Ticket, Vec<Instruction>, Pubkey), Outcome>> {
-        let fresh = self.trader(who.trader).await?;
         let wallet = live
             .wire
             .privy
@@ -276,12 +283,12 @@ impl ChainShadow {
             .ok_or_else(|| anyhow::anyhow!("no Privy wallet for {}", who.trader))?
             .pubkey()?;
         anyhow::ensure!(
-            fresh.signer == wallet,
+            who.signer == wallet,
             "the position authority {} isn't the trader's Privy wallet {wallet}",
-            fresh.signer
+            who.signer
         );
-        let before = fresh.positions.get(tx.symbol()).copied().unwrap_or(0);
-        let ixs = self.instructions(&fresh, tx).await?;
+        let before = who.positions.get(tx.symbol()).copied().unwrap_or(0);
+        let ixs = self.instructions(who, tx).await?;
         let notional_bound_usdc = self.notional_bound(tx, before.unsigned_abs())?;
         let attempt = Attempt {
             trader: who.trader,
@@ -591,17 +598,33 @@ impl Shadow for ChainShadow {
     }
 
     async fn execute(&self, who: &TraderInfo, tx: &Tx) -> SimResult {
-        let shadow = self.simulate(who, tx).await;
         match &self.live {
             Some(live) if live.gate.lock().await.config().is_live(&who.trader) => {
-                self.send_live(live, who, tx, shadow).await
+                // The cached read can be stale (a stop placed in Phoenix's UI creates the
+                // conditional-orders account): simulate, check and build from the chain now.
+                let fresh = match self.trader(who.trader).await {
+                    Ok(fresh) => fresh,
+                    Err(e) => {
+                        return refused_sim(
+                            SimResult::default(),
+                            Outcome::refused(format!("couldn't read the trader: {e:#}")),
+                        );
+                    }
+                };
+                let tx = &cancel_only_live_stops(tx, &fresh);
+                let shadow = self.simulate(&fresh, tx).await;
+                self.send_live(live, &fresh, tx, shadow).await
             }
-            _ => shadow,
+            _ => self.simulate(who, tx).await,
         }
     }
 
     fn landings(&self) -> Option<mpsc::UnboundedReceiver<Landing>> {
         self.live.as_ref()?.landings.borrow_mut().take()
+    }
+
+    fn is_live(&self, trader: &Pubkey) -> bool {
+        self.live.as_ref().is_some_and(|l| l.config.is_live(trader))
     }
 
     async fn hold(&self, trader: Pubkey, pending: &crate::persist::PendingSend) {
@@ -662,6 +685,28 @@ impl Shadow for ChainShadow {
 pub(crate) const SENDING: &str = "sending";
 
 /// `shadow` with `out`, a send that was refused or didn't land: failed, no fill.
+/// `tx` without its cancel when the index it replaces isn't one of the position's stops in
+/// `who` (cancelled in Phoenix's UI, or filled): Phoenix may have given that index to another
+/// order since, which the cancel would take down.
+fn cancel_only_live_stops(tx: &Tx, who: &TraderInfo) -> Tx {
+    let mut tx = tx.clone();
+    if let Tx::PlaceStop {
+        symbol, replace, ..
+    }
+    | Tx::PlaceBracket {
+        symbol, replace, ..
+    } = &mut tx
+        && let Some(index) = *replace
+        && !who
+            .stops
+            .get(symbol.as_str())
+            .is_some_and(|s| s.iter().any(|(i, _)| *i == index))
+    {
+        *replace = None;
+    }
+    tx
+}
+
 fn refused_sim(shadow: SimResult, out: Outcome) -> SimResult {
     SimResult {
         ok: false,
@@ -1058,6 +1103,173 @@ mod tests {
             ));
             crate::live::market_orders(&bytes).unwrap_or_else(|e| panic!("{tx:?}: {e}"));
         }
+    }
+
+    /// A JSON-RPC stand-in: accounts by address, and a `simulateTransaction` that refuses
+    /// `CreateConditionalOrdersAccount` once the trader's conditional-orders account exists,
+    /// as Phoenix does. Every simulated transaction is kept.
+    #[derive(Default)]
+    struct FakeChain {
+        accounts: std::collections::HashMap<String, Vec<u8>>,
+        co: String,
+        simulated: Vec<Vec<u8>>,
+    }
+
+    type Chain = Arc<std::sync::Mutex<FakeChain>>;
+
+    async fn rpc_call(
+        axum::extract::State(chain): axum::extract::State<Chain>,
+        axum::Json(req): axum::Json<serde_json::Value>,
+    ) -> axum::Json<serde_json::Value> {
+        use base64::Engine as _;
+        use serde_json::json;
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let mut c = chain.lock().unwrap();
+        let params = &req["params"];
+        let value = match req["method"].as_str().unwrap() {
+            "getAccountInfo" => json!(c.accounts.get(params[0].as_str().unwrap()).map(|d| json!({
+                "data": [b64.encode(d), "base64"],
+                "lamports": 1,
+            }))),
+            "simulateTransaction" => {
+                let tx = b64.decode(params[0].as_str().unwrap()).unwrap();
+                let creates = crate::register::decode(&tx)
+                    .unwrap()
+                    .instructions
+                    .iter()
+                    .any(|(program, data)| {
+                        *program == crate::register::PHOENIX
+                            && data[..8] == crate::privy::CREATE_CONDITIONAL_ORDERS_ACCOUNT
+                    });
+                let err = (creates && c.accounts.contains_key(&c.co))
+                    .then(|| json!({"InstructionError": [1, "AccountAlreadyInitialized"]}));
+                c.simulated.push(tx);
+                json!({"err": err, "logs": [], "accounts": null, "unitsConsumed": 1000})
+            }
+            m => panic!("unexpected {m}"),
+        };
+        axum::Json(
+            json!({"jsonrpc": "2.0", "id": 1, "result": {"context": {"slot": 1}, "value": value}}),
+        )
+    }
+
+    async fn fake_chain(chain: Chain) -> SolanaRpc {
+        let app = axum::Router::new()
+            .route("/", axum::routing::post(rpc_call))
+            .with_state(chain);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        SolanaRpc::new(url)
+    }
+
+    /// Armed while 27M9Ac had no conditional-orders account; then a stop placed in Phoenix's
+    /// UI created it. The live send must not build from the cached read: its create would
+    /// fail (AccountAlreadyInitialized) and the send would be refused.
+    #[tokio::test]
+    async fn a_live_send_reads_the_trader_again_before_it_builds() {
+        let trader: Pubkey = "27M9AcPRL32UngegXPuCDvW72m3dx43xRK42X4S9BpUh"
+            .parse()
+            .unwrap();
+        let co = get_conditional_orders_address(&trader).unwrap().to_string();
+        let chain: Chain = Arc::new(std::sync::Mutex::new(FakeChain {
+            accounts: [(trader.to_string(), recorded("trader-27M9Ac"))].into(),
+            co: co.clone(),
+            ..FakeChain::default()
+        }));
+        let privy = crate::privy::Privy::new(
+            crate::privy::Config::new("app".into(), "secret".into(), "http://127.0.0.1:9".into()),
+            &std::env::temp_dir().join("pao-no-privy-store"),
+        )
+        .unwrap();
+        let config = LiveConfig::from_vars(None, Some(&trader.to_string()), None)
+            .unwrap()
+            .unwrap();
+        let shadow = recorded_shadow()
+            .with_rpc(fake_chain(chain.clone()).await)
+            .with_live(Some((config, Arc::new(privy))), None);
+
+        let armed = shadow.trader(trader).await.unwrap();
+        assert!(!armed.conditional_orders);
+        chain
+            .lock()
+            .unwrap()
+            .accounts
+            .insert(co, recorded("co-4jFc9m"));
+
+        let stop = Tx::PlaceStop {
+            symbol: "SOL".into(),
+            side: PositionSide::Short,
+            trigger: 7_800,
+            replace: None,
+        };
+        let r = shadow.execute(&armed, &stop).await;
+        // Past the shadow simulation, refused only for want of a Privy wallet in this test.
+        assert_eq!(
+            r.live.and_then(|o| o.refused).as_deref(),
+            Some("no Privy wallet for 27M9AcPRL32UngegXPuCDvW72m3dx43xRK42X4S9BpUh")
+        );
+        let simulated = chain.lock().unwrap().simulated.clone();
+        assert_eq!(simulated.len(), 1);
+        assert_eq!(
+            crate::register::decode(&simulated[0])
+                .unwrap()
+                .instructions
+                .len(),
+            2,
+            "compute limit and the Flight placement, no create"
+        );
+    }
+
+    /// The index a ratchet would cancel isn't one of the position's stops on chain now (here
+    /// the account holds only another position's orders): the live send places without it.
+    #[tokio::test]
+    async fn a_live_ratchet_cancels_only_a_stop_the_position_still_has() {
+        let trader: Pubkey = "27M9AcPRL32UngegXPuCDvW72m3dx43xRK42X4S9BpUh"
+            .parse()
+            .unwrap();
+        let co = get_conditional_orders_address(&trader).unwrap().to_string();
+        let chain: Chain = Arc::new(std::sync::Mutex::new(FakeChain {
+            accounts: [
+                (trader.to_string(), recorded("trader-27M9Ac")),
+                (co.clone(), recorded("co-4jFc9m")),
+            ]
+            .into(),
+            co,
+            ..FakeChain::default()
+        }));
+        let privy = crate::privy::Privy::new(
+            crate::privy::Config::new("app".into(), "secret".into(), "http://127.0.0.1:9".into()),
+            &std::env::temp_dir().join("pao-no-privy-store"),
+        )
+        .unwrap();
+        let config = LiveConfig::from_vars(None, Some(&trader.to_string()), None)
+            .unwrap()
+            .unwrap();
+        let shadow = recorded_shadow()
+            .with_rpc(fake_chain(chain.clone()).await)
+            .with_live(Some((config, Arc::new(privy))), None);
+        let armed = shadow.trader(trader).await.unwrap();
+        assert_eq!(armed.stops.get("SOL"), None);
+        let ratchet = Tx::PlaceStop {
+            symbol: "SOL".into(),
+            side: PositionSide::Short,
+            trigger: 7_800,
+            replace: Some(1),
+        };
+        shadow.execute(&armed, &ratchet).await;
+        let simulated = chain.lock().unwrap().simulated.clone();
+        let programs: Vec<Pubkey> = crate::register::decode(&simulated[0])
+            .unwrap()
+            .instructions
+            .iter()
+            .map(|(p, _)| *p)
+            .collect();
+        assert_eq!(
+            programs,
+            vec![crate::register::COMPUTE_BUDGET, crate::register::FLIGHT],
+            "no Phoenix cancel"
+        );
     }
 
     #[tokio::test]
