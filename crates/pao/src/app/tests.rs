@@ -2406,3 +2406,24 @@ async fn page_settings_are_the_owners_and_kept_on_the_server() {
     let (status, _) = call(&app, "PUT", &uri, Some(json!([1]))).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }
+
+/// An owner whose own sign-in fails the chain check is told why, never handed an empty list
+/// that reads as "no orders"; someone without a sign-in still sees none.
+#[tokio::test]
+async fn the_owners_failed_check_is_an_error_not_an_empty_order_list() {
+    let auth = Arc::new(auth::Auth::new(
+        Arc::new(|_| Box::pin(async { Err(anyhow::anyhow!("rpc timed out")) })),
+        Arc::new(|_| Box::pin(async { Ok(vec![]) })),
+        Arc::new(|| 1_800_000_000_000),
+    ));
+    auth.insert_session(SESSION, owner().pubkey(), ORIGIN, &[TRADER]);
+    let app = app_on(auth);
+    let uri = format!("/api/orders?trader={TRADER}");
+    let (status, body) = call(&app, "GET", &uri, None).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert!(body.to_string().contains("rpc timed out"), "{body}");
+    let (status, body) = call_with(&app, "GET", &uri, None, &[NO_SESSION]).await;
+    assert_eq!((status, body), (StatusCode::OK, json!([])));
+    let (status, body) = call(&app, "GET", &format!("/api/orders?trader={UNREAD}"), None).await;
+    assert_eq!((status, body), (StatusCode::OK, json!([])));
+}

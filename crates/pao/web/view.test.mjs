@@ -100,3 +100,18 @@ test("open orders are only the working ones; ended ones are set apart, dismissed
   assert.equal(temi.open.length, 1);
   assert.equal(temi.ended.length, 3);
 });
+
+import { emptyOrdersNote, noPositionNote } from "./view.js";
+test("an empty order list from a page without the owner's sign-in never reads as no orders", () => {
+  assert.equal(emptyOrdersNote({ ownerView: true, needSignIn: false }).text, "No open orders.");
+  assert.equal(emptyOrdersNote({ ownerView: false, needSignIn: true }).kind, "signin");
+  const n = emptyOrdersNote({ ownerView: false, needSignIn: false });
+  assert.equal(n.kind, "owner-only");
+  assert.doesNotMatch(n.text, /No open orders/);
+});
+test("with no position the ticket says there is none to protect, never an undefined market", () => {
+  const ACC = new Set(["drawdown_guard", "auto_protect"]);
+  assert.equal(noPositionNote("trailing", [], ACC), "There is no open position to protect. Open one on Phoenix, then arm an order for it here.");
+  assert.equal(noPositionNote("trailing", [{ symbol: "SOL" }], ACC), null);
+  assert.equal(noPositionNote("drawdown_guard", [], ACC), null);
+});
