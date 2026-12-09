@@ -2446,6 +2446,31 @@ async fn a_simulated_order_on_a_live_trader_never_sends() {
     assert!(sims > 0);
 }
 
+/// A live send carries the market's latest mark, which the live check holds each trigger
+/// against.
+#[tokio::test]
+async fn a_live_send_carries_the_latest_mark() {
+    let mut fake = Fake::new(true);
+    fake.info.get_mut().stops.clear();
+    fake.info.get_mut().positions = BTreeMap::from([("SOL".to_string(), -482)]);
+    let fake = Rc::new(fake);
+    let (mut world, _rx) = live_world(fake.clone());
+    world.add(trailing("SOL"), 0).await.unwrap();
+    let tape = tape();
+    for (slot, tick) in &tape {
+        world.on_tick(tick, *slot).await;
+        if !fake.marks.borrow().is_empty() {
+            assert!(
+                fake.marks.borrow()[0].is_some_and(|m| m > 0),
+                "{:?}",
+                fake.marks.borrow()
+            );
+            return;
+        }
+    }
+    panic!("nothing was sent");
+}
+
 mod restart {
     use std::sync::Arc;
     use std::sync::atomic::Ordering;
@@ -2649,6 +2674,46 @@ mod restart {
                 .starts_with("not resumed after the server restarted: it had already fired"),
             "{}",
             o.detail
+        );
+    }
+
+    /// A trail and a breakeven on one position, both saved before the one-order-per-stop
+    /// rule: the older one is armed again, the newer ends in error naming it.
+    #[tokio::test]
+    async fn a_second_order_moving_the_same_stop_is_not_armed_again_after_a_restart() {
+        let dir = crate::persist::test_dir("two-drivers");
+        {
+            let s = Store::open(&dir).unwrap();
+            for (id, spec, created_ms) in [
+                ("ord-1", trailing().spec, 5),
+                (
+                    "ord-2",
+                    OrderSpec::Breakeven {
+                        trigger_profit_pct: 2.0,
+                    },
+                    6,
+                ),
+            ] {
+                s.put_order(&OrderView {
+                    simulate: false,
+                    order_id: id.into(),
+                    trader: DEMO_TRADER.into(),
+                    symbol: "SOL".into(),
+                    spec,
+                    state: OrderState::Armed,
+                    detail: String::new(),
+                    created_ms,
+                });
+            }
+        }
+        let (rt, _feeds) = spawn_stored(Arc::new(Store::open(&dir).unwrap()), Restart::default());
+        let orders = resumed(&rt).await;
+        assert_eq!(orders[0].state, OrderState::Armed, "{}", orders[0].detail);
+        assert_eq!(orders[1].state, OrderState::Error);
+        assert_eq!(
+            orders[1].detail,
+            "couldn't resume after a restart: This SOL position already has a trailing stop \
+             (ord-1). Cancel it first: two orders moving one stop on Phoenix would undo each other."
         );
     }
 

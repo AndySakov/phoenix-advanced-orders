@@ -184,6 +184,8 @@ pub struct Check {
     pub market_orders: Vec<MarketOrder>,
     /// The Phoenix asset id of `symbol`.
     pub asset_id: u32,
+    /// `symbol`'s latest mark in ticks when the order sent it; `None`: none yet.
+    pub mark_ticks: Option<u64>,
     /// Every conditional order the transaction places, decoded from its bytes.
     pub conditional_orders: Vec<ConditionalOrder>,
     /// The legs on `symbol` resting after the simulation; `None`: not read.
@@ -323,6 +325,7 @@ fn check_conditional_orders(c: &Check, held: u64, closing: Side) -> Result<(), S
                 g.trigger, l.trigger
             ));
         }
+        check_against_mark(c.mark_ticks, closing, o)?;
         match (o.base_lots, o.percent) {
             (Some(lots), None) if lots > 0 && lots <= held => {}
             (Some(lots), None) => {
@@ -337,6 +340,42 @@ fn check_conditional_orders(c: &Check, held: u64, closing: Side) -> Result<(), S
                         .into(),
                 );
             }
+        }
+    }
+    Ok(())
+}
+
+/// Each trigger on the right side of the mark: a long's stop below it and take-profit above,
+/// a short's the other way. One on the wrong side would fire as soon as it lands.
+fn check_against_mark(
+    mark: Option<u64>,
+    closing: Side,
+    o: &ConditionalOrder,
+) -> Result<(), String> {
+    let Some(mark) = mark else {
+        return Err("no mark price yet to check the order's triggers against".into());
+    };
+    let (position, stop_rises) = match closing {
+        Side::Ask => ("long", false),
+        Side::Bid => ("short", true),
+    };
+    for (leg, rises) in [(o.greater, true), (o.less, false)] {
+        let Some(leg) = leg else { continue };
+        let what = if rises == stop_rises {
+            "stop"
+        } else {
+            "take-profit"
+        };
+        let (ok, side) = if rises {
+            (leg.trigger > mark, "above")
+        } else {
+            (leg.trigger < mark, "below")
+        };
+        if !ok {
+            return Err(format!(
+                "a {position}'s {what} must sit {side} the mark: its trigger is {} ticks, the mark {mark}",
+                leg.trigger
+            ));
         }
     }
     Ok(())
@@ -885,6 +924,8 @@ pub struct Attempt<'a> {
     pub before: i64,
     /// The Phoenix asset id of the transaction's market.
     pub asset_id: u32,
+    /// The market's latest mark in ticks; `None`: none yet.
+    pub mark_ticks: Option<u64>,
     pub notional_bound_usdc: f64,
 }
 
@@ -963,6 +1004,7 @@ pub async fn prepare<W: Wire>(
         close_lots,
         market_orders,
         asset_id: a.asset_id,
+        mark_ticks: a.mark_ticks,
         conditional_orders,
         resting_after: sim.resting_after,
         notional_bound_usdc: a.notional_bound_usdc,

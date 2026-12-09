@@ -464,7 +464,7 @@ pub trait Shadow {
     /// What the live world runs: [`Shadow::simulate`], and for a live trader, the send. A send
     /// that is still landing comes back with live status `sending`; its result arrives later
     /// on [`Shadow::landings`]. Demo sessions only ever call [`Shadow::simulate`].
-    async fn execute(&self, who: &TraderInfo, tx: &Tx) -> SimResult {
+    async fn execute(&self, who: &TraderInfo, tx: &Tx, _mark: Option<u64>) -> SimResult {
         self.simulate(who, tx).await
     }
     /// How `trader`'s send `signature`, which might still land, settled once it has:

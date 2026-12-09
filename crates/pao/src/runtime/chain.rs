@@ -228,6 +228,7 @@ impl ChainShadow {
         who: &TraderInfo,
         tx: &Tx,
         shadow: SimResult,
+        mark: Option<u64>,
     ) -> SimResult {
         if !shadow.ok {
             let why = match &shadow.error {
@@ -236,7 +237,7 @@ impl ChainShadow {
             };
             return refused_sim(shadow, Outcome::refused(why));
         }
-        let (ticket, ixs, signer) = match self.prepare_live(live, who, tx).await {
+        let (ticket, ixs, signer) = match self.prepare_live(live, who, tx, mark).await {
             Ok(Ok(p)) => p,
             Ok(Err(o)) => return refused_sim(shadow, o),
             Err(e) => return refused_sim(shadow, Outcome::refused(format!("{e:#}"))),
@@ -282,6 +283,7 @@ impl ChainShadow {
         live: &Live,
         who: &TraderInfo,
         tx: &Tx,
+        mark: Option<u64>,
     ) -> anyhow::Result<Result<(Ticket, Vec<Instruction>, Pubkey), Outcome>> {
         let wallet = live
             .wire
@@ -310,6 +312,7 @@ impl ChainShadow {
             ixs,
             before,
             asset_id,
+            mark_ticks: mark,
             notional_bound_usdc,
         };
         let mut gate = live.gate.lock().await;
@@ -611,7 +614,7 @@ impl Shadow for ChainShadow {
         })
     }
 
-    async fn execute(&self, who: &TraderInfo, tx: &Tx) -> SimResult {
+    async fn execute(&self, who: &TraderInfo, tx: &Tx, mark: Option<u64>) -> SimResult {
         match &self.live {
             Some(live) if live.gate.lock().await.config().is_live(&who.trader) => {
                 // The cached read can be stale (a stop placed in Phoenix's UI creates the
@@ -630,7 +633,7 @@ impl Shadow for ChainShadow {
                 }
                 let tx = &cancel_only_live_stops(tx, &fresh);
                 let shadow = self.simulate(&fresh, tx).await;
-                self.send_live(live, &fresh, tx, shadow).await
+                self.send_live(live, &fresh, tx, shadow, mark).await
             }
             _ => self.simulate(who, tx).await,
         }
@@ -1228,6 +1231,7 @@ mod tests {
                 close_lots: None,
                 market_orders: Vec::new(),
                 asset_id: shadow.metadata.get_market("SOL").unwrap().asset_id,
+                mark_ticks: Some(6_000),
                 conditional_orders: orders,
                 resting_after: Some(Vec::new()),
                 notional_bound_usdc: 1.0,
@@ -1335,7 +1339,7 @@ mod tests {
             trigger: 7_800,
             replace: None,
         };
-        let r = shadow.execute(&armed, &stop).await;
+        let r = shadow.execute(&armed, &stop, None).await;
         // Past the shadow simulation, refused only for want of a Privy wallet in this test.
         assert_eq!(
             r.live.and_then(|o| o.refused).as_deref(),
@@ -1389,7 +1393,7 @@ mod tests {
             trigger: 7_800,
             replace: Some(1),
         };
-        shadow.execute(&armed, &ratchet).await;
+        shadow.execute(&armed, &ratchet, None).await;
         let simulated = chain.lock().unwrap().simulated.clone();
         let programs: Vec<Pubkey> = crate::register::decode(&simulated[0])
             .unwrap()
@@ -1436,13 +1440,13 @@ mod tests {
             mark: 6_000,
             client_order_id: 1,
         };
-        let same = shadow.execute(&cached, &close).await;
+        let same = shadow.execute(&cached, &close, None).await;
         assert_eq!(
             same.live.and_then(|o| o.refused).as_deref(),
             Some("no Privy wallet for 27M9AcPRL32UngegXPuCDvW72m3dx43xRK42X4S9BpUh")
         );
         cached.positions.insert("SOL".into(), -20);
-        let stale = shadow.execute(&cached, &close).await;
+        let stale = shadow.execute(&cached, &close, None).await;
         assert_eq!(
             stale.live.and_then(|o| o.refused).as_deref(),
             Some(

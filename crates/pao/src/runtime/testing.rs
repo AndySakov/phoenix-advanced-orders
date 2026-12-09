@@ -48,6 +48,8 @@ pub(crate) struct Fake {
     pub placed: Option<crate::live::Outcome>,
     /// What `is_live` says for the trader.
     pub live: bool,
+    /// The mark each `execute` was given.
+    pub marks: RefCell<Vec<Option<u64>>>,
     /// What `resolved` says for a send that may still land.
     pub resolved: RefCell<Option<bool>>,
     /// Reads of the trader that fail before one succeeds.
@@ -85,6 +87,7 @@ impl Fake {
             placed: None,
             live: false,
             resolved: RefCell::default(),
+            marks: RefCell::default(),
             failing_reads: std::cell::Cell::new(0),
             restart: Restart::default(),
         }
@@ -123,8 +126,9 @@ impl Shadow for Fake {
                 .load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    async fn execute(&self, who: &TraderInfo, tx: &Tx) -> SimResult {
+    async fn execute(&self, who: &TraderInfo, tx: &Tx, mark: Option<u64>) -> SimResult {
         *self.executes.borrow_mut() += 1;
+        self.marks.borrow_mut().push(mark);
         if self.sending && matches!(tx, Tx::Close { .. }) {
             self.sims.borrow_mut().push(tx.clone());
             return SimResult {
