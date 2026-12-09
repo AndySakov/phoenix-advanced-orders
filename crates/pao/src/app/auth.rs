@@ -82,6 +82,12 @@ impl Auth {
         }
     }
 
+    /// Signs sign-in challenges with `key` instead of one drawn at start.
+    pub fn with_key(mut self, key: [u8; 32]) -> Self {
+        self.key = key;
+        self
+    }
+
     /// Owners read from mainnet, the wall clock.
     pub fn mainnet() -> Self {
         Self::new(
@@ -433,7 +439,7 @@ fn iso(ms: u64) -> String {
 }
 
 /// 32 random bytes: a fresh keypair's secret seed, drawn from the OS RNG.
-fn random_bytes() -> [u8; 32] {
+pub(super) fn random_bytes() -> [u8; 32] {
     solana_keypair::Keypair::new().secret_bytes()[..32]
         .try_into()
         .expect("32 bytes")

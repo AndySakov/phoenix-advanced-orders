@@ -2108,3 +2108,37 @@ fn the_trading_wallet_is_low_under_a_hundredth_of_a_sol() {
     let v = super::fee_wallet_view(w, 509_999);
     assert_eq!((v.low, v.can_send), (true, false));
 }
+
+#[tokio::test]
+async fn a_restart_keeps_the_fees_ledger_and_who_placed_each_order() {
+    let dir = crate::persist::test_dir("app-restart");
+    let store = Arc::new(crate::persist::Store::open(&dir).unwrap());
+    store.add_fill(&crate::fees::LedgerEntry {
+        order_id: "ord-1".into(),
+        trader: TRADER.into(),
+        session: None,
+        symbol: "SOL".into(),
+        ts_ms: 1,
+        fill: crate::fees::Fill {
+            lots: 1_811,
+            avg_price: 57.56,
+            quote_usdc: 1042.4116,
+            phoenix_fee_usdc: 0.32836,
+            builder_fee_usdc: 0.521041,
+        },
+    });
+    store.save_order_clients(&BTreeMap::from([(
+        "ord-1".to_string(),
+        "203.0.113.7".to_string(),
+    )]));
+    drop(store);
+    let state = fees_state().with_store(Arc::new(crate::persist::Store::open(&dir).unwrap()));
+    assert_eq!(
+        state.inner.lock().unwrap().placed_by,
+        BTreeMap::from([("ord-1".to_string(), "203.0.113.7".to_string())])
+    );
+    let app = router(state, std::path::Path::new("/nonexistent"));
+    let (_, body) = call(&app, "GET", "/api/fees", None).await;
+    assert_eq!(body["fills"], 1);
+    assert_eq!(body["simulated_builder_fees_usdc"], 0.521041);
+}
