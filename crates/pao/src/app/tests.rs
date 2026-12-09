@@ -2131,7 +2131,11 @@ fn state_dir(name: &str) -> std::path::PathBuf {
 
 /// The server as it starts in production: its sessions' key and sign-outs kept in `dir`.
 fn restarted(dir: &std::path::Path, clock: Arc<std::sync::atomic::AtomicU64>) -> Router {
-    let auth = auth_with(clock, Arc::new(Mutex::new(owner().pubkey())), Arc::default());
+    let auth = auth_with(
+        clock,
+        Arc::new(Mutex::new(owner().pubkey())),
+        Arc::default(),
+    );
     let auth = Arc::try_unwrap(auth).ok().unwrap().keep_in(dir).unwrap();
     app_on(Arc::new(auth))
 }
@@ -2148,7 +2152,10 @@ async fn a_session_survives_a_restart() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        let mode = std::fs::metadata(dir.join("session.key")).unwrap().permissions().mode();
+        let mode = std::fs::metadata(dir.join("session.key"))
+            .unwrap()
+            .permissions()
+            .mode();
         assert_eq!(mode & 0o777, 0o600);
     }
     // A server with a key of its own doesn't.
@@ -2163,7 +2170,14 @@ async fn a_sign_out_survives_a_restart() {
     let clock = Arc::new(std::sync::atomic::AtomicU64::new(1_800_000_000_000));
     let app = restarted(&dir, clock.clone());
     let token = signed_in(&app).await;
-    let (status, _) = call_with(&app, "DELETE", "/api/auth/session", None, &[("cookie", &with_cookie(&token))]).await;
+    let (status, _) = call_with(
+        &app,
+        "DELETE",
+        "/api/auth/session",
+        None,
+        &[("cookie", &with_cookie(&token))],
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     let (status, body) = arm_as(&restarted(&dir, clock), &with_cookie(&token)).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
@@ -2192,8 +2206,17 @@ async fn a_session_slides_for_seven_days_of_use() {
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         let set = headers["set-cookie"].to_str().unwrap();
-        assert!(set.ends_with("; Path=/; Max-Age=604800; HttpOnly; Secure; SameSite=Strict"), "{set}");
-        token = set.strip_prefix("ratchet_session=").unwrap().split(';').next().unwrap().to_string();
+        assert!(
+            set.ends_with("; Path=/; Max-Age=604800; HttpOnly; Secure; SameSite=Strict"),
+            "{set}"
+        );
+        token = set
+            .strip_prefix("ratchet_session=")
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
     }
     let (status, _) = arm_as(&app, &with_cookie(&token)).await;
     assert_eq!(status, StatusCode::OK);
@@ -2213,8 +2236,23 @@ async fn a_session_ends_thirty_days_after_sign_in() {
     let day = 24 * 60 * 60_000;
     for _ in 0..4 {
         clock.fetch_add(6 * day, std::sync::atomic::Ordering::SeqCst);
-        let (_, headers, _) = call_full(&app, "GET", "/api/auth/session", None, &[("cookie", &with_cookie(&token))]).await;
-        token = headers["set-cookie"].to_str().unwrap().strip_prefix("ratchet_session=").unwrap().split(';').next().unwrap().to_string();
+        let (_, headers, _) = call_full(
+            &app,
+            "GET",
+            "/api/auth/session",
+            None,
+            &[("cookie", &with_cookie(&token))],
+        )
+        .await;
+        token = headers["set-cookie"]
+            .to_str()
+            .unwrap()
+            .strip_prefix("ratchet_session=")
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
     }
     let (status, _) = arm_as(&app, &with_cookie(&token)).await;
     assert_eq!(status, StatusCode::OK);
@@ -2228,7 +2266,11 @@ async fn a_session_ends_thirty_days_after_sign_in() {
 async fn a_restart_voids_a_challenge_from_before() {
     let dir = state_dir("challenge");
     let clock = Arc::new(std::sync::atomic::AtomicU64::new(1_800_000_000_000));
-    let (_, c) = challenge(&restarted(&dir, clock.clone()), &owner().pubkey().to_string()).await;
+    let (_, c) = challenge(
+        &restarted(&dir, clock.clone()),
+        &owner().pubkey().to_string(),
+    )
+    .await;
     let (status, body, _) = sign_in(&restarted(&dir, clock), &owner(), &c).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
 }
@@ -2238,6 +2280,12 @@ async fn a_restart_voids_a_challenge_from_before() {
 fn an_unreadable_sign_out_list_fails_closed() {
     let dir = state_dir("unreadable");
     std::fs::create_dir_all(dir.join("signed-out")).unwrap();
-    let auth = Arc::try_unwrap(auth_with(Arc::new(0u64.into()), Arc::new(Mutex::new(owner().pubkey())), Arc::default())).ok().unwrap();
+    let auth = Arc::try_unwrap(auth_with(
+        Arc::new(0u64.into()),
+        Arc::new(Mutex::new(owner().pubkey())),
+        Arc::default(),
+    ))
+    .ok()
+    .unwrap();
     assert!(auth.keep_in(&dir).is_err());
 }

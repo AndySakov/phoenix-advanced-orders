@@ -59,3 +59,25 @@ test("a simulation shows only for an order armed with Simulate, or in the demo",
   assert.equal(simRow({ ok: true, stop_after: 60.5, simulated: true }, { o: trail, demo: true, held: "1 SOL", price }).text,
     "Trailing stop placed at 60.50");
 });
+
+import { saveView, loadView, clearViews } from "./view.js";
+function memory() {
+  const m = new Map();
+  return { get length() { return m.size; }, key: (i) => [...m.keys()][i] ?? null, getItem: (k) => m.get(k) ?? null, setItem: (k, v) => m.set(k, String(v)), removeItem: (k) => m.delete(k) };
+}
+
+test("the owner's last view is kept per trader and cleared on sign-out", () => {
+  const s = memory();
+  s.setItem("ratchet.dismissed", "[]");
+  const view = { owner: "O", account: { trader: "T1", positions: [{ symbol: "SOL" }] }, orders: [{ order_id: "ord-1" }], feed: [{ text: "Trailing stop placed at 60.56" }] };
+  saveView(s, "T1", view, 5);
+  saveView(s, "T2", { ...view, account: { trader: "T2", positions: [] } }, 6);
+  assert.deepEqual(loadView(s, "T1"), { ...view, at: 5 });
+  assert.equal(loadView(s, "T3"), null);
+  s.setItem("ratchet.view.T4", "{not json");
+  assert.equal(loadView(s, "T4"), null);
+  clearViews(s);
+  assert.equal(loadView(s, "T1"), null);
+  assert.equal(loadView(s, "T2"), null);
+  assert.equal(s.getItem("ratchet.dismissed"), "[]");
+});

@@ -2,7 +2,7 @@ import { api, stream, alertStream, MOCK, BASE, API_REFUSED } from "./api.js";
 import { check as checkTx } from "./txcheck.js";
 import * as W from "./wallet.js";
 import { chart } from "./chart.js";
-import { tpslLegs, landed, ratchetLine } from "./view.js";
+import { tpslLegs, landed, ratchetLine, simRow, saveView, loadView, clearViews } from "./view.js";
 
 const $ = (s, root = document) => root.querySelector(s);
 const main = $("#main");
@@ -161,7 +161,7 @@ function renderWallet() {
     const a = S.session.account.address;
     box.replaceChildren(
       addr(a),
-      h("button.plate.plate-sm.plate-line", { type: "button", onclick: async () => { await W.disconnect(S.session); S.session = null; S.signedIn = null; api.signOut().catch(() => {}); renderWallet(); route(); } }, "Disconnect"),
+      h("button.plate.plate-sm.plate-line", { type: "button", onclick: async () => { await W.disconnect(S.session); S.session = null; S.signedIn = null; clearViews(localStorage); api.signOut().catch(() => {}); renderWallet(); route(); } }, "Disconnect"),
     );
   } else if (S.walletList.length) {
     box.replaceChildren(...connectButtons("plate-sm"));
@@ -360,7 +360,7 @@ function traderView(traderAddr, sessionId) {
     tab: ["orders", "alerts", "tx"].find((k) => k === new URLSearchParams(location.hash.split("?")[1] || "").get("tab")) || "positions",
   };
   const els = {
-    head: h("div.thead"), summary: h("div.summary", { "aria-label": "Account summary" }), note: h("div"), review: h("div"),
+    head: h("div.thead"), summary: h("div.summary", { "aria-label": "Account summary" }), note: h("div"), stale: h("div"), review: h("div"),
     positions: h("div"), orders: h("div"), tx: h("div"), ticket: h("div"),
     chart: h("div.chartwrap"), streamState: h("span.small.muted", "connecting..."),
     tabs: h("div.tabs", { role: "tablist", "aria-label": "Market" }),
@@ -374,7 +374,7 @@ function traderView(traderAddr, sessionId) {
   const bodies = { positions: els.positions, orders: els.orders, alerts, tx: els.tx };
   for (const [k, b] of Object.entries(bodies)) { b.id = `acct-${k}`; b.setAttribute("role", "tabpanel"); }
   main.replaceChildren(h("div.trader",
-    els.head, els.summary, els.note, els.review,
+    els.head, els.summary, els.note, els.stale, els.review,
     h("div.cols",
       h("div.colmain",
       h("section.panel.live.p-live",
@@ -535,8 +535,9 @@ function traderView(traderAddr, sessionId) {
   function renderOrders() {
     const list = listed().sort((a, b) => b.created_ms - a.created_ms);
     const natives = orphanStops();
-    if (!list.length && !natives.length) { els.orders.replaceChildren(h("p.empty", "No open orders.")); renderAcctTabs(); return; }
-    els.orders.replaceChildren(tw("table.grid.acct-grid",
+    const prompt = V.needSignIn ? signInPrompt() : "";
+    if (!list.length && !natives.length) { els.orders.replaceChildren(prompt, h("p.empty", "No open orders.")); renderAcctTabs(); return; }
+    els.orders.replaceChildren(prompt, tw("table.grid.acct-grid",
       h("thead", h("tr", th("Market"), th("Type"), th("Trigger"), th("Status"), th("Created", null, ".r"), th("", null, ".r"))),
       h("tbody",
         list.map((o) => h("tr",
@@ -570,14 +571,15 @@ function traderView(traderAddr, sessionId) {
   }
   const TX_FILTERS = [["all", "All"], ["fills", "Fills"], ["orders", "Orders"], ["system", "System"]];
   function renderTx() {
-    if (!V.feed.length) { els.tx.replaceChildren(h("p.empty", "No transactions yet.")); renderAcctTabs(); return; }
+    const prompt = V.needSignIn ? signInPrompt() : "";
+    if (!V.feed.length) { els.tx.replaceChildren(prompt, h("p.empty", "No transactions yet.")); renderAcctTabs(); return; }
     const f = V.txFilter || "all";
     const rows = f === "all" ? V.feed : V.feed.filter((e) => e.kind === f);
     const chips = h("div.filters", { role: "group", "aria-label": "Show" }, TX_FILTERS.map(([k, l]) => h("button.fchip", {
       type: "button", "aria-pressed": String(f === k), onclick: () => { V.txFilter = k; renderTx(); },
     }, l, h("span.count", String(k === "all" ? V.feed.length : V.feed.filter((e) => e.kind === k).length)))));
-    if (!rows.length) { els.tx.replaceChildren(chips, h("p.empty", `No ${f === "fills" ? "fills" : f === "orders" ? "order activity" : "system events"} yet.`)); renderAcctTabs(); return; }
-    els.tx.replaceChildren(chips, h("div.scroll", h("table.grid.acct-grid",
+    if (!rows.length) { els.tx.replaceChildren(prompt, chips, h("p.empty", `No ${f === "fills" ? "fills" : f === "orders" ? "order activity" : "system events"} yet.`)); renderAcctTabs(); return; }
+    els.tx.replaceChildren(prompt, chips, h("div.scroll", h("table.grid.acct-grid",
       h("thead", h("tr", th("Time"), th("What happened"), th("Market"), th("Size", null, ".r"), th("Price", null, ".r"),
         th("Fee", "Phoenix's taker fee, USDC.", ".r"), th("Builder fee", "Ratchet's builder fee, USDC.", ".r"))),
       h("tbody", rows.slice(0, 150).map((e) => h("tr", { class: `k-${e.kind}` },
@@ -608,6 +610,7 @@ function traderView(traderAddr, sessionId) {
     V.feed.unshift({ t: replayAt ?? Date.now(), ...e });
     if (V.feed.length > 300) V.feed.length = 300;
     throttle("tx", renderTx, 250);
+    if (replayAt == null) throttle("remember", remember, 2000);
   }
 
   // ----- chart -----
@@ -703,6 +706,7 @@ function traderView(traderAddr, sessionId) {
       if (!V.userPickedSymbol && V.trader.positions.length && !V.trader.positions.some((p) => p.symbol === V.symbol)) V.symbol = V.trader.positions[0].symbol;
       renderHead(); renderPositions(); renderOrders(); renderTabs(); renderTicket(); drawChart();
       loadHealth();
+      throttle("remember", remember, 500);
     } catch (e) {
       els.head.replaceChildren(errorBox(`Couldn't read trader ${traderAddr}: ${e.message}`, loadTrader));
       V.traderError = e.message; renderPositions();
@@ -722,11 +726,49 @@ function traderView(traderAddr, sessionId) {
     if (!traderAddr) return;
     try {
       const list = await api.orders(traderAddr);
-      V.orders = new Map(list.map((o) => [o.order_id, o]));
-      renderOrders(); renderTabs();
+      const owner = sessionId ? true : await ownerNow();
+      // Signed out, the server lists nobody's orders: keep the owner's last view, never an empty list.
+      if (!owner && V.cachedAt) V.needSignIn = true;
+      else { V.orders = new Map(list.map((o) => [o.order_id, o])); V.needSignIn = false; }
+      V.refreshing = false;
+      renderOrders(); renderTabs(); renderStale(); renderTx();
+      if (owner) throttle("remember", remember, 500);
     } catch (e) {
+      V.refreshing = false;
+      if (V.cachedAt && /sign in|signed out|401/i.test(e.message)) { V.needSignIn = true; renderOrders(); renderStale(); renderTx(); return; }
       els.orders.replaceChildren(errorBox(`Couldn't list orders: ${e.message}`, loadOrders));
     }
+  }
+  // Whether the browser holds a live sign-in of this trader's owner (an httpOnly cookie the page never sees).
+  async function ownerNow() {
+    if (sessionId || !V.trader) return false;
+    if (S.signedIn === undefined) S.signedIn = await api.signedIn().catch(() => null);
+    return !!S.signedIn && S.signedIn.owner === V.trader.owner && S.signedIn.expires_ms > Date.now();
+  }
+  async function remember() {
+    if (sessionId || V.needSignIn || !V.trader || !(await ownerNow())) return;
+    saveView(localStorage, traderAddr, { owner: V.trader.owner, account: V.trader, orders: [...V.orders.values()], feed: V.feed });
+  }
+  function signInPrompt() {
+    return h("div.note.signin", { role: "alert" },
+      h("strong", "Your sign-in ended."),
+      ` Showing what you last saw here${V.cachedAt ? ` at ${fmt.time(V.cachedAt)}` : ""}. Sign in again to see this account's orders and transactions as they are now, and to change them. `,
+      h("button.plate.plate-sm.plate-primary", { type: "button", onclick: signInAgain }, "Sign in again"));
+  }
+  async function signInAgain(ev) {
+    const b = ev.currentTarget; b.disabled = true;
+    try {
+      S.signedIn = null;
+      await signInAsOwner(V.trader);
+      V.needSignIn = false;
+      await loadOrders();
+      await replayHistory();
+    } catch (e) { toast(`Not signed in: ${e.message}`); } finally { b.disabled = false; }
+  }
+  function renderStale() {
+    els.stale.replaceChildren(V.refreshing && V.cachedAt && !V.needSignIn
+      ? h("p.note.small", { role: "status" }, `Showing what you last saw here at ${fmt.time(V.cachedAt)}, refreshing...`)
+      : "");
   }
 
   function onEvent(e) {
@@ -749,26 +791,33 @@ function traderView(traderAddr, sessionId) {
         if (e.step === "source") pushFeed({ kind: "system", text: line });
         return;
       }
+      // The transaction that follows says these in plain words ("Trailing stop moved to 60.06").
+      if (["ratchet", "ratcheted", "sending"].includes(e.step) || (e.step === "armed" && ["trailing", "bracket", "auto_protect"].includes(e.kind))) return;
       pushFeed({ kind: "orders", text: `${KIND_LABEL[e.kind] || e.kind} ${e.order_id}: ${plain(e.step)}${e.detail ? `, ${plain(e.detail)}` : ""}`, symbol: V.orders.get(e.order_id)?.symbol });
     } else if (e.type === "sim") {
       const o = V.orders.get(e.order_id);
       const sym = o?.symbol || V.symbol;
+      // Signed out, the server sends this page sims without their order: the cached rows stay.
+      if (V.needSignIn) return;
+      const prevStop = V.lastStop[e.order_id];
       if (e.stop_after != null) V.lastStop[e.order_id] = e.stop_after;
       // What's on Phoenix changed: read the trader again for its stops.
       if (landed(e) && replayAt == null && !sessionId) throttle("reread", loadTrader, 800);
+      const row = simRow(e, {
+        o: o && { kind: o.kind, label: KIND_LABEL[o.kind] || o.kind, simulate: o.simulate },
+        demo: !!sessionId, prevStop, price: fmt.price,
+        held: (() => { const p = V.trader?.positions.find((x) => x.symbol === sym); return p ? `${fmt.num(p.size)} ${sym}` : null; })(),
+        filled: e.fill ? lotsToSize(sym, e.fill.lots) : null,
+      });
+      if (!row) return;
       if (e.stop_after != null && sym && replayAt == null) {
         const series = V.series[sym] || [];
         (V.stops[sym] ||= []).push({ slot: series.length ? series[series.length - 1].slot : 0, price: e.stop_after });
         if (sym === V.symbol) drawChart();
       }
-      const label = `${KIND_LABEL[o?.kind] || "Order"}${e.simulated && !sessionId ? " (simulated)" : ""}`;
       const live = liveOf(e);
-      if (live && !e.ok) { pushFeed({ kind: "orders", bad: live.status !== "sent", live, text: `${label} ${e.order_id}`, symbol: sym }); return; }
-      const row = e.fill
-        ? { kind: "fills", text: `${label} ${e.order_id} filled`, symbol: sym, size: lotsToSize(sym, e.fill.lots), price: e.fill.avg_price, fee: e.fill.phoenix_fee_usdc, bfee: e.fill.builder_fee_usdc }
-        : e.ok ? { kind: "orders", text: e.stop_after != null ? `${label} ${e.order_id}: stop now ${fmt.price(e.stop_after)}` : `${label} ${e.order_id}: transaction succeeded`, symbol: sym, price: e.stop_after }
-        : { kind: "orders", bad: true, text: `${label} ${e.order_id}: transaction failed, ${plain(e.error) || "unknown"}`, symbol: sym };
-      pushFeed(live ? { ...row, live } : row);
+      if (live && !e.ok) { pushFeed({ kind: "orders", bad: live.status !== "sent", live, text: `${o ? KIND_LABEL[o.kind] || o.kind : "Order"}: ${{ refused: "not sent", sent: "sent, not confirmed yet", failed: "failed on the network" }[live.status] || "not placed"}`, symbol: sym }); return; }
+      pushFeed(live ? { ...row, symbol: sym, live } : { ...row, symbol: sym });
     } else if (e.type === "order") {
       if (replayAt == null) V.orders.set(e.order.order_id, e.order);
       pushFeed({ kind: "orders", bad: e.order.state === "error", text: `${KIND_LABEL[e.order.kind] || e.order.kind}${e.order.simulate && !sessionId ? " (simulated)" : ""} ${e.order.order_id} ${e.order.state}${e.order.detail ? `: ${plain(e.order.detail)}` : ""}`, symbol: e.order.symbol });
@@ -779,20 +828,34 @@ function traderView(traderAddr, sessionId) {
   function throttle(k, fn, ms) { if (timers[k]) return; timers[k] = setTimeout(() => { timers[k] = 0; fn(); }, ms); }
 
   els.head.replaceChildren(h("div.ident", h("h1", sessionId ? "Demo" : "Trader"), h("span.skel.w8")));
+  // The owner's last view, at once, marked as refreshing until the server's replaces it.
+  const cached = traderAddr && !sessionId ? loadView(localStorage, traderAddr) : null;
+  if (cached) {
+    V.trader = cached.account; V.orders = new Map(cached.orders.map((o) => [o.order_id, o])); V.feed = cached.feed;
+    V.cachedAt = cached.at; V.refreshing = true;
+    if (!V.symbol && V.trader.positions.length) V.symbol = V.trader.positions[0].symbol;
+    renderHead(); renderStale(); renderTabs(); drawChart();
+  }
   renderPositions(); renderOrders(); renderTx(); renderAcctTabs(); renderTicket();
   loadTrader();
   const ordersLoaded = loadOrders();
   api.templates().then((ts) => { V.templates = Array.isArray(ts) ? ts : []; renderTicket(); }).catch(() => { V.templates = []; });
   let opened = false;
   let lastState = null;
-  // What already happened on this account (the server keeps the last 200 events), then live.
-  const history = traderAddr && !sessionId
-    ? ordersLoaded.then(() => api.events(traderAddr)).then((evs) => {
+  // What already happened on this account (the server keeps the last 200 events). Signed out, the server hides
+  // which order each was: the cached rows stay instead.
+  async function replayHistory() {
+    if (V.needSignIn) return;
+    try {
+      const evs = await api.events(traderAddr);
+      V.feed = [];
       for (const e of Array.isArray(evs) ? evs : []) { replayAt = e.at_ms || Date.now(); onEvent(e); }
-      replayAt = null;
-      renderTx();
-    }).catch(() => { replayAt = null; })
-    : Promise.resolve();
+    } catch { /* the cached rows stay */ }
+    replayAt = null;
+    renderTx();
+    throttle("remember", remember, 500);
+  }
+  const history = traderAddr && !sessionId ? ordersLoaded.then(replayHistory) : Promise.resolve();
   history.then(() => stream(sessionId ? { session: sessionId } : { trader: traderAddr }, onEvent, (st) => {
     if (st !== lastState) { pushFeed({ kind: "system", text: st === "open" ? (lastState ? "Reconnected to live prices" : "Connected to live prices") : st === "retrying" ? "Lost live prices, reconnecting" : "Disconnected" }); lastState = st; }
     // A reconnect usually means the server restarted and forgot its orders: show what it has now.

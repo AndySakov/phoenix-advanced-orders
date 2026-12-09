@@ -51,3 +51,24 @@ export function simRow(e, { o, demo, prevStop, held, filled, price }) {
   if (e.ok) return { kind: "orders", text: `${name}: transaction succeeded` };
   return { kind: "orders", bad: true, text: `${name}: transaction failed, ${e.error || "unknown"}` };
 }
+
+// The owner's last view of a trader, kept in the browser so a reload or an ended sign-in
+// never shows an empty account. Holds no secret: what the owner already saw.
+const VIEW_PREFIX = "ratchet.view.";
+export function saveView(storage, trader, { owner, account, orders, feed }, now = Date.now()) {
+  try {
+    storage.setItem(VIEW_PREFIX + trader, JSON.stringify({ owner, at: now, account, orders, feed: feed.slice(0, 100) }));
+  } catch { /* storage full or off: the page still works, without the cache */ }
+}
+export function loadView(storage, trader) {
+  try {
+    const v = JSON.parse(storage.getItem(VIEW_PREFIX + trader));
+    return v && v.account && Array.isArray(v.orders) && Array.isArray(v.feed) ? v : null;
+  } catch { return null; }
+}
+// Every trader's cached view: signing out leaves nothing of the owner's behind.
+export function clearViews(storage) {
+  const keys = [];
+  for (let i = 0; i < storage.length; i++) { const k = storage.key(i); if (k && k.startsWith(VIEW_PREFIX)) keys.push(k); }
+  for (const k of keys) storage.removeItem(k);
+}

@@ -2973,13 +2973,22 @@ async fn a_live_orders_pre_send_check_is_not_a_transaction() {
         });
         let (mut world, mut rx) = live_world(fake);
         world
-            .add(NewOrder { simulate, ..trailing("SOL") }, 0)
+            .add(
+                NewOrder {
+                    simulate,
+                    ..trailing("SOL")
+                },
+                0,
+            )
             .await
             .unwrap();
         for (slot, tick) in &tape()[..20] {
             world.on_tick(tick, *slot).await;
         }
-        let sims = drain(&mut rx).into_iter().filter(|l| l.starts_with("o1 sim")).count();
+        let sims = drain(&mut rx)
+            .into_iter()
+            .filter(|l| l.starts_with("o1 sim"))
+            .count();
         assert_eq!(sims > 0, simulate, "simulate={simulate}");
     }
 }
