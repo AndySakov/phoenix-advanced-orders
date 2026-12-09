@@ -30,6 +30,7 @@ solana-compute-budget-interface.workspace = true
 solana-transaction.workspace = true
 wincode.workspace = true
 axum.workspace = true
+zstd = "0.13"
 tower-http.workspace = true
 
 [lints]

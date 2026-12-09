@@ -404,3 +404,8 @@ input[type="checkbox"] { width: auto; min-height: 0; accent-color: var(--green);
 .simrow .check input:disabled { cursor: not-allowed; }
 .simrow .check:has(input:disabled) { cursor: not-allowed; }
 .simrow p { margin: 0; }
+details.ended { margin-top: 14px; border-top: 1px solid var(--line); padding-top: 10px; }
+details.ended > summary { cursor: pointer; color: var(--muted); font-size: 0.8125rem; }
+details.ended[open] > summary { margin-bottom: 8px; }
+details.dismissed { margin-top: 10px; }
+details.dismissed > summary { cursor: pointer; }

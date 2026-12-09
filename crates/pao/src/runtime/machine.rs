@@ -152,6 +152,7 @@ pub(crate) fn build(
                 on_chain: live.map(|(_, t)| t),
                 covers: live.map(|_| lots.unsigned_abs()),
                 resize_after: 0,
+                own: None,
                 backstop: None,
                 state: OrderState::Armed,
                 detail,
@@ -302,6 +303,8 @@ struct TrailingOrder {
     covers: Option<u64>,
     /// The first slot the stop may be placed again for a grown position.
     resize_after: u64,
+    /// The trigger of the last stop this order landed on chain, this run or an earlier one.
+    own: Option<u64>,
     backstop: Option<Backstop>,
     state: OrderState,
     detail: String,
@@ -314,6 +317,9 @@ struct TrailingMemory {
     high: Option<u64>,
     /// Backstop closes made.
     tries: u32,
+    /// The trigger of the last stop the order landed, in ticks.
+    #[serde(default)]
+    own: Option<u64>,
 }
 
 impl TrailingOrder {
@@ -466,11 +472,19 @@ impl Machine for TrailingOrder {
                         out.push(self.place(stop));
                     }
                     Step::KeptLive { mark, stop, .. } => {
-                        self.detail = format!("native stop at {} (the trader's own)", p(stop));
+                        let (detail, whose) = if self.own == Some(stop) {
+                            (format!("native stop at {}", p(stop)), "the order's")
+                        } else {
+                            (
+                                format!("native stop at {} (the trader's own)", p(stop)),
+                                "the trader's",
+                            )
+                        };
+                        self.detail = detail;
                         out.push(step(
                             "kept_live",
                             format!(
-                                "armed at mark {}: the trader's stop {} is already tighter than the trail, so it stays; nothing to place",
+                                "armed at mark {}: {whose} stop {} is already tighter than the trail, so it stays; nothing to place",
                                 p(mark),
                                 p(stop)
                             ),
@@ -581,6 +595,9 @@ impl Machine for TrailingOrder {
         if let (Tx::PlaceStop { trigger, .. }, true) = (tx, sim.ok) {
             self.on_chain = Some(*trigger);
             self.covers = Some(ctx.open(&self.symbol, self.side));
+            if sim.live.as_ref().is_some_and(crate::live::Outcome::landed) {
+                self.own = Some(*trigger);
+            }
             if let Some(s) = self.stop.as_mut() {
                 s.placed();
             }
@@ -610,12 +627,13 @@ impl Machine for TrailingOrder {
             .as_ref()
             .map(TrailingStop::high)
             .or(self.recalled_high);
-        if high.is_none() && self.tries == 0 {
+        if high.is_none() && self.tries == 0 && self.own.is_none() {
             return None;
         }
         serde_json::to_value(TrailingMemory {
             high,
             tries: self.tries,
+            own: self.own,
         })
         .ok()
     }
@@ -624,6 +642,7 @@ impl Machine for TrailingOrder {
         if let Ok(m) = serde_json::from_value::<TrailingMemory>(memory.clone()) {
             self.recalled_high = m.high;
             self.tries = m.tries;
+            self.own = m.own;
         }
     }
 

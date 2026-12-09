@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { tpslLegs, landed, ratchetLine } from "./view.js";
+import { tpslLegs, landed, ratchetLine, triggerRefusal } from "./view.js";
 
 test("a short shows its stop above its take-profit, a long the other way round", () => {
   const short = [
@@ -70,4 +70,33 @@ test("the chart range always holds the price and both stop lines", () => {
   assert.ok(hi - 61.2 > 0.1 && 58.9 - lo > 0.1, "padded");
   const [flo, fhi] = yRange(marks, [], [70]);
   assert.ok(flo < 58.9 && fhi > 70, "a far native stop is still in range");
+});
+
+test("a trigger refused for the mark on chain says why in a trader's words", () => {
+  assert.equal(
+    triggerRefusal("refused to sign the final transaction: a long's stop must sit at least 0.10% below the mark: its trigger is 6000 ticks, the mark 6006 (0.09% below)"),
+    "The stop was 0.09% below the mark price. A live stop must sit at least 0.10% below it, so a small move can't close the position early. Ratchet didn't send it.");
+  assert.equal(
+    triggerRefusal("a short's take-profit must sit at least 0.10% below the mark: its trigger is 10000 ticks, the mark 10000 (at the mark)"),
+    "The take-profit was at the mark price. A live take-profit must sit at least 0.10% below it, so a small move can't close the position early. Ratchet didn't send it.");
+  assert.match(triggerRefusal("the mark on chain is 51 slots old (at most 50): too stale to check the order's triggers against"), /hadn't updated/);
+  assert.match(triggerRefusal("no mark price on chain to check the order's triggers against"), /couldn't read Phoenix's mark price/);
+  assert.equal(triggerRefusal("rate limit: 30 sends in the last hour"), null);
+});
+
+import { splitOrders } from "./view.js";
+test("open orders are only the working ones; ended ones are set apart, dismissed ones still findable", () => {
+  const o = (id, state, detail, created_ms) => ({ order_id: id, state, detail, created_ms });
+  const list = [
+    o("ord-1", "error", "the oracle went stale", 1), o("ord-2", "cancelled", null, 2),
+    o("ord-3", "error", "stopped: the stop send failed", 3), o("ord-4", "armed", null, 4),
+    o("ord-5", "placing", null, 5), o("ord-6", "fired", null, 6), o("ord-7", "done", null, 7), o("ord-8", "not_placed", "refused", 8),
+  ];
+  const s = splitOrders(list, new Set(["ord-1"]));
+  assert.deepEqual(s.open.map((x) => x.order_id), ["ord-6", "ord-5", "ord-4"]);
+  assert.deepEqual(s.ended.map((x) => x.order_id), ["ord-8", "ord-7", "ord-3", "ord-2"]);
+  assert.deepEqual(s.dismissed.map((x) => x.order_id), ["ord-1"]);
+  const temi = splitOrders(list.slice(0, 4));
+  assert.equal(temi.open.length, 1);
+  assert.equal(temi.ended.length, 3);
 });

@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use phoenix_rise::accounts::conditional_orders::ConditionalOrders;
+use phoenix_rise::accounts::perp_asset_map::PerpAssetMap;
 use phoenix_rise::api::{PhoenixMetadata, SharedExchangeCacheStore};
 use phoenix_rise::events::MarketEvent;
 use phoenix_rise::ix::prelude::get_conditional_orders_address;
@@ -226,6 +227,17 @@ impl ChainShadow {
         })
     }
 
+    /// Simulates `tx`, or says why it couldn't: an RPC that couldn't be reached is
+    /// [`crate::rpc::transient`].
+    async fn try_simulate(&self, who: &TraderInfo, tx: &Tx) -> anyhow::Result<SimResult> {
+        match tx {
+            Tx::PlaceStop { .. } => self.place(who, tx).await,
+            Tx::PlaceBracket { .. } => self.place_bracket(who, tx).await,
+            Tx::Close { .. } => self.close(who, tx).await,
+            Tx::PlaceTakeProfits { .. } => self.place_take_profits(who, tx).await,
+        }
+    }
+
     /// Sends `tx` for real after its shadow simulation passed; refuses if it didn't.
     /// For a live trader whose shadow simulation passed: checks and reserves the send here,
     /// then lands it in a task of its own, which reports on [`Shadow::landings`]. Returns the
@@ -236,7 +248,6 @@ impl ChainShadow {
         who: &TraderInfo,
         tx: &Tx,
         shadow: SimResult,
-        mark: Option<u64>,
         order: Option<crate::persist::SavedOrder>,
     ) -> SimResult {
         if !shadow.ok {
@@ -246,9 +257,12 @@ impl ChainShadow {
             };
             return refused_sim(shadow, Outcome::refused(why));
         }
-        let (ticket, ixs, signer) = match self.prepare_live(live, who, tx, mark).await {
+        let (ticket, ixs, signer) = match self.prepare_live(live, who, tx).await {
             Ok(Ok((ticket, ixs, signer))) => (ticket.for_order(order), ixs, signer),
             Ok(Err(o)) => return refused_sim(shadow, o),
+            Err(e) if crate::rpc::transient(&e) => {
+                return refused_sim(shadow, Outcome::unreached(format!("{e:#}")));
+            }
             Err(e) => return refused_sim(shadow, Outcome::refused(format!("{e:#}"))),
         };
         let (gate, wire, done) = (live.gate.clone(), live.wire.clone(), live.done.clone());
@@ -288,7 +302,6 @@ impl ChainShadow {
         live: &Live,
         who: &TraderInfo,
         tx: &Tx,
-        mark: Option<u64>,
     ) -> anyhow::Result<Result<(Ticket, Vec<Instruction>, Pubkey), Outcome>> {
         let wallet = live
             .wire
@@ -317,7 +330,6 @@ impl ChainShadow {
             ixs,
             before,
             asset_id,
-            mark_ticks: mark,
             notional_bound_usdc,
         };
         let mut gate = live.gate.lock().await;
@@ -623,28 +635,19 @@ impl Shadow for ChainShadow {
     }
 
     async fn simulate(&self, who: &TraderInfo, tx: &Tx) -> SimResult {
-        let r = match tx {
-            Tx::PlaceStop { .. } => self.place(who, tx).await,
-            Tx::PlaceBracket { .. } => self.place_bracket(who, tx).await,
-            Tx::Close { .. } => self.close(who, tx).await,
-            Tx::PlaceTakeProfits { .. } => self.place_take_profits(who, tx).await,
-        };
-        r.unwrap_or_else(|e| SimResult {
-            ok: false,
-            error: Some(format!("couldn't simulate: {e}")),
-            ..SimResult::default()
-        })
+        self.try_simulate(who, tx)
+            .await
+            .unwrap_or_else(|e| couldnt_simulate(&e))
     }
 
-    async fn execute(&self, who: &TraderInfo, tx: &Tx, mark: Option<u64>) -> SimResult {
-        self.execute_for(who, tx, mark, None).await
+    async fn execute(&self, who: &TraderInfo, tx: &Tx) -> SimResult {
+        self.execute_for(who, tx, None).await
     }
 
     async fn execute_for(
         &self,
         who: &TraderInfo,
         tx: &Tx,
-        mark: Option<u64>,
         order: Option<crate::persist::SavedOrder>,
     ) -> SimResult {
         match &self.live {
@@ -664,8 +667,19 @@ impl Shadow for ChainShadow {
                     return refused_sim(SimResult::default(), Outcome::refused(why));
                 }
                 let tx = &cancel_only_live_stops(tx, &fresh);
-                let shadow = self.simulate(&fresh, tx).await;
-                self.send_live(live, &fresh, tx, shadow, mark, order).await
+                let shadow = match self.try_simulate(&fresh, tx).await {
+                    Ok(shadow) => shadow,
+                    Err(e) if crate::rpc::transient(&e) => {
+                        return refused_sim(
+                            SimResult::default(),
+                            Outcome::unreached(format!(
+                                "the shadow simulation couldn't reach the RPC: {e:#}"
+                            )),
+                        );
+                    }
+                    Err(e) => couldnt_simulate(&e),
+                };
+                self.send_live(live, &fresh, tx, shadow, order).await
             }
             _ => self.simulate(who, tx).await,
         }
@@ -784,6 +798,14 @@ fn cancel_only_live_stops(tx: &Tx, who: &TraderInfo) -> Tx {
         *replace = None;
     }
     tx
+}
+
+fn couldnt_simulate(e: &anyhow::Error) -> SimResult {
+    SimResult {
+        ok: false,
+        error: Some(format!("couldn't simulate: {e}")),
+        ..SimResult::default()
+    }
 }
 
 fn refused_sim(shadow: SimResult, out: Outcome) -> SimResult {
@@ -910,7 +932,16 @@ pub async fn simulate_live(
     symbol: &str,
 ) -> anyhow::Result<LiveSim> {
     let co = get_conditional_orders_address(&trader)?;
-    let sim = simulate_exact(rpc, tx, &[trader, co]).await?;
+    let read = [trader, co];
+    // Only triggers are held against the mark: a close doesn't wait for it.
+    let triggers = crate::live::conditional_orders(tx).is_ok_and(|o| !o.is_empty());
+    let (sim, mark) = futures::join!(simulate_exact(rpc, tx, &read), async {
+        match triggers {
+            true => Some(read_mark(rpc, metadata, symbol).await),
+            false => None,
+        }
+    });
+    let sim = sim?;
     if sim.err.is_some() {
         return Ok(LiveSim {
             error: Some(crate::report::sim_error(&sim)),
@@ -939,6 +970,9 @@ pub async fn simulate_live(
         )),
         _ => Some(Vec::new()),
     };
+    let mark = mark
+        .transpose()
+        .map_err(|e| e.context(format!("couldn't read the {symbol} mark on chain")))?;
     let fill = fill_from_events(&sim.events, trader, builder_account);
     let fill_usdc = metadata
         .get_market_calculator(symbol)
@@ -953,6 +987,52 @@ pub async fn simulate_live(
         fill_usdc,
         logs: sim.logs,
         resting_after,
+        mark,
+    })
+}
+
+/// `symbol`'s mark in Phoenix's perp asset map now.
+async fn read_mark(
+    rpc: &SolanaRpc,
+    metadata: &PhoenixMetadata,
+    symbol: &str,
+) -> anyhow::Result<crate::live::ChainMark> {
+    use base64::Engine as _;
+    // The map is 1.6 MB, mostly zeros: compressed, a few tens of KB.
+    let r = rpc
+        .call(
+            "getAccountInfo",
+            serde_json::json!([
+                metadata.keys().perp_asset_map,
+                {"encoding": "base64+zstd", "commitment": "confirmed"}
+            ]),
+        )
+        .await?;
+    let data = r["value"]["data"][0]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("no perp asset map"))?;
+    let data = zstd::decode_all(
+        base64::engine::general_purpose::STANDARD
+            .decode(data)?
+            .as_slice(),
+    )?;
+    chain_mark(&data, symbol, r["context"]["slot"].as_u64().unwrap_or(0))
+}
+
+/// `symbol`'s mark in Phoenix's perp asset map, read at slot `read_at`.
+pub fn chain_mark(
+    perp_asset_map: &[u8],
+    symbol: &str,
+    read_at: u64,
+) -> anyhow::Result<crate::live::ChainMark> {
+    let entry = PerpAssetMap::try_from_account_bytes(perp_asset_map)?
+        .find_by_symbol(symbol)?
+        .ok_or_else(|| anyhow::anyhow!("{symbol} isn't in the perp asset map"))?;
+    let price = entry.metadata.oracle_price().mark_price.price;
+    Ok(crate::live::ChainMark {
+        ticks: price.ticks.as_inner(),
+        set_at: price.slot,
+        read_at,
     })
 }
 
@@ -1024,6 +1104,25 @@ mod tests {
     use phoenix_rise::math::quantities::{QuoteLots, SignedQuoteLots};
 
     use super::*;
+
+    /// Each live market's mark, read from Phoenix's perp asset map as live mode reads it before
+    /// signing a trigger: Phoenix keeps it within a few slots of now.
+    #[tokio::test]
+    #[ignore = "network: reads mainnet"]
+    async fn the_mark_on_chain_is_fresh() {
+        crate::init_tls();
+        let rpc = SolanaRpc::from_env();
+        let metadata = crate::runtime::testing::metadata();
+        for symbol in crate::live::LIVE_SYMBOLS {
+            let mark = read_mark(&rpc, metadata, symbol).await.unwrap();
+            println!("{symbol}: {mark:?}");
+            assert!(mark.ticks > 0, "{symbol}");
+            assert!(
+                mark.read_at.saturating_sub(mark.set_at) <= crate::live::MAX_MARK_AGE_SLOTS,
+                "{symbol}: {mark:?}"
+            );
+        }
+    }
 
     fn transfer(src: Pubkey, dst: Pubkey, amount: u64) -> MarketEvent {
         MarketEvent::TraderCollateralTransferred(TraderCollateralTransferredEvent {
@@ -1246,7 +1345,11 @@ mod tests {
                 close_lots: None,
                 market_orders: Vec::new(),
                 asset_id: shadow.metadata.get_market("SOL").unwrap().asset_id,
-                mark_ticks: Some(6_000),
+                mark: Some(crate::live::ChainMark {
+                    ticks: 6_000,
+                    set_at: 1,
+                    read_at: 1,
+                }),
                 conditional_orders: orders,
                 resting_after: Some(Vec::new()),
                 notional_bound_usdc: 1.0,
@@ -1267,6 +1370,10 @@ mod tests {
         /// When set, a simulation whose fee payer isn't one of these fails with
         /// `InvalidAccountForFee`, as Solana's does for a payer with no lamports.
         funded: Option<Vec<String>>,
+        /// Simulations answer 503, as an overloaded RPC does.
+        simulations_down: bool,
+        /// Reads of Phoenix's perp asset map (the mark on chain) answer 503.
+        marks_down: bool,
     }
 
     /// The first account key of a wire transaction's message: its fee payer.
@@ -1296,11 +1403,21 @@ mod tests {
     async fn rpc_call(
         axum::extract::State(chain): axum::extract::State<Chain>,
         axum::Json(req): axum::Json<serde_json::Value>,
-    ) -> axum::Json<serde_json::Value> {
+    ) -> axum::response::Response {
+        use axum::response::IntoResponse as _;
         use base64::Engine as _;
         use serde_json::json;
         let b64 = base64::engine::general_purpose::STANDARD;
         let mut c = chain.lock().unwrap();
+        if c.simulations_down && req["method"] == "simulateTransaction" {
+            return (axum::http::StatusCode::SERVICE_UNAVAILABLE, "overloaded").into_response();
+        }
+        if c.marks_down
+            && req["method"] == "getAccountInfo"
+            && req["params"][0] == crate::runtime::testing::metadata().keys().perp_asset_map
+        {
+            return (axum::http::StatusCode::SERVICE_UNAVAILABLE, "overloaded").into_response();
+        }
         let params = &req["params"];
         let value = match req["method"].as_str().unwrap() {
             "getAccountInfo" => json!(c.accounts.get(params[0].as_str().unwrap()).map(|d| json!({
@@ -1332,6 +1449,49 @@ mod tests {
         axum::Json(
             json!({"jsonrpc": "2.0", "id": 1, "result": {"context": {"slot": 1}, "value": value}}),
         )
+        .into_response()
+    }
+
+    /// The RPC answers 503 to the shadow simulation before a live send: nothing is sent, and
+    /// the outcome blames the network, so the order tries again instead of stopping.
+    #[tokio::test]
+    async fn a_shadow_simulation_the_rpc_failed_is_the_networks_fault() {
+        let trader: Pubkey = "27M9AcPRL32UngegXPuCDvW72m3dx43xRK42X4S9BpUh"
+            .parse()
+            .unwrap();
+        let chain: Chain = Arc::new(std::sync::Mutex::new(FakeChain {
+            accounts: [(trader.to_string(), recorded("trader-27M9Ac"))].into(),
+            co: get_conditional_orders_address(&trader).unwrap().to_string(),
+            simulations_down: true,
+            ..FakeChain::default()
+        }));
+        let privy = crate::privy::Privy::new(
+            crate::privy::Config::new("app".into(), "secret".into(), "http://127.0.0.1:9".into()),
+            &std::env::temp_dir().join("pao-no-privy-store"),
+        )
+        .unwrap();
+        let config = LiveConfig::from_vars(None, Some(&trader.to_string()), None)
+            .unwrap()
+            .unwrap();
+        let shadow = recorded_shadow()
+            .with_rpc(fake_chain(chain).await)
+            .with_live(Some((config, Arc::new(privy))), None);
+        let armed = shadow.trader(trader).await.unwrap();
+        let stop = Tx::PlaceStop {
+            symbol: "SOL".into(),
+            side: PositionSide::Short,
+            trigger: 7_800,
+            replace: None,
+        };
+        let out = shadow.execute(&armed, &stop).await.live.unwrap();
+        assert_eq!(
+            (out.refused.as_deref(), out.retry, out.signature),
+            (
+                Some("the shadow simulation couldn't reach the RPC: 503 from the RPC"),
+                true,
+                None
+            )
+        );
     }
 
     async fn fake_chain(chain: Chain) -> SolanaRpc {
@@ -1384,7 +1544,7 @@ mod tests {
             trigger: 7_800,
             replace: None,
         };
-        let r = shadow.execute(&armed, &stop, None).await;
+        let r = shadow.execute(&armed, &stop).await;
         // Past the shadow simulation, refused only for want of a Privy wallet in this test.
         assert_eq!(
             r.live.and_then(|o| o.refused).as_deref(),
@@ -1441,7 +1601,7 @@ mod tests {
             trigger: 7_800,
             replace: None,
         };
-        let r = shadow.execute(&armed, &stop, Some(6_000)).await;
+        let r = shadow.execute(&armed, &stop).await;
         // Past the shadow simulation, refused only for want of a Privy wallet in this test.
         assert_eq!(
             r.live.and_then(|o| o.refused).as_deref(),
@@ -1456,6 +1616,91 @@ mod tests {
             .trader_info(trader, &recorded("trader-27M9Ac"), None)
             .unwrap();
         assert_ne!(other.fee_payer, signer);
+    }
+
+    /// A stop is simulated for live mode only with the mark read on chain. A read the RPC
+    /// couldn't serve is the network's (`rpc::transient`), so the order tries again, whether it
+    /// failed before arming or right before signing. A close doesn't read the mark.
+    #[tokio::test]
+    async fn a_stop_needs_the_mark_on_chain_and_a_close_does_not() {
+        let trader: Pubkey = "27M9AcPRL32UngegXPuCDvW72m3dx43xRK42X4S9BpUh"
+            .parse()
+            .unwrap();
+        let co = get_conditional_orders_address(&trader).unwrap().to_string();
+        let chain: Chain = Arc::new(std::sync::Mutex::new(FakeChain {
+            accounts: [(trader.to_string(), recorded("trader-27M9Ac"))].into(),
+            co,
+            ..FakeChain::default()
+        }));
+        let rpc = fake_chain(chain.clone()).await;
+        let shadow = recorded_shadow();
+        let who = shadow
+            .trader_info(trader, &recorded("trader-27M9Ac"), None)
+            .unwrap();
+        let bytes = |ixs: &[Instruction]| {
+            crate::landing::wire(&crate::live::live_transaction(
+                ixs,
+                who.signer,
+                solana_message::Hash::new_from_array([9; 32]),
+            ))
+        };
+        let stop = Tx::PlaceStop {
+            symbol: "SOL".into(),
+            side: PositionSide::Short,
+            trigger: 7_800,
+            replace: None,
+        };
+        let stop = bytes(&shadow.instructions(&who, &stop).await.unwrap());
+        let e = simulate_live(
+            &rpc,
+            shadow.metadata,
+            shadow.builder_account,
+            &stop,
+            trader,
+            "SOL",
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            format!("{e:#}"),
+            "couldn't read the SOL mark on chain: no perp asset map"
+        );
+        chain.lock().unwrap().marks_down = true;
+        let e = simulate_live(
+            &rpc,
+            shadow.metadata,
+            shadow.builder_account,
+            &stop,
+            trader,
+            "SOL",
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            format!("{e:#}"),
+            "couldn't read the SOL mark on chain: 503 from the RPC"
+        );
+        assert!(crate::rpc::transient(&e));
+        let close = Tx::Close {
+            symbol: "SOL".into(),
+            side: PositionSide::Short,
+            base_lots: 1,
+            mark: 6_000,
+            client_order_id: 1,
+        };
+        let close = bytes(&shadow.instructions(&who, &close).await.unwrap());
+        let sim = simulate_live(
+            &rpc,
+            shadow.metadata,
+            shadow.builder_account,
+            &close,
+            trader,
+            "SOL",
+        )
+        .await
+        .unwrap();
+        assert_eq!(sim.mark, None);
+        assert_eq!(chain.lock().unwrap().simulated.len(), 3);
     }
 
     /// The index a ratchet would cancel isn't one of the position's stops on chain now (here
@@ -1494,7 +1739,7 @@ mod tests {
             trigger: 7_800,
             replace: Some(1),
         };
-        shadow.execute(&armed, &ratchet, None).await;
+        shadow.execute(&armed, &ratchet).await;
         let simulated = chain.lock().unwrap().simulated.clone();
         let programs: Vec<Pubkey> = crate::register::decode(&simulated[0])
             .unwrap()
@@ -1541,13 +1786,13 @@ mod tests {
             mark: 6_000,
             client_order_id: 1,
         };
-        let same = shadow.execute(&cached, &close, None).await;
+        let same = shadow.execute(&cached, &close).await;
         assert_eq!(
             same.live.and_then(|o| o.refused).as_deref(),
             Some("no Privy wallet for 27M9AcPRL32UngegXPuCDvW72m3dx43xRK42X4S9BpUh")
         );
         cached.positions.insert("SOL".into(), -20);
-        let stale = shadow.execute(&cached, &close, None).await;
+        let stale = shadow.execute(&cached, &close).await;
         assert_eq!(
             stale.live.and_then(|o| o.refused).as_deref(),
             Some(

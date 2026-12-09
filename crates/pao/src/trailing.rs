@@ -143,7 +143,7 @@ pub struct TrailingStop {
 }
 
 /// The most doublings of the ratchet interval after failed sends.
-const MAX_BACKOFF: u32 = 6;
+pub(crate) const MAX_BACKOFF: u32 = 6;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConfigError {

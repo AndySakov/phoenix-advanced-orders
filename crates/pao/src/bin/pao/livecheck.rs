@@ -347,7 +347,7 @@ pub async fn run(args: Vec<String>) -> anyhow::Result<()> {
                         asset_id: metadata
                             .get_market(&plan.symbol)
                             .map_or(u32::MAX, |m| m.asset_id),
-                        mark_ticks: Some(plan.mark_ticks),
+                        mark: sim.mark,
                         conditional_orders: pao::live::conditional_orders(&bytes)
                             .unwrap_or_default(),
                         resting_after: sim.resting_after.clone(),

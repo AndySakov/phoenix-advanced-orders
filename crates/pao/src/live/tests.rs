@@ -37,7 +37,11 @@ fn close_check() -> Check {
             reduce_only: true,
         }],
         asset_id: 0,
-        mark_ticks: Some(6_100),
+        mark: Some(ChainMark {
+            ticks: 6_100,
+            set_at: 1_000,
+            read_at: 1_000,
+        }),
         conditional_orders: Vec::new(),
         resting_after: Some(Vec::new()),
         notional_bound_usdc: 10.0,
@@ -273,6 +277,11 @@ impl FakeWire {
                 fill_usdc: 9.9,
                 logs: Vec::new(),
                 resting_after: Some(Vec::new()),
+                mark: Some(ChainMark {
+                    ticks: 6_100,
+                    set_at: 1_000,
+                    read_at: 1_000,
+                }),
             },
             land: Ok(Landed {
                 signature: "5ig".into(),
@@ -472,7 +481,6 @@ async fn execute_simulates_checks_and_lands_once_recording_the_signature() {
             ixs: close_attempt_ixs(100).await,
             before: 482,
             asset_id: 0,
-            mark_ticks: Some(6_100),
             notional_bound_usdc: 10.0,
         },
     )
@@ -525,7 +533,6 @@ async fn execute_sends_nothing_when_the_simulation_fails_or_a_limit_refuses() {
                 ixs: close_attempt_ixs(100).await,
                 before,
                 asset_id: 0,
-                mark_ticks: Some(6_100),
                 notional_bound_usdc: bound,
             },
         )
@@ -542,6 +549,14 @@ async fn execute_sends_nothing_when_the_simulation_fails_or_a_limit_refuses() {
 
 #[tokio::test]
 async fn a_landing_failure_is_reported_failed_not_landed() {
+    assert!(
+        !outcome(Err(LandError::Rejected {
+            signature: "a".into(),
+            message: "no".into()
+        }
+        .into()))
+        .retry
+    );
     let wire = FakeWire {
         land: Err(LandError::Expired {
             signatures: vec!["a".into(), "b".into()],
@@ -560,7 +575,6 @@ async fn a_landing_failure_is_reported_failed_not_landed() {
             ixs: close_attempt_ixs(100).await,
             before: 482,
             asset_id: 0,
-            mark_ticks: Some(6_100),
             notional_bound_usdc: 10.0,
         },
     )
@@ -597,7 +611,6 @@ async fn a_send_that_may_still_land_blocks_the_trader_until_the_chain_settles_it
             ixs: close_attempt_ixs(100).await,
             before: 482,
             asset_id: 0,
-            mark_ticks: Some(6_100),
             notional_bound_usdc: 10.0,
         },
     )
@@ -993,91 +1006,306 @@ fn the_legs_firing_the_same_way_add_up_to_the_position_at_most() {
     );
 }
 
-#[test]
-fn every_trigger_sits_on_its_side_of_the_mark() {
-    let check = |o: ConditionalOrder, side: PositionSide, before: i64, mark: Option<u64>| {
-        check_limits(
-            &config(),
-            &Check {
-                side,
-                before,
-                after: Some(before),
-                mark_ticks: mark,
-                resting_after: Some(Vec::new()),
-                ..stop_check(o, Vec::new())
+/// A leg closing a `long` (selling) or a short (buying), with its IOC 2% past the trigger.
+fn leg(long: bool, rises: bool, trigger: u64) -> TriggerLeg {
+    TriggerLeg {
+        greater_than: rises,
+        side: if long { Side::Ask } else { Side::Bid },
+        trigger,
+        execution: if long {
+            trigger * 98 / 100
+        } else {
+            trigger * 102 / 100
+        },
+    }
+}
+
+/// The limits on one conditional order with `leg`, for a 482-lot position, with `mark` on
+/// chain set at slot `set` and read at slot 1000.
+fn against_mark(long: bool, l: TriggerLeg, mark: u64, set: u64) -> Result<(), String> {
+    let (greater, less) = if l.greater_than {
+        (Some(l), None)
+    } else {
+        (None, Some(l))
+    };
+    let before = if long { 482 } else { -482 };
+    check_limits(
+        &config(),
+        &Check {
+            side: if long {
+                PositionSide::Long
+            } else {
+                PositionSide::Short
             },
-        )
-    };
-    let long_stop = stop_order(482);
+            before,
+            after: Some(before),
+            mark: Some(ChainMark {
+                ticks: mark,
+                set_at: set,
+                read_at: 1_000,
+            }),
+            ..stop_check(
+                ConditionalOrder {
+                    greater,
+                    less,
+                    ..stop_order(482)
+                },
+                Vec::new(),
+            )
+        },
+    )
+}
+
+#[test]
+fn every_trigger_sits_at_least_a_tenth_of_a_percent_from_the_mark_on_its_side() {
+    let at = |long, rises, trigger| against_mark(long, leg(long, rises, trigger), 10_000, 1_000);
+    // A long: stop below, take-profit above. 0.1% of a 10000-tick mark is 10 ticks: exactly
+    // that passes, a tick less doesn't.
+    assert_eq!(at(true, false, 9_990), Ok(()));
     assert_eq!(
-        check(long_stop, PositionSide::Long, 482, Some(6_001)),
-        Ok(())
-    );
-    assert_eq!(
-        check(long_stop, PositionSide::Long, 482, Some(6_000)),
+        at(true, false, 9_991),
         Err(
-            "a long's stop must sit below the mark: its trigger is 6000 ticks, the mark 6000"
+            "a long's stop must sit at least 0.10% below the mark: its trigger is 9991 ticks, \
+             the mark 10000 (0.09% below)"
                 .into()
         )
     );
-    let long_tp = ConditionalOrder {
-        greater: Some(TriggerLeg {
-            greater_than: true,
-            side: Side::Ask,
-            trigger: 6_500,
-            execution: 6_370,
-        }),
-        less: None,
-        ..stop_order(482)
-    };
-    assert_eq!(check(long_tp, PositionSide::Long, 482, Some(6_400)), Ok(()));
     assert_eq!(
-        check(long_tp, PositionSide::Long, 482, Some(6_600)),
-        Err("a long's take-profit must sit above the mark: its trigger is 6500 ticks, the mark 6600".into())
-    );
-    let short_stop = ConditionalOrder {
-        greater: Some(TriggerLeg {
-            greater_than: true,
-            side: Side::Bid,
-            trigger: 6_500,
-            execution: 6_630,
-        }),
-        less: None,
-        ..stop_order(482)
-    };
-    assert_eq!(
-        check(short_stop, PositionSide::Short, -482, Some(6_400)),
-        Ok(())
-    );
-    assert_eq!(
-        check(short_stop, PositionSide::Short, -482, Some(6_500)),
+        at(true, false, 10_000),
         Err(
-            "a short's stop must sit above the mark: its trigger is 6500 ticks, the mark 6500"
+            "a long's stop must sit at least 0.10% below the mark: its trigger is 10000 ticks, \
+             the mark 10000 (at the mark)"
                 .into()
         )
     );
-    let short_tp = ConditionalOrder {
-        greater: None,
-        less: Some(TriggerLeg {
-            greater_than: false,
-            side: Side::Bid,
-            trigger: 5_500,
-            execution: 5_610,
-        }),
-        ..stop_order(482)
-    };
     assert_eq!(
-        check(short_tp, PositionSide::Short, -482, Some(5_600)),
+        at(true, false, 10_050),
+        Err(
+            "a long's stop must sit at least 0.10% below the mark: its trigger is 10050 ticks, \
+             the mark 10000 (0.50% above)"
+                .into()
+        )
+    );
+    assert_eq!(at(true, true, 10_010), Ok(()));
+    assert_eq!(
+        at(true, true, 10_009),
+        Err(
+            "a long's take-profit must sit at least 0.10% above the mark: its trigger is 10009 \
+             ticks, the mark 10000 (0.09% above)"
+                .into()
+        )
+    );
+    // A short: stop above, take-profit below.
+    assert_eq!(at(false, true, 10_010), Ok(()));
+    assert_eq!(
+        at(false, true, 10_009),
+        Err(
+            "a short's stop must sit at least 0.10% above the mark: its trigger is 10009 ticks, \
+             the mark 10000 (0.09% above)"
+                .into()
+        )
+    );
+    assert_eq!(
+        at(false, true, 9_999),
+        Err(
+            "a short's stop must sit at least 0.10% above the mark: its trigger is 9999 ticks, \
+             the mark 10000 (0.01% below)"
+                .into()
+        )
+    );
+    assert_eq!(at(false, false, 9_990), Ok(()));
+    assert_eq!(
+        at(false, false, 9_991),
+        Err(
+            "a short's take-profit must sit at least 0.10% below the mark: its trigger is 9991 \
+             ticks, the mark 10000 (0.09% below)"
+                .into()
+        )
+    );
+    // A mark that isn't a round number: 0.1% of 5953 ticks is 5.953, so 6 ticks, not 5.
+    assert_eq!(
+        against_mark(true, leg(true, false, 5_947), 5_953, 1_000),
         Ok(())
     );
+    assert!(against_mark(true, leg(true, false, 5_948), 5_953, 1_000).is_err());
+}
+
+#[test]
+fn a_trigger_needs_a_fresh_mark_on_chain() {
+    let stop = leg(true, false, 9_000);
+    assert_eq!(against_mark(true, stop, 10_000, 950), Ok(()));
     assert_eq!(
-        check(short_tp, PositionSide::Short, -482, Some(5_400)),
-        Err("a short's take-profit must sit below the mark: its trigger is 5500 ticks, the mark 5400".into())
+        against_mark(true, stop, 10_000, 949),
+        Err(
+            "the mark on chain is 51 slots old (at most 50): too stale to check the order's \
+             triggers against"
+                .into()
+        )
     );
     assert_eq!(
-        check(long_stop, PositionSide::Long, 482, None),
-        Err("no mark price yet to check the order's triggers against".into())
+        against_mark(true, stop, 0, 1_000),
+        Err("no mark price on chain to check the order's triggers against".into())
     );
+    let unread = Check {
+        mark: None,
+        ..stop_check(stop_order(482), Vec::new())
+    };
+    assert_eq!(
+        check_limits(&config(), &unread),
+        Err("no mark price on chain to check the order's triggers against".into())
+    );
+}
+
+/// Temi's SOL long's stop at `trigger`, as the executor builds it, sized at 482 lots.
+async fn stop_attempt_ixs(trigger: u64) -> Vec<Instruction> {
+    let store = crate::executor::store_from_json(
+        &std::fs::read(format!("{ROOT}/data/exchange/snapshot.json")).unwrap(),
+    )
+    .unwrap();
+    let ex = Executor::new(metadata(), store, crate::executor::our_builder());
+    let who = Delegation {
+        trader_account: temi(),
+        signer: wallet(),
+        subaccount_index: 0,
+    };
+    let stop =
+        crate::executor::NativeStop::with_slippage(PositionSide::Long, trigger, 200).sized(482);
+    vec![
+        ex.wrap(ex.place_stop(who, metadata(), "SOL", stop).unwrap(), who)
+            .unwrap(),
+    ]
+}
+
+/// A stop placed when the mark on chain was 6100 ticks: armed, then signed after the mark
+/// fell to `at_signing`. What the signing simulation reads decides, not the mark at arming.
+async fn sign_a_stop_after_the_mark_moved(
+    at_signing: ChainMark,
+) -> (Vec<Vec<u8>>, anyhow::Result<Landed>) {
+    let ixs = stop_attempt_ixs(6_000).await;
+    let tx = Tx::PlaceStop {
+        symbol: "SOL".into(),
+        side: PositionSide::Long,
+        trigger: 6_000,
+        replace: None,
+    };
+    let mut gate = Gate::new(config());
+    let mut wire = FakeWire::ok(482);
+    wire.sim.fill_usdc = 0.0;
+    wire.sim.resting_after = Some(vec![falling(Some(482))]);
+    let ticket = prepare(
+        &mut gate,
+        &wire,
+        &Attempt {
+            trader: temi(),
+            signer: wallet(),
+            tx: &tx,
+            ixs: ixs.clone(),
+            before: 482,
+            asset_id: 0,
+            notional_bound_usdc: 0.0,
+        },
+    )
+    .await
+    .unwrap_or_else(|o| panic!("armed at a 6100 mark: {o:?}"));
+    let sim = RecordingSim {
+        sim: LiveSim {
+            mark: Some(at_signing),
+            ..wire.sim.clone()
+        },
+        seen: Default::default(),
+    };
+    let privy = RecordingSigner::default();
+    let rpc = FakeLandingRpc::default();
+    let landed = crate::landing::land_with(
+        &rpc,
+        &SimulateFirst {
+            ticket: &ticket,
+            sim: &sim,
+            signer: &privy,
+        },
+        |h: Hash| live_transaction(&ixs, wallet(), h),
+        crate::landing::Timing {
+            poll: std::time::Duration::from_millis(1),
+            attempt_deadline: std::time::Duration::from_secs(1),
+        },
+    )
+    .await;
+    (privy.signed.into_inner().unwrap(), landed)
+}
+
+#[tokio::test]
+async fn the_mark_a_stop_is_signed_against_is_read_on_chain_at_signing() {
+    // Still 0.1% clear of the stop at signing (0.1% of 6007 rounds up to 7 ticks): signed.
+    let (signed, landed) = sign_a_stop_after_the_mark_moved(ChainMark {
+        ticks: 6_007,
+        set_at: 1_009,
+        read_at: 1_010,
+    })
+    .await;
+    assert_eq!(landed.unwrap().status, Status::Confirmed);
+    assert_eq!(signed.len(), 1);
+    // The mark fell to 6006 between arming and signing: the stop is now 6 ticks, 0.0999%,
+    // under it.
+    let (signed, landed) = sign_a_stop_after_the_mark_moved(ChainMark {
+        ticks: 6_006,
+        set_at: 1_009,
+        read_at: 1_010,
+    })
+    .await;
+    let e = format!("{:#}", landed.unwrap_err());
+    assert!(
+        e.contains(
+            "refused to sign the final transaction: a long's stop must sit at least 0.10% below \
+             the mark: its trigger is 6000 ticks, the mark 6006 (0.09% below)"
+        ),
+        "{e}"
+    );
+    assert!(signed.is_empty());
+    // The mark at signing hasn't moved for 60 slots: refused, whatever it says.
+    let (signed, landed) = sign_a_stop_after_the_mark_moved(ChainMark {
+        ticks: 6_100,
+        set_at: 950,
+        read_at: 1_010,
+    })
+    .await;
+    let e = format!("{:#}", landed.unwrap_err());
+    assert!(e.contains("the mark on chain is 60 slots old"), "{e}");
+    assert!(signed.is_empty());
+}
+
+#[tokio::test]
+async fn a_stop_is_not_armed_against_a_mark_the_simulation_did_not_read() {
+    let tx = Tx::PlaceStop {
+        symbol: "SOL".into(),
+        side: PositionSide::Long,
+        trigger: 6_000,
+        replace: None,
+    };
+    let mut wire = FakeWire::ok(482);
+    wire.sim.fill_usdc = 0.0;
+    wire.sim.resting_after = Some(vec![falling(Some(482))]);
+    wire.sim.mark = None;
+    let refused = prepare(
+        &mut Gate::new(config()),
+        &wire,
+        &Attempt {
+            trader: temi(),
+            signer: wallet(),
+            tx: &tx,
+            ixs: stop_attempt_ixs(6_000).await,
+            before: 482,
+            asset_id: 0,
+            notional_bound_usdc: 0.0,
+        },
+    )
+    .await
+    .err()
+    .expect("refused");
+    assert_eq!(
+        refused.refused.as_deref(),
+        Some("no mark price on chain to check the order's triggers against")
+    );
+    assert!(!refused.retry);
 }
 
 mod restart {
@@ -1229,4 +1457,87 @@ mod restart {
                 .is_ok()
         );
     }
+}
+
+/// Privy couldn't be reached to sign: nothing went out, so the order tries again. A refusal
+/// to sign is Privy's answer, not the network's.
+#[test]
+fn an_unreachable_signer_is_the_networks_fault() {
+    let unreachable = outcome(Err(anyhow::Error::new(crate::rpc::Unreachable(
+        "Privy sign: 503 overloaded".into(),
+    ))));
+    assert_eq!(
+        (unreachable.retry, unreachable.error.as_deref()),
+        (true, Some("Privy sign: 503 overloaded"))
+    );
+    assert!(!outcome(Err(anyhow::anyhow!("Privy refused to sign (400): policy"))).retry);
+}
+
+/// The signing simulation's RPC fails reading the mark.
+struct MarkDown;
+
+impl SimulateExact for MarkDown {
+    fn simulate_exact<'a>(
+        &'a self,
+        _: &'a [u8],
+        _: Pubkey,
+        _: &'a str,
+    ) -> futures::future::BoxFuture<'a, anyhow::Result<LiveSim>> {
+        Box::pin(async {
+            Err(
+                anyhow::Error::new(crate::rpc::Unreachable("503 from the RPC".into()))
+                    .context("couldn't read the SOL mark on chain"),
+            )
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_mark_the_rpc_could_not_read_at_signing_is_tried_again() {
+    let ixs = stop_attempt_ixs(6_000).await;
+    let tx = Tx::PlaceStop {
+        symbol: "SOL".into(),
+        side: PositionSide::Long,
+        trigger: 6_000,
+        replace: None,
+    };
+    let mut wire = FakeWire::ok(482);
+    wire.sim.fill_usdc = 0.0;
+    wire.sim.resting_after = Some(vec![falling(Some(482))]);
+    let ticket = prepare(
+        &mut Gate::new(config()),
+        &wire,
+        &Attempt {
+            trader: temi(),
+            signer: wallet(),
+            tx: &tx,
+            ixs: ixs.clone(),
+            before: 482,
+            asset_id: 0,
+            notional_bound_usdc: 0.0,
+        },
+    )
+    .await
+    .unwrap_or_else(|o| panic!("{o:?}"));
+    let privy = RecordingSigner::default();
+    let signed = SimulateFirst {
+        ticket: &ticket,
+        sim: &MarkDown,
+        signer: &privy,
+    }
+    .sign(live_transaction(
+        &ixs,
+        wallet(),
+        Hash::new_from_array([3; 32]),
+    ))
+    .await;
+    let out = outcome(signed.map(|_| unreachable!("nothing is signed")));
+    assert_eq!(
+        (out.retry, out.error.as_deref()),
+        (
+            true,
+            Some("couldn't read the SOL mark on chain: 503 from the RPC")
+        )
+    );
+    assert!(privy.signed.into_inner().unwrap().is_empty());
 }

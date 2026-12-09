@@ -345,6 +345,14 @@ export function createMock() {
     } catch { /* refused: only its transaction shows */ }
     step();
   }
+  // `?ended=1`: Temi's mix: ended orders (failed, cancelled, stopped) next to the armed one.
+  if (params.get("ended") === "1") {
+    const ago = (m) => Date.now() - m * 60_000;
+    for (const [state, detail, m] of [["error", "the stop send failed three times", 90], ["cancelled", "cancelled by the owner", 60], ["error", "stopped: the stop on Phoenix couldn't be moved: the send expired", 30]]) {
+      const id = `ord-${++seq}`;
+      orders.set(id, { view: { order_id: id, trader: LIVE_TRADER, symbol: "SOL", kind: "trailing", params: { trail_bps: 80 }, state, detail, created_ms: ago(m), simulate: false } });
+    }
+  }
   setInterval(step, 500);
 
   return {
