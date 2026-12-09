@@ -35,19 +35,37 @@ const SESSION: &str = "owner-session";
 const ORIGIN: &str = "http://127.0.0.1:8400";
 /// Another trader of the owner's that the fake runtime can't read.
 const UNREAD: &str = "EqnDH7VgPmY4bbtgUkCirb4cy3DzfuX41W5r3dBdTurU";
+/// The trader the stranger's wallet (`[9; 32]`) owns.
+const STRANGERS: &str = "SysvarRent111111111111111111111111111111111";
 
 /// [`TRADER`] and [`UNREAD`] are owned by `owner_now`; the clock reads `clock` (Unix ms).
 fn auth_with(
     clock: Arc<std::sync::atomic::AtomicU64>,
     owner_now: Arc<Mutex<solana_pubkey::Pubkey>>,
+    lookups: Arc<std::sync::atomic::AtomicUsize>,
 ) -> Arc<auth::Auth> {
+    let wallets = owner_now.clone();
     Arc::new(auth::Auth::new(
         Arc::new(move |t| {
+            lookups.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let o = *owner_now.lock().unwrap();
             Box::pin(async move {
                 Ok([TRADER, UNREAD]
                     .contains(&t.to_string().as_str())
                     .then_some(o))
+            })
+        }),
+        Arc::new(move |w| {
+            let owner = *wallets.lock().unwrap();
+            let stranger = solana_keypair::Keypair::new_from_array([9; 32]).pubkey();
+            Box::pin(async move {
+                Ok(if w == owner {
+                    vec![TRADER.parse()?, UNREAD.parse()?]
+                } else if w == stranger {
+                    vec![STRANGERS.parse()?]
+                } else {
+                    vec![]
+                })
             })
         }),
         Arc::new(move || clock.load(std::sync::atomic::Ordering::SeqCst)),
@@ -58,8 +76,9 @@ fn test_auth() -> Arc<auth::Auth> {
     let auth = auth_with(
         Arc::new(1_800_000_000_000u64.into()),
         Arc::new(Mutex::new(owner().pubkey())),
+        Arc::default(),
     );
-    auth.insert_session(SESSION, owner().pubkey(), ORIGIN);
+    auth.insert_session(SESSION, owner().pubkey(), ORIGIN, &[TRADER, UNREAD]);
     auth
 }
 
@@ -1040,7 +1059,7 @@ fn signed_app() -> (
             Access::new([127, 0, 0, 1].into(), 8400, &[PUBLIC.into()]),
             crate::runtime::testing::spawn_runtime().0,
         )
-        .with_auth(auth_with(clock.clone(), owner_now.clone())),
+        .with_auth(auth_with(clock.clone(), owner_now.clone(), Arc::default())),
         std::path::Path::new("/nonexistent"),
     );
     (app, clock, owner_now)
@@ -1354,7 +1373,7 @@ async fn a_wallet_that_isnt_the_owner_is_refused() {
             owner().pubkey()
         )
     );
-    // Signing in as yourself works, and reaches none of the owner's traders.
+    // Signing in as yourself (you own a trader) works, and reaches none of the owner's.
     let (_, c) = challenge(&app, &stranger.pubkey().to_string()).await;
     let (status, _, token) = sign_in(&app, &stranger, &c).await;
     assert_eq!(status, StatusCode::OK);
@@ -1363,9 +1382,8 @@ async fn a_wallet_that_isnt_the_owner_is_refused() {
     assert_eq!(
         body["error"],
         format!(
-            "{} doesn't own trader {TRADER}; its owner {} must sign in",
-            stranger.pubkey(),
-            owner().pubkey()
+            "{} didn't own trader {TRADER} when it signed in: if it does now, sign in again",
+            stranger.pubkey()
         )
     );
 }
@@ -1383,6 +1401,68 @@ async fn an_expired_challenge_or_session_is_refused() {
     let (status, body) = arm_as(&app, &with_cookie(&token)).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert_eq!(body["error"], "your sign-in expired: sign in again");
+}
+
+/// Only a wallet that owns a Phoenix trader account on chain gets a session.
+#[tokio::test]
+async fn a_wallet_that_owns_no_trader_gets_no_session() {
+    let (app, _, _) = signed_app();
+    let nobody = solana_keypair::Keypair::new_from_array([13; 32]);
+    let (_, c) = challenge(&app, &nobody.pubkey().to_string()).await;
+    let (status, body, token) = sign_in(&app, &nobody, &c).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        body["error"],
+        format!(
+            "{} owns no Phoenix trader account: open one at Phoenix, then sign in",
+            nobody.pubkey()
+        )
+    );
+    assert_eq!(token, None);
+}
+
+/// A signed-in wallet makes the server read owners of its own traders only: asking about any
+/// other address reads nothing from chain.
+#[tokio::test]
+async fn a_signed_in_wallet_cant_make_the_server_look_up_other_addresses() {
+    let lookups = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let app = router(
+        AppState::new(
+            APP_KEY.parse().unwrap(),
+            Access::new([127, 0, 0, 1].into(), 8400, &[PUBLIC.into()]),
+            crate::runtime::testing::spawn_runtime().0,
+        )
+        .with_auth(auth_with(
+            Arc::new(1_800_000_000_000u64.into()),
+            Arc::new(Mutex::new(owner().pubkey())),
+            lookups.clone(),
+        )),
+        std::path::Path::new("/nonexistent"),
+    );
+    let stranger = solana_keypair::Keypair::new_from_array([9; 32]);
+    let (_, c) = challenge(&app, &stranger.pubkey().to_string()).await;
+    let cookie = with_cookie(&sign_in(&app, &stranger, &c).await.2.unwrap());
+    for i in 0..10u8 {
+        let other = solana_pubkey::Pubkey::new_from_array([i + 100; 32]);
+        for uri in [
+            format!("/api/orders?trader={other}"),
+            format!("/api/events?trader={other}"),
+        ] {
+            call_with(&app, "GET", &uri, None, &[("cookie", &cookie)]).await;
+        }
+    }
+    assert_eq!(arm_as(&app, &cookie).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(lookups.load(std::sync::atomic::Ordering::SeqCst), 0);
+    // Its own trader is read.
+    call_with(
+        &app,
+        "GET",
+        &format!("/api/orders?trader={STRANGERS}"),
+        None,
+        &[("cookie", &cookie)],
+    )
+    .await;
+    assert_eq!(lookups.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 
 /// (2) The owner is read again (at most 30 s old) on every request: a new owner on chain

@@ -84,7 +84,8 @@ Arming, cancelling and alert changes, a trader's alert stream, and its orders an
 - `POST /api/auth/challenge { owner }` returns a Sign In With Solana style message and an HMAC over it (server key, drawn at start). Nothing is stored.
 - The wallet signs the message. `POST /api/auth/session { message, mac, signature }` checks the HMAC, the host, the 5-minute expiry, that the nonce is unused, and the ed25519 signature. Then it records the nonce as used and sets `ratchet_session`: an `HttpOnly; Secure; SameSite=Strict` cookie, good for 30 minutes, bound to the wallet and to the Origin that signed in.
 - `GET /api/auth/session` says who is signed in; `DELETE` signs out.
-- Each request checks the cookie, that it comes from the same Origin, and that the trader's on-chain owner (read at most 30 s earlier) is the signed-in wallet. One sign-in covers every trader the wallet owns, and an owner change ends access within 30 s.
+- At sign-in the wallet's trader accounts are read from chain: a wallet that owns none gets no session (403), and the session covers only those traders.
+- Each request checks the cookie, that it comes from the same Origin, that the trader is one of the session's (no chain read otherwise), and that the trader's on-chain owner (read at most 30 s earlier) is still the signed-in wallet. One sign-in covers every trader the wallet owned at sign-in, and an owner change ends access within 30 s.
 - CORS sends credentials only for the app's own host, `https://ratchet.teminife.com`, and pages on this machine.
 - Non-owners still get a trader's marks and its transactions' outcomes on `/api/stream` and `/api/events`, without order ids, orders, steps, trigger prices or error text. `/api/orders?trader=` is empty for them.
 - A demo session has an unguessable id. Its visitor arms their own simulated orders with `POST /api/demo/{session}/orders { symbol, kind, params }`, and only that session's stream shows them.
