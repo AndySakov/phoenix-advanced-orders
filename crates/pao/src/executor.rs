@@ -163,12 +163,14 @@ impl<'a> Executor<'a> {
 }
 
 /// A native position stop for the trailing stop to place: reduce-only by construction,
-/// sized at 100% of the position, executed as an IOC at `execution_ticks` or better.
+/// executed as an IOC at `execution_ticks` or better, sized at `base_lots` or, when `None`,
+/// 100% of the position when it fires.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NativeStop {
     pub side: crate::trailing::PositionSide,
     pub trigger_ticks: u64,
     pub execution_ticks: u64,
+    pub base_lots: Option<u64>,
 }
 
 impl NativeStop {
@@ -193,6 +195,15 @@ impl NativeStop {
             side,
             trigger_ticks,
             execution_ticks: u64::try_from(execution_ticks).unwrap_or(u64::MAX),
+            base_lots: None,
+        }
+    }
+
+    /// The stop for `base_lots` at most, however much the position grows after.
+    pub fn sized(self, base_lots: u64) -> Self {
+        Self {
+            base_lots: Some(base_lots),
+            ..self
         }
     }
 }
@@ -303,8 +314,11 @@ impl Executor<'_> {
                     .collect::<anyhow::Result<_>>()?,
             )
             .trader_conditional_orders(get_conditional_orders_address(&who.trader_account)?)
-            .asset_id(market.asset_id)
-            .size_percent(100);
+            .asset_id(market.asset_id);
+        params = match stop.base_lots {
+            Some(lots) => params.size_base_lots(lots),
+            None => params.size_percent(100),
+        };
         params = match stop.side {
             crate::trailing::PositionSide::Long => params.less_trigger_order(trigger),
             crate::trailing::PositionSide::Short => params.greater_trigger_order(trigger),

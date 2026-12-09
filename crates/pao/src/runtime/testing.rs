@@ -48,6 +48,10 @@ pub(crate) struct Fake {
     pub placed: Option<crate::live::Outcome>,
     /// What `is_live` says for the trader.
     pub live: bool,
+    /// What `resolved` says for a send that may still land.
+    pub resolved: RefCell<Option<bool>>,
+    /// Reads of the trader that fail before one succeeds.
+    pub failing_reads: std::cell::Cell<u32>,
     /// Sends held from an earlier run, and whether they have settled.
     pub restart: Restart,
 }
@@ -80,6 +84,8 @@ impl Fake {
             executes: RefCell::default(),
             placed: None,
             live: false,
+            resolved: RefCell::default(),
+            failing_reads: std::cell::Cell::new(0),
             restart: Restart::default(),
         }
     }
@@ -88,6 +94,10 @@ impl Fake {
 impl Shadow for Fake {
     fn is_live(&self, _: &Pubkey) -> bool {
         self.live
+    }
+
+    async fn resolved(&self, _: Pubkey, _: &str) -> Option<bool> {
+        self.resolved.borrow_mut().take()
     }
 
     async fn hold(&self, trader: Pubkey, pending: &crate::persist::PendingSend) {
@@ -142,6 +152,10 @@ impl Shadow for Fake {
     }
 
     async fn trader(&self, t: Pubkey) -> anyhow::Result<TraderInfo> {
+        if self.failing_reads.get() > 0 {
+            self.failing_reads.set(self.failing_reads.get() - 1);
+            anyhow::bail!("rpc down");
+        }
         let info = self.info.borrow();
         anyhow::ensure!(t == info.trader, "no account {t}");
         Ok(info.clone())

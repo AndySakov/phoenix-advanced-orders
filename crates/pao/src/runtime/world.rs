@@ -141,6 +141,15 @@ pub(crate) struct World<S> {
     closed: BTreeMap<(Pubkey, String), i64>,
     orders: Vec<Entry>,
     last: BTreeMap<String, (u64, u32)>,
+    /// Placements sent but not confirmed, which may still land, by trader: the order, the
+    /// transaction, the slot and the signature. Their order hears once the chain settles them.
+    maybe_landed: BTreeMap<Pubkey, (String, Tx, u64, String)>,
+    /// Orders whose stop landed but whose re-read after failed, by order id: the trader, the
+    /// market and the stop's trigger. Their placements wait until a read finds the stop, so a
+    /// ratchet never cancels by an index from before.
+    unread_stops: BTreeMap<String, (Pubkey, String, u64)>,
+    /// When [`World::maybe_landed`] was last checked, in tick milliseconds.
+    maybe_checked_ms: Option<u64>,
     /// When each live trader was last read from chain, in tick milliseconds.
     live_read_ms: BTreeMap<Pubkey, u64>,
     marks: BTreeMap<String, u64>,
@@ -180,6 +189,9 @@ impl<S: Shadow> World<S> {
             orders: Vec::new(),
             last: BTreeMap::new(),
             live_read_ms: BTreeMap::new(),
+            maybe_landed: BTreeMap::new(),
+            maybe_checked_ms: None,
+            unread_stops: BTreeMap::new(),
             marks: BTreeMap::new(),
             in_flight: BTreeSet::new(),
             landing: BTreeMap::new(),
@@ -646,6 +658,7 @@ impl<S: Shadow> World<S> {
             },
         );
         self.refresh_health(ts).await;
+        self.read_unread_stops().await;
         self.reread_live(ts).await;
         for i in 0..self.orders.len() {
             if self.orders[i].view.state.is_terminal() || self.orders[i].waiting {
@@ -687,6 +700,20 @@ impl<S: Shadow> World<S> {
                     },
                 ),
                 Intent::Tx(tx) => {
+                    if !matches!(tx, Tx::Close { .. }) && self.unread_stops.contains_key(&order_id)
+                    {
+                        self.out.send(
+                            Some(&trader),
+                            Event::Step {
+                                order_id,
+                                kind,
+                                step: "skipped".into(),
+                                slot,
+                                detail: "waiting to read the stop that landed from chain".into(),
+                            },
+                        );
+                        continue;
+                    }
                     if self.landing.contains_key(&trader) {
                         self.out.send(
                             Some(&trader),
@@ -860,11 +887,30 @@ impl<S: Shadow> World<S> {
                 .and_then(|s| s.iter().find(|(_, t)| *t == trigger))
                 .copied();
             self.orders[i].machine.on_stop_landed(symbol, stop);
+        } else if let Tx::PlaceStop {
+            symbol, trigger, ..
+        }
+        | Tx::PlaceBracket {
+            symbol,
+            stop: trigger,
+            ..
+        } = &tx
+            && !reread
+            && l.sim.live.as_ref().is_some_and(|o| o.landed())
+        {
+            self.unread_stops
+                .insert(order_id.clone(), (l.trader, symbol.clone(), *trigger));
         }
         // A send that may still land is neither placed nor failed: telling the order it
         // failed would make it act again (scale-out would close the levels its legs take).
         let more = match self.orders[i].live {
-            Some(Unplaced::Waiting(_)) => Vec::new(),
+            Some(Unplaced::Waiting(_)) => {
+                if let Some(signature) = l.sim.live.as_ref().and_then(|o| o.signature.clone()) {
+                    self.maybe_landed
+                        .insert(l.trader, (order_id.clone(), tx.clone(), slot, signature));
+                }
+                Vec::new()
+            }
             _ => {
                 let e = &mut self.orders[i];
                 let ctx = Ctx {
@@ -896,6 +942,13 @@ impl<S: Shadow> World<S> {
             .filter(|e| !e.view.state.is_terminal() && self.shadow.is_live(&e.trader))
             .map(|e| e.trader)
             .collect();
+        if self
+            .maybe_checked_ms
+            .is_none_or(|at| now.saturating_sub(at) >= LIVE_READ_EVERY_MS)
+        {
+            self.maybe_checked_ms = Some(now);
+            self.settle_maybe_landed().await;
+        }
         for trader in traders {
             if self
                 .live_read_ms
@@ -908,6 +961,75 @@ impl<S: Shadow> World<S> {
             if let Err(e) = self.refresh(trader).await {
                 eprintln!("live re-read: {e}");
             }
+        }
+    }
+
+    /// Retries the read for each order whose landed stop wasn't read yet, and gives the order
+    /// the stop's index once the read finds it.
+    async fn read_unread_stops(&mut self) {
+        let pending: Vec<(String, Pubkey)> = self
+            .unread_stops
+            .iter()
+            .map(|(id, (trader, ..))| (id.clone(), *trader))
+            .collect();
+        for (order_id, trader) in pending {
+            if let Err(e) = self.refresh(trader).await {
+                eprintln!("reading a landed stop again: {e}");
+                continue;
+            }
+            let (_, symbol, trigger) = self.unread_stops.remove(&order_id).expect("listed above");
+            let stop = self.traders[&trader]
+                .stops
+                .get(&symbol)
+                .and_then(|s| s.iter().find(|(_, t)| *t == trigger))
+                .copied();
+            if let Some(e) = self.orders.iter_mut().find(|e| e.view.order_id == order_id) {
+                e.machine.on_stop_landed(&symbol, stop);
+            }
+        }
+    }
+
+    /// Tells each order whose placement may still have landed how it settled, as if it had
+    /// just landed (or failed): a stop that landed late is the one its next ratchet replaces.
+    async fn settle_maybe_landed(&mut self) {
+        let pending: Vec<Pubkey> = self.maybe_landed.keys().copied().collect();
+        for trader in pending {
+            if self.landing.contains_key(&trader) {
+                continue;
+            }
+            let signature = self.maybe_landed[&trader].3.clone();
+            let Some(landed) = self.shadow.resolved(trader, &signature).await else {
+                continue;
+            };
+            let (order_id, tx, slot, signature) =
+                self.maybe_landed.remove(&trader).expect("listed above");
+            let sim = if landed {
+                SimResult {
+                    ok: true,
+                    live: Some(crate::live::Outcome {
+                        signature: Some(signature),
+                        status: Some("confirmed".into()),
+                        refused: None,
+                        error: None,
+                    }),
+                    ..SimResult::default()
+                }
+            } else {
+                let error = format!("{signature} didn't land");
+                SimResult {
+                    ok: false,
+                    error: Some(format!("Live: {error}")),
+                    live: Some(crate::live::Outcome {
+                        signature: Some(signature),
+                        status: Some("failed".into()),
+                        refused: None,
+                        error: Some(error),
+                    }),
+                    ..SimResult::default()
+                }
+            };
+            self.landing.insert(trader, (order_id, tx, slot));
+            Box::pin(self.on_landed(super::Landing { trader, sim })).await;
         }
     }
 

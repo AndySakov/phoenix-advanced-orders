@@ -904,13 +904,38 @@ mod http {
             Err(SendError::BlockhashNotFound(_))
         ));
 
+        // Nothing listens: the request was never written.
         let closed = {
             let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             format!("http://{}/", l.local_addr().unwrap())
         };
         assert!(matches!(
             send_raw(&closed, &[1]).await,
-            Err(SendError::Unknown(_))
+            Err(SendError::Rejected(m)) if m.starts_with("couldn't connect")
+        ));
+    }
+
+    /// Only the preflight's refusals prove the RPC didn't forward: any other error may come
+    /// after forwarding, so landing settles it by signature status instead of sending again.
+    #[tokio::test]
+    async fn an_error_that_may_follow_forwarding_is_unknown() {
+        for error in [
+            json!({"code": -32005, "message": "Node is unhealthy"}),
+            json!({"code": -32000, "message": "upstream timeout"}),
+            json!({"code": 429, "message": "Too many requests"}),
+            json!({"message": "proxy error"}),
+        ] {
+            let (url, _) = serve(vec![("sendTransaction", json!({ "error": error }))]).await;
+            assert!(
+                matches!(send_raw(&url, &[1]).await, Err(SendError::Unknown(_))),
+                "{error}"
+            );
+        }
+        assert!(matches!(
+            classify(
+                &json!({"code": -32003, "message": "Transaction signature verification failure"})
+            ),
+            SendError::Rejected(_)
         ));
     }
 

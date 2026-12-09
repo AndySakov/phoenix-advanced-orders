@@ -467,6 +467,12 @@ pub trait Shadow {
     async fn execute(&self, who: &TraderInfo, tx: &Tx) -> SimResult {
         self.simulate(who, tx).await
     }
+    /// How `trader`'s send `signature`, which might still land, settled once it has:
+    /// `Some(true)` landed (and didn't fail), `Some(false)` never will or failed; `None` not
+    /// yet.
+    async fn resolved(&self, _trader: Pubkey, _signature: &str) -> Option<bool> {
+        None
+    }
     /// Whether [`Shadow::execute`] sends for `trader` for real.
     fn is_live(&self, _trader: &Pubkey) -> bool {
         false
