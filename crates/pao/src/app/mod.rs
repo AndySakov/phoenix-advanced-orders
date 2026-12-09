@@ -640,14 +640,15 @@ pub async fn serve(config: Config) -> anyhow::Result<()> {
     }
     match &live {
         Some(l) => println!(
-            "LIVE MODE for {} (cap {:.2} USDC a fill, SOL and BTC only, reduce-only); every other \
+            "LIVE MODE for {} (cap {:.2} USDC a fill, {} only, reduce-only); every other \
              trader is simulated only.",
             l.traders
                 .iter()
                 .map(Pubkey::to_string)
                 .collect::<Vec<_>>()
                 .join(", "),
-            l.max_usdc
+            l.max_usdc,
+            crate::live::LIVE_SYMBOLS.join(", ")
         ),
         None => {
             println!("Every transaction is simulated against mainnet; nothing is sent from here.")
