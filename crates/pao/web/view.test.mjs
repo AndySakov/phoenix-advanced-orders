@@ -60,3 +60,14 @@ test("a simulation shows only for an order armed with Simulate, or in the demo",
     "Trailing stop placed at 60.50");
 });
 
+
+import { yRange } from "./chart.js";
+test("the chart range always holds the price and both stop lines", () => {
+  const marks = [{ slot: 1, price: 58.9 }, { slot: 2, price: 59.0 }, { slot: 3, price: 58.95 }];
+  const stops = [{ slot: 1, price: 60.56 }, { slot: 3, price: 60.06 }];
+  const [lo, hi] = yRange(marks, stops, [59.69, 61.2]);
+  for (const p of [58.9, 59.0, 60.56, 60.06, 59.69, 61.2]) assert.ok(p > lo && p < hi, `${p} in ${lo}..${hi}`);
+  assert.ok(hi - 61.2 > 0.1 && 58.9 - lo > 0.1, "padded");
+  const [flo, fhi] = yRange(marks, [], [70]);
+  assert.ok(flo < 58.9 && fhi > 70, "a far native stop is still in range");
+});
