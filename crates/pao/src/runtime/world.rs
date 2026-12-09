@@ -59,6 +59,13 @@ impl Publisher {
         }
     }
 
+    /// Saves an order's machine memory for the next run.
+    fn remember(&self, order_id: &str, memory: &serde_json::Value) {
+        if let Some(store) = &self.store {
+            store.put_memory(order_id, memory);
+        }
+    }
+
     fn forget(&self, order_id: &str) {
         if let Some(views) = &self.views {
             views.lock().expect("views lock").remove(order_id);
@@ -83,6 +90,8 @@ struct Entry {
     /// Ticks run while placing without sending anything: past [`QUIET_TICKS`] the order has
     /// nothing to place yet, and opens.
     quiet: u32,
+    /// The machine's memory as last saved (or recalled from an earlier run).
+    memory: Option<serde_json::Value>,
 }
 
 /// Ticks a placing order may run without sending before it counts as placed with nothing to
@@ -223,6 +232,7 @@ impl<S: Shadow> World<S> {
     /// double them. `saved.pending` says which traders wait for a send to settle; the live
     /// gate holds them itself.
     pub fn restore(&mut self, saved: crate::persist::RuntimeState) {
+        let mut memory = saved.memory;
         let mut orders: Vec<OrderView> = saved.orders.into_values().collect();
         orders.sort_by_key(|o| (o.created_ms, o.order_id.clone()));
         let excess = orders.len().saturating_sub(MAX_ORDERS);
@@ -258,7 +268,10 @@ impl<S: Shadow> World<S> {
                         order: view.clone(),
                     },
                 );
-            } else if waiting && matches!(view.spec, OrderSpec::ScaleOut { .. }) {
+            } else if waiting
+                && matches!(view.spec, OrderSpec::ScaleOut { .. })
+                && !memory.contains_key(&view.order_id)
+            {
                 view.state = OrderState::Error;
                 view.detail = "not resumed after the server restarted: its take-profits may \
                                already be on Phoenix, and placing them again could double them. \
@@ -282,6 +295,7 @@ impl<S: Shadow> World<S> {
                 self.out.keep(&view);
             }
             let waiting = !view.state.is_terminal();
+            let memory = memory.remove(&view.order_id);
             self.orders.push(Entry {
                 view,
                 trader,
@@ -290,6 +304,7 @@ impl<S: Shadow> World<S> {
                 waiting,
                 sent: false,
                 quiet: 0,
+                memory,
             });
         }
     }
@@ -360,7 +375,10 @@ impl<S: Shadow> World<S> {
                             self.backstop_tries,
                         )
                     }) {
-                    Ok(m) => {
+                    Ok(mut m) => {
+                        if let Some(memory) = &e.memory {
+                            m.recall(memory);
+                        }
                         let (state, detail) = m.state();
                         (state, detail, Some(m))
                     }
@@ -569,6 +587,7 @@ impl<S: Shadow> World<S> {
             waiting: false,
             sent: false,
             quiet: 0,
+            memory: None,
         });
         Ok(id)
     }
@@ -697,6 +716,20 @@ impl<S: Shadow> World<S> {
             };
             self.run(i, tick.slot, intents).await;
         }
+        self.remember_all();
+    }
+
+    /// Saves each order's machine memory that changed since it was last saved.
+    fn remember_all(&mut self) {
+        for e in &mut self.orders {
+            let Some(m) = e.machine.memory() else {
+                continue;
+            };
+            if e.memory.as_ref() != Some(&m) {
+                self.out.remember(&e.view.order_id, &m);
+                e.memory = Some(m);
+            }
+        }
     }
 
     /// Carries out `intents` for order `i`, feeding each simulation back to it.
@@ -770,7 +803,11 @@ impl<S: Shadow> World<S> {
                     // session simulates, whoever its trader.
                     let sim = if self.out.session.is_none() && !self.orders[i].view.simulate {
                         let mark = self.marks.get(tx.symbol()).copied();
-                        self.shadow.execute(&info, &tx, mark).await
+                        let order = crate::persist::SavedOrder {
+                            view: self.orders[i].view.clone(),
+                            memory: self.orders[i].machine.memory(),
+                        };
+                        self.shadow.execute_for(&info, &tx, mark, Some(order)).await
                     } else {
                         self.shadow.simulate(&info, &tx).await
                     };
@@ -974,6 +1011,7 @@ impl<S: Shadow> World<S> {
             }
         };
         self.run(i, slot, more).await;
+        self.remember_all();
     }
 
     /// Reads each live trader with an armed order from chain again, at most every

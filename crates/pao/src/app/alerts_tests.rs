@@ -661,9 +661,13 @@ async fn tokens_are_stored_only_as_their_hash() {
     )
     .await;
     let token = reg["token"].as_str().unwrap();
-    let file = std::fs::read_to_string(dir.join("alerts.json")).unwrap();
-    assert!(!file.contains(token), "{file}");
-    assert!(file.contains(&hash_token(token)), "{file}");
+    let mut bytes = Vec::new();
+    for f in ["ratchet.db", "ratchet.db-wal"] {
+        bytes.extend(std::fs::read(dir.join(f)).unwrap_or_default());
+    }
+    let has = |s: &str| bytes.windows(s.len()).any(|w| w == s.as_bytes());
+    assert!(!has(token));
+    assert!(has(&hash_token(token)));
 }
 
 #[tokio::test]

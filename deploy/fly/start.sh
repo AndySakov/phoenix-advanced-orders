@@ -1,10 +1,23 @@
 #!/bin/sh
-# keys/ is the Fly volume: the app's delegate key and its Privy wallet list live there across deploys.
-# On the first boot, seed them from secrets (DELEGATE_KEY_B64, PRIVY_STORE_B64, base64 of the files) if given.
+# keys/ is the Fly volume: the app's delegate key, its Privy wallet list and the database
+# (keys/state/ratchet.db) live there across deploys.
+# On the first boot, seed the keys from secrets (DELEGATE_KEY_B64, PRIVY_STORE_B64, base64 of the files) if given.
 set -e
 cd /app
-mkdir -p keys
+mkdir -p keys/state
 if [ ! -s keys/delegate.json ] && [ -n "$DELEGATE_KEY_B64" ]; then printf '%s' "$DELEGATE_KEY_B64" | base64 -d > keys/delegate.json; fi
 if [ -n "$PRIVY_APP_ID" ] && [ ! -s "keys/privy-$PRIVY_APP_ID.json" ] && [ -n "$PRIVY_STORE_B64" ]; then printf '%s' "$PRIVY_STORE_B64" | base64 -d > "keys/privy-$PRIVY_APP_ID.json"; fi
 unset DELEGATE_KEY_B64 PRIVY_STORE_B64
-exec pao app --port 8080 --bind 0.0.0.0 --web /app/web --public-host ratchet-app.teminife.com --public-host ratchet-app.fly.dev
+APP="pao app --port 8080 --bind 0.0.0.0 --web /app/web --public-host ratchet-app.teminife.com --public-host ratchet-app.fly.dev"
+DB=/app/keys/state/ratchet.db
+if [ -n "$LITESTREAM_REPLICA_URL" ] && [ -n "$LITESTREAM_ACCESS_KEY_ID" ] && [ -n "$LITESTREAM_SECRET_ACCESS_KEY" ]; then
+  if [ ! -s "$DB" ]; then
+    # A new or replaced volume: take the database back from the replica, if there is one.
+    litestream restore -config /etc/litestream.yml -if-replica-exists "$DB"
+    # pao treats sends the restored database didn't record as unknown: no live send for 3 minutes.
+    if [ -s "$DB" ]; then touch "$DB.restored"; fi
+  fi
+  exec litestream replicate -config /etc/litestream.yml -exec "$APP"
+fi
+echo "LITESTREAM_REPLICA_URL, LITESTREAM_ACCESS_KEY_ID or LITESTREAM_SECRET_ACCESS_KEY not set: ratchet.db is not replicated"
+exec $APP

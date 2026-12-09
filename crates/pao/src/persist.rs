@@ -1,22 +1,24 @@
-//! What a restart must not forget, kept under `keys/state/` (on Fly, the volume at
-//! `/app/keys`): live sends that may still land (`pending.json`), orders (`runtime.json`),
-//! alert registrations (`alerts.json`) and each trader's last events
-//! (`events/<trader>.jsonl`).
+//! What a restart must not forget, in one SQLite database, `keys/state/ratchet.db` (on Fly,
+//! the volume at `/app/keys`, replicated by Litestream when configured): orders with their
+//! machines' runtime state, live sends that may still land, each trader's last events, alert
+//! registrations, the live rate-limit window, which client placed each order, the fees ledger
+//! and the session signing key.
 //!
-//! JSON files are replaced whole: written to a temporary file, synced, renamed over the old
-//! one, and the directory synced, so a crash leaves the old file or the new one. Event files
-//! are append-only, one event a line, compacted to the last [`EVENTS_KEPT`] now and then. A file
-//! that doesn't parse is moved aside (`<name>.corrupt-<unix ms>`), reported, and the server
-//! starts without it. Pending sends have a file of their own, written only around a send, so
-//! the frequent order writes can't damage it; if it is unreadable anyway,
-//! [`Store::pending_unreadable`] says so and live mode sends nothing until any send it may have
-//! held has expired.
+//! The database runs in WAL mode with `synchronous=FULL`, so a committed transaction survives
+//! a crash or power cut, and an uncommitted one leaves nothing. A pending send and the order
+//! that sent it are committed together, before the send. JSON state files from earlier
+//! versions are imported once, in one transaction, then renamed `*.migrated`.
+//!
+//! [`Store::pending_unreadable`] says when sends that may still land are unknown: a new or
+//! replaced volume, a database that was restored from the replica or couldn't be opened, or an
+//! older `pending.json` that didn't parse. Live mode then sends nothing until any such send has
+//! expired.
 
-use std::collections::{BTreeMap, HashMap};
-use std::io::{BufRead as _, Write as _};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use rusqlite::{Connection, OptionalExtension as _, params};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
@@ -24,8 +26,72 @@ use crate::runtime::{Event, OrderView};
 
 /// Events kept per trader.
 pub const EVENTS_KEPT: usize = 200;
-/// An event file is compacted to [`EVENTS_KEPT`] lines once it holds this many.
-const EVENTS_COMPACT_AT: usize = 2 * EVENTS_KEPT;
+/// The database file in the state directory.
+pub const DB: &str = "ratchet.db";
+/// Left beside the database by `deploy/fly/start.sh` when it restored the database from the
+/// replica; the next open treats pending sends as unknown and removes it.
+pub const RESTORED: &str = "ratchet.db.restored";
+
+const RUNTIME: &str = "runtime.json";
+const PENDING: &str = "pending.json";
+const ALERTS: &str = "alerts.json";
+const EVENTS: &str = "events";
+const SESSION_KEY: &str = "session.key";
+
+/// Versioned schema changes, applied in order, each in its own transaction and recorded in
+/// `migrations`.
+const MIGRATIONS: &[&str] = &[r#"
+CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE orders (
+    order_id TEXT PRIMARY KEY,
+    trader TEXT NOT NULL,
+    state TEXT NOT NULL,
+    view TEXT NOT NULL,
+    memory TEXT,
+    updated_ms INTEGER NOT NULL
+);
+CREATE TABLE pending_sends (
+    trader TEXT PRIMARY KEY,
+    signature TEXT NOT NULL,
+    last_valid_block_height INTEGER NOT NULL,
+    order_id TEXT REFERENCES orders (order_id) ON DELETE SET NULL,
+    recorded_ms INTEGER NOT NULL
+);
+CREATE TABLE events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    trader TEXT NOT NULL,
+    at_ms INTEGER NOT NULL,
+    event TEXT NOT NULL
+);
+CREATE INDEX events_by_trader ON events (trader, id);
+CREATE INDEX events_by_time ON events (trader, at_ms);
+CREATE TABLE alerts (
+    trader TEXT PRIMARY KEY,
+    token_sha256 TEXT NOT NULL,
+    owner TEXT,
+    webhook_url TEXT,
+    telegram_chat_id TEXT
+);
+CREATE TABLE live_sends (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    trader TEXT NOT NULL,
+    at_ms INTEGER NOT NULL
+);
+CREATE INDEX live_sends_by_trader ON live_sends (trader, at_ms);
+CREATE TABLE order_clients (order_id TEXT PRIMARY KEY, client TEXT NOT NULL);
+CREATE TABLE fills (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    order_id TEXT NOT NULL,
+    trader TEXT NOT NULL,
+    symbol TEXT NOT NULL,
+    ts_ms INTEGER NOT NULL,
+    fill TEXT NOT NULL
+);
+CREATE TABLE session_key (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    key BLOB NOT NULL CHECK (length(key) = 32)
+);
+"#];
 
 /// A live send that was signed and handed to the RPC and has no final status yet: it may
 /// still land, so nothing else is sent for its trader until it settles.
@@ -35,44 +101,33 @@ pub struct PendingSend {
     pub last_valid_block_height: u64,
 }
 
+/// An order as the runtime keeps it: its view (kind, params, state) and its machine's runtime
+/// state ([`crate::runtime::Machine`]'s memory), if it has any worth keeping.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SavedOrder {
+    pub view: OrderView,
+    pub memory: Option<serde_json::Value>,
+}
+
 /// What the runtime takes back on startup.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RuntimeState {
     /// The live world's orders by id, finished ones too.
     pub orders: BTreeMap<String, OrderView>,
+    /// Each order's machine state, by id, for the orders that saved one.
+    pub memory: BTreeMap<String, serde_json::Value>,
     /// Sends that may still land, by trader.
     pub pending: BTreeMap<String, PendingSend>,
 }
 
-/// `runtime.json`. Files written before `pending.json` existed carry the pending sends here
-/// too; they move to `pending.json` on open.
-#[derive(Default, Serialize, Deserialize)]
-struct OrdersFile {
-    orders: BTreeMap<String, OrderView>,
-    #[serde(default, skip_serializing)]
-    pending: BTreeMap<String, PendingSend>,
-}
-
-#[derive(Serialize)]
-struct EventLine<'a> {
-    at_ms: u64,
-    event: &'a Event,
-}
-
-#[derive(Deserialize)]
-struct SavedEventLine {
-    at_ms: u64,
-    event: Event,
-}
-
-/// One trader's alert registration, as `alerts.json` keeps it.
+/// One trader's alert registration.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedAlert {
     pub trader: String,
     /// The registration token's SHA-256, hex. The token itself is never stored.
     #[serde(default)]
     pub token_sha256: String,
-    /// The token itself, as files written before tokens were hashed carry it.
+    /// The token itself, as `alerts.json` files written before tokens were hashed carry it.
     #[serde(default, skip_serializing)]
     pub token: Option<String>,
     pub webhook_url: Option<String>,
@@ -85,62 +140,72 @@ pub struct SavedAlert {
 
 pub struct Store {
     dir: PathBuf,
-    orders: Mutex<BTreeMap<String, OrderView>>,
-    pending: Mutex<BTreeMap<String, PendingSend>>,
+    db: Mutex<Connection>,
     pending_unreadable: bool,
-    /// Lines in each trader's event file, as far as this run knows.
-    event_lines: Mutex<HashMap<String, usize>>,
     problems: Mutex<Vec<String>>,
 }
 
-const RUNTIME: &str = "runtime.json";
-const PENDING: &str = "pending.json";
-const ALERTS: &str = "alerts.json";
-const EVENTS: &str = "events";
-
 impl Store {
-    /// Opens `dir` (created if missing) and reads `pending.json` and `runtime.json`.
+    /// Opens (creating, migrating) `dir/ratchet.db`, importing older JSON state files once.
     pub fn open(dir: impl Into<PathBuf>) -> anyhow::Result<Self> {
         let dir = dir.into();
-        std::fs::create_dir_all(dir.join(EVENTS))?;
+        std::fs::create_dir_all(&dir)?;
         restrict(&dir);
+        let path = dir.join(DB);
+        let existed = path.exists();
+        let mut problems = Vec::new();
+        let (db, opened) = match open_db(&path) {
+            Ok(c) => (c, existed),
+            Err(e) if existed => {
+                let aside = format!("{DB}.corrupt-{}", now_ms());
+                for ext in ["", "-wal", "-shm"] {
+                    let _ = std::fs::rename(
+                        dir.join(format!("{DB}{ext}")),
+                        dir.join(format!("{aside}{ext}")),
+                    );
+                }
+                problems.push(format!(
+                    "{DB} couldn't be opened ({e:#}); moved to {aside}; starting without it"
+                ));
+                (open_db(&path)?, false)
+            }
+            Err(e) => return Err(e),
+        };
         let mut store = Self {
             dir,
-            orders: Mutex::default(),
-            pending: Mutex::default(),
+            db: Mutex::new(db),
             pending_unreadable: false,
-            event_lines: Mutex::default(),
             problems: Mutex::default(),
         };
-        let pending_path = store.dir.join(PENDING);
-        let had_pending = pending_path.exists();
-        let pending: Option<BTreeMap<String, PendingSend>> = store.read(&pending_path);
-        store.pending_unreadable = had_pending && pending.is_none();
-        let runtime_path = store.dir.join(RUNTIME);
-        let had_runtime = runtime_path.exists();
-        let runtime: Option<OrdersFile> = store.read(&runtime_path);
-        // Before `pending.json`, pending sends lived in `runtime.json`: if that is unreadable
-        // and there is no `pending.json` yet, they are unknown.
-        if had_runtime && runtime.is_none() && !had_pending {
+        for p in problems {
+            store.report(p);
+        }
+        let imported = store.meta("json_imported")?.is_some();
+        let json = [RUNTIME, PENDING, ALERTS, EVENTS]
+            .iter()
+            .any(|f| store.dir.join(f).exists());
+        if !imported {
+            store.pending_unreadable = if json {
+                store.import_json()?
+            } else {
+                store.set_meta("json_imported", "none")?;
+                // Neither a database nor older files: a new or replaced volume, or a
+                // database that couldn't be opened. An earlier machine's sends are unknown.
+                !opened
+            };
+        } else if !opened {
             store.pending_unreadable = true;
         }
-        // Neither file: a new or replaced volume. An earlier machine's sends are unknown.
-        if !had_pending && !had_runtime {
+        if json {
+            store.rename_json();
+        }
+        let restored = store.dir.join(RESTORED);
+        if restored.exists() {
+            store.report(format!(
+                "{DB} was restored from the replica: sends it didn't record may still land"
+            ));
             store.pending_unreadable = true;
-        }
-        let runtime = runtime.unwrap_or_default();
-        let mut pending = pending.unwrap_or_default();
-        let legacy = !runtime.pending.is_empty();
-        for (t, p) in runtime.pending {
-            pending.entry(t).or_insert(p);
-        }
-        *store.orders.lock().expect("lock") = runtime.orders;
-        *store.pending.lock().expect("lock") = pending;
-        if legacy {
-            store.save_pending_now()?;
-            store.change_orders(|_| {});
-        } else if !had_pending {
-            store.save_pending_now()?;
+            let _ = std::fs::remove_file(&restored);
         }
         Ok(store)
     }
@@ -149,13 +214,12 @@ impl Store {
         &self.dir
     }
 
-    /// Whether sends that may still land are unknown: `pending.json` couldn't be read at
-    /// startup, or there was no state at all (a new or replaced volume).
+    /// Whether sends that may still land are unknown: see the module docs.
     pub fn pending_unreadable(&self) -> bool {
         self.pending_unreadable
     }
 
-    /// Files that didn't parse, and writes that failed, since the server started.
+    /// Files and a database that didn't open, and writes that failed, since the server started.
     pub fn problems(&self) -> Vec<String> {
         self.problems.lock().expect("lock").clone()
     }
@@ -170,106 +234,492 @@ impl Store {
         self.problems.lock().expect("lock").push(problem);
     }
 
-    /// The orders and pending sends as read at startup, with every change since.
-    pub fn runtime(&self) -> RuntimeState {
-        RuntimeState {
-            orders: self.orders.lock().expect("lock").clone(),
-            pending: self.pending(),
+    fn db(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.db.lock().expect("lock")
+    }
+
+    /// Runs `f`, reporting a failure as `what`.
+    fn write(&self, what: &str, f: impl FnOnce(&mut Connection) -> rusqlite::Result<()>) {
+        let r = f(&mut self.db());
+        if let Err(e) = r {
+            self.report(format!("couldn't save {what}: {e}"));
         }
     }
 
+    fn meta(&self, key: &str) -> anyhow::Result<Option<String>> {
+        Ok(self
+            .db()
+            .query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
+            .optional()?)
+    }
+
+    fn set_meta(&self, key: &str, value: &str) -> anyhow::Result<()> {
+        self.db().execute(
+            "INSERT INTO meta (key, value) VALUES (?1, ?2)
+             ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    /// The orders, their machine state and the pending sends, as committed.
+    pub fn runtime(&self) -> RuntimeState {
+        let mut out = RuntimeState {
+            pending: self.pending(),
+            ..RuntimeState::default()
+        };
+        let db = self.db();
+        let rows = db
+            .prepare("SELECT order_id, view, memory FROM orders ORDER BY order_id")
+            .and_then(|mut s| {
+                s.query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()
+            });
+        drop(db);
+        match rows {
+            Ok(rows) => {
+                for (id, view, memory) in rows {
+                    match serde_json::from_str::<OrderView>(&view) {
+                        Ok(v) => {
+                            out.orders.insert(id.clone(), v);
+                        }
+                        Err(e) => self.report(format!("order {id} doesn't parse ({e}); skipped")),
+                    }
+                    if let Some(m) = memory.and_then(|m| serde_json::from_str(&m).ok()) {
+                        out.memory.insert(id, m);
+                    }
+                }
+            }
+            Err(e) => self.report(format!("couldn't read the orders: {e}")),
+        }
+        out
+    }
+
     pub fn pending(&self) -> BTreeMap<String, PendingSend> {
-        self.pending.lock().expect("lock").clone()
+        let db = self.db();
+        let rows = db
+            .prepare("SELECT trader, signature, last_valid_block_height FROM pending_sends")
+            .and_then(|mut s| {
+                s.query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        PendingSend {
+                            signature: r.get(1)?,
+                            last_valid_block_height: r.get::<_, i64>(2)? as u64,
+                        },
+                    ))
+                })?
+                .collect::<rusqlite::Result<BTreeMap<_, _>>>()
+            });
+        drop(db);
+        rows.unwrap_or_else(|e| {
+            self.report(format!("couldn't read the pending sends: {e}"));
+            BTreeMap::new()
+        })
     }
 
     pub fn put_order(&self, order: &OrderView) {
-        self.change_orders(|o| {
-            o.insert(order.order_id.clone(), order.clone());
+        self.write("an order", |db| put_order(db, order, None));
+    }
+
+    /// Saves `order` with its machine state.
+    pub fn put_saved(&self, order: &SavedOrder) {
+        self.write("an order", |db| {
+            put_order(db, &order.view, Some(order.memory.as_ref()))
+        });
+    }
+
+    /// Saves an order's machine state.
+    pub fn put_memory(&self, order_id: &str, memory: &serde_json::Value) {
+        self.write("an order's state", |db| {
+            db.execute(
+                "UPDATE orders SET memory = ?2, updated_ms = ?3 WHERE order_id = ?1",
+                params![order_id, memory.to_string(), now_ms() as i64],
+            )
+            .map(|_| ())
         });
     }
 
     pub fn remove_order(&self, order_id: &str) {
-        self.change_orders(|o| {
-            o.remove(order_id);
+        self.write("an order", |db| {
+            db.execute("DELETE FROM orders WHERE order_id = ?1", [order_id])
+                .map(|_| ())
         });
     }
 
-    fn change_orders(&self, f: impl FnOnce(&mut BTreeMap<String, OrderView>)) {
-        let mut o = self.orders.lock().expect("lock");
-        f(&mut o);
-        let file = OrdersFile {
-            orders: std::mem::take(&mut *o),
-            pending: BTreeMap::new(),
-        };
-        let written = write_json(&self.dir.join(RUNTIME), &file);
-        *o = file.orders;
-        drop(o);
-        if let Err(e) = written {
-            self.report(format!("couldn't save {RUNTIME}: {e:#}"));
-        }
+    /// Records a send about to go out. `Err`: it isn't committed, so it must not be sent.
+    pub fn put_pending(&self, trader: &str, pending: PendingSend) -> anyhow::Result<()> {
+        self.record_send(trader, &pending, None)
     }
 
-    /// Records a send about to go out. `Err`: it isn't on disk, so it must not be sent.
-    pub fn put_pending(&self, trader: &str, pending: PendingSend) -> anyhow::Result<()> {
-        let mut s = self.pending.lock().expect("lock");
-        let before = s.insert(trader.to_string(), pending);
-        if let Err(e) = write_json(&self.dir.join(PENDING), &*s) {
-            match before {
-                Some(b) => s.insert(trader.to_string(), b),
-                None => s.remove(trader),
-            };
-            return Err(e);
+    /// Records a send about to go out and the state of the order sending it, in one
+    /// transaction. `Err`: neither is committed, so it must not be sent.
+    pub fn record_send(
+        &self,
+        trader: &str,
+        pending: &PendingSend,
+        order: Option<&SavedOrder>,
+    ) -> anyhow::Result<()> {
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        if let Some(o) = order {
+            put_order(&tx, &o.view, Some(o.memory.as_ref()))?;
         }
+        tx.execute(
+            "INSERT INTO pending_sends (trader, signature, last_valid_block_height, order_id, recorded_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT (trader) DO UPDATE SET signature = excluded.signature,
+                 last_valid_block_height = excluded.last_valid_block_height,
+                 order_id = excluded.order_id, recorded_ms = excluded.recorded_ms",
+            params![
+                trader,
+                pending.signature,
+                pending.last_valid_block_height as i64,
+                order.map(|o| o.view.order_id.as_str()),
+                now_ms() as i64
+            ],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 
     /// Removes `trader`'s pending send, whatever it is: its send settled.
     pub fn remove_pending(&self, trader: &str) {
-        self.change_pending(|s| s.remove(trader).is_some());
+        self.write("a settled send", |db| {
+            db.execute("DELETE FROM pending_sends WHERE trader = ?1", [trader])
+                .map(|_| ())
+        });
     }
 
     /// Removes `trader`'s pending send only if it is still `signature`: a newer send keeps its
     /// entry.
     pub fn remove_pending_if(&self, trader: &str, signature: &str) {
-        self.change_pending(|s| {
-            s.get(trader).is_some_and(|p| p.signature == signature) && s.remove(trader).is_some()
+        self.write("a settled send", |db| {
+            db.execute(
+                "DELETE FROM pending_sends WHERE trader = ?1 AND signature = ?2",
+                [trader, signature],
+            )
+            .map(|_| ())
         });
     }
 
-    fn change_pending(&self, f: impl FnOnce(&mut BTreeMap<String, PendingSend>) -> bool) {
-        let mut s = self.pending.lock().expect("lock");
-        if !f(&mut s) {
-            return;
-        }
-        if let Err(e) = write_json(&self.dir.join(PENDING), &*s) {
-            drop(s);
-            self.report(format!("couldn't save {PENDING}: {e:#}"));
-        }
-    }
-
-    fn save_pending_now(&self) -> anyhow::Result<()> {
-        let s = self.pending.lock().expect("lock");
-        write_json(&self.dir.join(PENDING), &*s)
-    }
-
     pub fn alerts(&self) -> Vec<SavedAlert> {
-        self.read(&self.dir.join(ALERTS)).unwrap_or_default()
+        let db = self.db();
+        let rows = db
+            .prepare(
+                "SELECT trader, token_sha256, owner, webhook_url, telegram_chat_id FROM alerts
+                 ORDER BY trader",
+            )
+            .and_then(|mut s| {
+                s.query_map([], |r| {
+                    Ok(SavedAlert {
+                        trader: r.get(0)?,
+                        token_sha256: r.get(1)?,
+                        token: None,
+                        owner: r.get(2)?,
+                        webhook_url: r.get(3)?,
+                        telegram_chat_id: r.get(4)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()
+            });
+        drop(db);
+        rows.unwrap_or_else(|e| {
+            self.report(format!("couldn't read the alerts: {e}"));
+            Vec::new()
+        })
     }
 
+    /// Replaces every saved alert registration with `alerts`.
     pub fn save_alerts(&self, alerts: &[SavedAlert]) {
-        if let Err(e) = write_json(&self.dir.join(ALERTS), &alerts) {
-            self.report(format!("couldn't save {ALERTS}: {e:#}"));
-        }
-    }
-
-    fn events_path(&self, trader: &str) -> PathBuf {
-        self.dir.join(EVENTS).join(format!("{trader}.jsonl"))
+        self.write("the alerts", |db| {
+            let tx = db.transaction()?;
+            tx.execute("DELETE FROM alerts", [])?;
+            for a in alerts {
+                put_alert(&tx, a)?;
+            }
+            tx.commit()
+        });
     }
 
     /// Every trader's saved events, oldest first, the last [`EVENTS_KEPT`] each, with when they
-    /// happened (Unix ms). Lines that don't parse (a write cut short by a crash) are skipped
-    /// and reported. Event files written whole before they were append-only are converted.
+    /// happened (Unix ms). Rows that don't parse are skipped and reported.
     pub fn events(&self) -> BTreeMap<String, Vec<(u64, Event)>> {
+        let db = self.db();
+        let rows = db
+            .prepare("SELECT trader, at_ms, event FROM events ORDER BY trader, id")
+            .and_then(|mut s| {
+                s.query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)? as u64,
+                        r.get::<_, String>(2)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()
+            });
+        drop(db);
+        let mut out: BTreeMap<String, Vec<(u64, Event)>> = BTreeMap::new();
+        let mut bad = 0;
+        for (trader, at_ms, event) in rows.unwrap_or_else(|e| {
+            self.report(format!("couldn't read the events: {e}"));
+            Vec::new()
+        }) {
+            match serde_json::from_str(&event) {
+                Ok(e) => out.entry(trader).or_default().push((at_ms, e)),
+                Err(_) => bad += 1,
+            }
+        }
+        if bad > 0 {
+            self.report(format!("events: skipped {bad} unreadable row(s)"));
+        }
+        out
+    }
+
+    /// Adds one event for `trader` and drops all but its last [`EVENTS_KEPT`].
+    pub fn append_event(&self, trader: &str, at_ms: u64, event: &Event) {
+        let Ok(json) = serde_json::to_string(event) else {
+            return self.report(format!("couldn't encode an event of {trader}"));
+        };
+        self.write("an event", |db| {
+            let tx = db.transaction()?;
+            tx.execute(
+                "INSERT INTO events (trader, at_ms, event) VALUES (?1, ?2, ?3)",
+                params![trader, at_ms as i64, json],
+            )?;
+            trim_events(&tx, trader)?;
+            tx.commit()
+        });
+    }
+
+    pub fn remove_events(&self, trader: &str) {
+        self.write("events", |db| {
+            db.execute("DELETE FROM events WHERE trader = ?1", [trader])
+                .map(|_| ())
+        });
+    }
+
+    /// Each trader's live sends at or after `since_ms` (Unix ms), oldest first.
+    pub fn live_sends(&self, since_ms: u64) -> BTreeMap<String, Vec<u64>> {
+        let db = self.db();
+        let rows = db
+            .prepare("SELECT trader, at_ms FROM live_sends WHERE at_ms >= ?1 ORDER BY at_ms, id")
+            .and_then(|mut s| {
+                s.query_map([since_ms as i64], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()
+            });
+        drop(db);
+        let mut out: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+        for (t, at) in rows.unwrap_or_default() {
+            out.entry(t).or_default().push(at);
+        }
+        out
+    }
+
+    /// Counts a live send for the rate window; sends before `forget_before_ms` are dropped.
+    pub fn add_live_send(&self, trader: &str, at_ms: u64, forget_before_ms: u64) {
+        self.write("the rate window", |db| {
+            let tx = db.transaction()?;
+            tx.execute(
+                "INSERT INTO live_sends (trader, at_ms) VALUES (?1, ?2)",
+                params![trader, at_ms as i64],
+            )?;
+            tx.execute(
+                "DELETE FROM live_sends WHERE at_ms < ?1",
+                [forget_before_ms as i64],
+            )?;
+            tx.commit()
+        });
+    }
+
+    /// Which client placed each order.
+    pub fn order_clients(&self) -> BTreeMap<String, String> {
+        let db = self.db();
+        db.prepare("SELECT order_id, client FROM order_clients")
+            .and_then(|mut s| {
+                s.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<rusqlite::Result<BTreeMap<_, _>>>()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Replaces who placed which order with `clients`.
+    pub fn save_order_clients(&self, clients: &BTreeMap<String, String>) {
+        self.write("who placed each order", |db| {
+            let tx = db.transaction()?;
+            tx.execute("DELETE FROM order_clients", [])?;
+            for (id, c) in clients {
+                tx.execute(
+                    "INSERT INTO order_clients (order_id, client) VALUES (?1, ?2)",
+                    [id, c],
+                )?;
+            }
+            tx.commit()
+        });
+    }
+
+    /// The live world's fills, oldest first.
+    pub fn fills(&self) -> Vec<crate::fees::LedgerEntry> {
+        let db = self.db();
+        let rows = db
+            .prepare("SELECT order_id, trader, symbol, ts_ms, fill FROM fills ORDER BY id")
+            .and_then(|mut s| {
+                s.query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, i64>(3)? as u64,
+                        r.get::<_, String>(4)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()
+            });
+        drop(db);
+        rows.unwrap_or_default()
+            .into_iter()
+            .filter_map(|(order_id, trader, symbol, ts_ms, fill)| {
+                Some(crate::fees::LedgerEntry {
+                    order_id,
+                    trader,
+                    session: None,
+                    symbol,
+                    ts_ms,
+                    fill: serde_json::from_str(&fill).ok()?,
+                })
+            })
+            .collect()
+    }
+
+    /// Adds a live-world fill to the ledger. A demo session's isn't kept.
+    pub fn add_fill(&self, entry: &crate::fees::LedgerEntry) {
+        if entry.session.is_some() {
+            return;
+        }
+        let Ok(fill) = serde_json::to_string(&entry.fill) else {
+            return;
+        };
+        self.write("a fill", |db| {
+            db.execute(
+                "INSERT INTO fills (order_id, trader, symbol, ts_ms, fill) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![entry.order_id, entry.trader, entry.symbol, entry.ts_ms as i64, fill],
+            )
+            .map(|_| ())
+        });
+    }
+
+    /// The key session tokens and sign-in challenges are signed with: the database's, else
+    /// the one an earlier version kept in `session.key` (hex), else `fresh()`; saved in the
+    /// database either way.
+    pub fn session_key(&self, fresh: impl FnOnce() -> [u8; 32]) -> anyhow::Result<[u8; 32]> {
+        let saved: Option<Vec<u8>> = self
+            .db()
+            .query_row("SELECT key FROM session_key WHERE id = 1", [], |r| r.get(0))
+            .optional()?;
+        if let Some(k) = saved {
+            return k
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("the saved session key isn't 32 bytes"));
+        }
+        let key = match std::fs::read_to_string(self.dir.join(SESSION_KEY)) {
+            Ok(hex) => parse_hex_key(hex.trim())
+                .ok_or_else(|| anyhow::anyhow!("{SESSION_KEY} isn't a 32-byte hex key"))?,
+            Err(_) => fresh(),
+        };
+        self.db().execute(
+            "INSERT INTO session_key (id, key) VALUES (1, ?1)",
+            [key.as_slice()],
+        )?;
+        Ok(key)
+    }
+
+    /// Imports the JSON state files of earlier versions in one transaction. Returns whether
+    /// pending sends are unknown (their file, or the orders file that held them before it,
+    /// didn't parse).
+    fn import_json(&mut self) -> anyhow::Result<bool> {
+        let pending_path = self.dir.join(PENDING);
+        let had_pending = pending_path.exists();
+        let pending: Option<BTreeMap<String, PendingSend>> = self.read(&pending_path);
+        let runtime_path = self.dir.join(RUNTIME);
+        let had_runtime = runtime_path.exists();
+        let runtime: Option<OrdersFile> = self.read(&runtime_path);
+        let unknown = (had_pending && pending.is_none())
+            || (had_runtime && runtime.is_none() && !had_pending);
+        let runtime = runtime.unwrap_or_default();
+        let mut pending = pending.unwrap_or_default();
+        for (t, p) in runtime.pending {
+            pending.entry(t).or_insert(p);
+        }
+        let alerts: Vec<SavedAlert> = self.read(&self.dir.join(ALERTS)).unwrap_or_default();
+        let events = self.read_json_events();
+        let (orders, alert_count, event_count) = (
+            runtime.orders.len(),
+            alerts.len(),
+            events.values().map(Vec::len).sum::<usize>(),
+        );
+        {
+            let mut db = self.db();
+            let tx = db.transaction()?;
+            for o in runtime.orders.values() {
+                put_order(&tx, o, None)?;
+            }
+            for (t, p) in &pending {
+                tx.execute(
+                    "INSERT INTO pending_sends (trader, signature, last_valid_block_height, recorded_ms)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![t, p.signature, p.last_valid_block_height as i64, now_ms() as i64],
+                )?;
+            }
+            for a in &alerts {
+                put_alert(&tx, a)?;
+            }
+            for (t, evs) in &events {
+                let skip = evs.len().saturating_sub(EVENTS_KEPT);
+                for (at, e) in evs.iter().skip(skip) {
+                    tx.execute(
+                        "INSERT INTO events (trader, at_ms, event) VALUES (?1, ?2, ?3)",
+                        params![t, *at as i64, serde_json::to_string(e)?],
+                    )?;
+                }
+            }
+            tx.execute(
+                "INSERT INTO meta (key, value) VALUES ('json_imported', ?1)",
+                [now_ms().to_string()],
+            )?;
+            tx.commit()?;
+        }
+        eprintln!(
+            "pao persist: imported {orders} order(s), {} pending send(s), {alert_count} alert \
+             registration(s) and {event_count} event(s) from the JSON state files",
+            pending.len()
+        );
+        Ok(unknown)
+    }
+
+    /// Renames the imported JSON state files `*.migrated`.
+    fn rename_json(&self) {
+        for f in [RUNTIME, PENDING, ALERTS, EVENTS] {
+            let path = self.dir.join(f);
+            if path.exists()
+                && let Err(e) = std::fs::rename(&path, self.dir.join(format!("{f}.migrated")))
+            {
+                self.report(format!("couldn't rename {f} after importing it: {e}"));
+            }
+        }
+    }
+
+    /// Each trader's events in `events/` (`<trader>.jsonl`, or `<trader>.json` from before
+    /// event files were append-only), oldest first. Lines that don't parse are skipped and
+    /// reported.
+    fn read_json_events(&self) -> BTreeMap<String, Vec<(u64, Event)>> {
         let mut out = BTreeMap::new();
         let Ok(entries) = std::fs::read_dir(self.dir.join(EVENTS)) else {
             return out;
@@ -282,119 +732,34 @@ impl Store {
             };
             if let Some(trader) = name.strip_suffix(".json").filter(|t| safe_name(t)) {
                 let events: Vec<(u64, Event)> = self.read(&path).unwrap_or_default();
-                let skip = events.len().saturating_sub(EVENTS_KEPT);
-                let events: Vec<(u64, Event)> = events.into_iter().skip(skip).collect();
-                if self.rewrite_events(trader, &events).is_ok() {
-                    let _ = std::fs::remove_file(&path);
-                }
                 out.insert(trader.to_string(), events);
                 continue;
             }
             let Some(trader) = name.strip_suffix(".jsonl").filter(|t| safe_name(t)) else {
                 continue;
             };
-            let (events, lines) = self.read_events(&path);
-            self.event_lines
-                .lock()
-                .expect("lock")
-                .insert(trader.to_string(), lines);
-            let skip = events.len().saturating_sub(EVENTS_KEPT);
-            out.insert(trader.to_string(), events.into_iter().skip(skip).collect());
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                self.report(format!("couldn't read {}", path.display()));
+                continue;
+            };
+            let (mut events, mut bad) = (Vec::new(), 0);
+            for line in text.lines() {
+                match serde_json::from_str::<SavedEventLine>(line) {
+                    Ok(l) => events.push((l.at_ms, l.event)),
+                    Err(_) => bad += 1,
+                }
+            }
+            if bad > 0 {
+                self.report(format!(
+                    "{}: skipped {bad} unreadable line(s)",
+                    path.display()
+                ));
+            }
+            out.entry(trader.to_string())
+                .or_insert_with(Vec::new)
+                .extend(events);
         }
         out
-    }
-
-    /// The events in `path` and how many lines it has.
-    fn read_events(&self, path: &Path) -> (Vec<(u64, Event)>, usize) {
-        let file = match std::fs::File::open(path) {
-            Ok(f) => f,
-            Err(e) => {
-                self.report(format!("couldn't read {}: {e}", path.display()));
-                return (Vec::new(), 0);
-            }
-        };
-        let (mut events, mut lines, mut bad) = (Vec::new(), 0, 0);
-        for line in std::io::BufReader::new(file).split(b'\n') {
-            let Ok(line) = line else {
-                bad += 1;
-                break;
-            };
-            lines += 1;
-            match serde_json::from_slice::<SavedEventLine>(&line) {
-                Ok(l) => events.push((l.at_ms, l.event)),
-                Err(_) => bad += 1,
-            }
-        }
-        if bad > 0 {
-            self.report(format!(
-                "{}: skipped {bad} unreadable line(s)",
-                path.display()
-            ));
-        }
-        (events, lines)
-    }
-
-    /// Appends one event to `trader`'s file; once the file holds [`EVENTS_COMPACT_AT`] lines,
-    /// rewrites it with the last [`EVENTS_KEPT`].
-    pub fn append_event(&self, trader: &str, at_ms: u64, event: &Event) {
-        if !safe_name(trader) {
-            return;
-        }
-        let mut counts = self.event_lines.lock().expect("lock");
-        let path = self.events_path(trader);
-        let line = match serde_json::to_vec(&EventLine { at_ms, event }) {
-            Ok(mut l) => {
-                l.push(b'\n');
-                l
-            }
-            Err(e) => {
-                drop(counts);
-                self.report(format!("couldn't encode an event of {trader}: {e}"));
-                return;
-            }
-        };
-        if let Err(e) = append_line(&path, &line) {
-            drop(counts);
-            self.report(format!("couldn't save an event of {trader}: {e:#}"));
-            return;
-        }
-        let n = counts.entry(trader.to_string()).or_insert(0);
-        *n += 1;
-        if *n < EVENTS_COMPACT_AT {
-            return;
-        }
-        let (events, _) = self.read_events(&path);
-        let skip = events.len().saturating_sub(EVENTS_KEPT);
-        let kept: Vec<(u64, Event)> = events.into_iter().skip(skip).collect();
-        match self.rewrite_events(trader, &kept) {
-            Ok(()) => *n = kept.len(),
-            Err(e) => {
-                drop(counts);
-                self.report(format!("couldn't compact the events of {trader}: {e:#}"));
-            }
-        }
-    }
-
-    fn rewrite_events(&self, trader: &str, events: &[(u64, Event)]) -> anyhow::Result<()> {
-        let mut bytes = Vec::new();
-        for (at_ms, event) in events {
-            serde_json::to_writer(
-                &mut bytes,
-                &EventLine {
-                    at_ms: *at_ms,
-                    event,
-                },
-            )?;
-            bytes.push(b'\n');
-        }
-        write_bytes(&self.events_path(trader), &bytes)
-    }
-
-    pub fn remove_events(&self, trader: &str) {
-        if safe_name(trader) {
-            self.event_lines.lock().expect("lock").remove(trader);
-            let _ = std::fs::remove_file(self.events_path(trader));
-        }
     }
 
     /// `path` parsed; `None` if it is missing, or corrupt (moved aside and reported).
@@ -424,102 +789,148 @@ impl Store {
     }
 }
 
+/// `runtime.json` of earlier versions; the oldest carried the pending sends too.
+#[derive(Default, Deserialize)]
+struct OrdersFile {
+    #[serde(default)]
+    orders: BTreeMap<String, OrderView>,
+    #[serde(default)]
+    pending: BTreeMap<String, PendingSend>,
+}
+
+#[derive(Deserialize)]
+struct SavedEventLine {
+    at_ms: u64,
+    event: Event,
+}
+
+/// Opens `path` with the settings every connection uses, checks it, and migrates it.
+fn open_db(path: &Path) -> anyhow::Result<Connection> {
+    let mut c = Connection::open(path)?;
+    c.busy_timeout(std::time::Duration::from_secs(5))?;
+    let ok: String = c.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
+    anyhow::ensure!(ok == "ok", "integrity check failed: {ok}");
+    let mode: String = c.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))?;
+    anyhow::ensure!(mode == "wal", "journal mode is {mode}, not wal");
+    c.pragma_update(None, "synchronous", "FULL")?;
+    c.pragma_update(None, "foreign_keys", "ON")?;
+    migrate(&mut c)?;
+    private(path);
+    Ok(c)
+}
+
+fn migrate(c: &mut Connection) -> anyhow::Result<()> {
+    c.execute_batch(
+        "CREATE TABLE IF NOT EXISTS migrations (version INTEGER PRIMARY KEY, applied_ms INTEGER NOT NULL)",
+    )?;
+    let done: i64 = c.query_row(
+        "SELECT COALESCE(MAX(version), 0) FROM migrations",
+        [],
+        |r| r.get(0),
+    )?;
+    for (i, sql) in MIGRATIONS.iter().enumerate() {
+        let version = i as i64 + 1;
+        if version <= done {
+            continue;
+        }
+        let tx = c.transaction()?;
+        tx.execute_batch(sql)?;
+        tx.execute(
+            "INSERT INTO migrations (version, applied_ms) VALUES (?1, ?2)",
+            params![version, now_ms() as i64],
+        )?;
+        tx.commit()?;
+    }
+    Ok(())
+}
+
+/// Writes `order`; `memory` `None` keeps the saved machine state, `Some(m)` replaces it.
+fn put_order(
+    db: &Connection,
+    order: &OrderView,
+    memory: Option<Option<&serde_json::Value>>,
+) -> rusqlite::Result<()> {
+    let view = serde_json::to_string(order)
+        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))?;
+    let state = serde_json::to_value(order.state)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_default();
+    match memory {
+        None => db.execute(
+            "INSERT INTO orders (order_id, trader, state, view, updated_ms) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT (order_id) DO UPDATE SET trader = excluded.trader, state = excluded.state,
+                 view = excluded.view, updated_ms = excluded.updated_ms",
+            params![order.order_id, order.trader, state, view, now_ms() as i64],
+        )?,
+        Some(m) => db.execute(
+            "INSERT INTO orders (order_id, trader, state, view, memory, updated_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT (order_id) DO UPDATE SET trader = excluded.trader, state = excluded.state,
+                 view = excluded.view, memory = excluded.memory, updated_ms = excluded.updated_ms",
+            params![
+                order.order_id,
+                order.trader,
+                state,
+                view,
+                m.map(|m| m.to_string()),
+                now_ms() as i64
+            ],
+        )?,
+    };
+    Ok(())
+}
+
+fn put_alert(db: &Connection, a: &SavedAlert) -> rusqlite::Result<()> {
+    db.execute(
+        "INSERT INTO alerts (trader, token_sha256, owner, webhook_url, telegram_chat_id)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT (trader) DO UPDATE SET token_sha256 = excluded.token_sha256,
+             owner = excluded.owner, webhook_url = excluded.webhook_url,
+             telegram_chat_id = excluded.telegram_chat_id",
+        params![
+            a.trader,
+            // A token from before tokens were hashed: hashed here, so it is never stored.
+            match (&a.token, a.token_sha256.is_empty()) {
+                (Some(t), true) => sha256_hex(t),
+                _ => a.token_sha256.clone(),
+            },
+            a.owner,
+            a.webhook_url,
+            a.telegram_chat_id
+        ],
+    )?;
+    Ok(())
+}
+
+fn trim_events(db: &Connection, trader: &str) -> rusqlite::Result<()> {
+    db.execute(
+        "DELETE FROM events WHERE trader = ?1 AND id NOT IN
+             (SELECT id FROM events WHERE trader = ?1 ORDER BY id DESC LIMIT ?2)",
+        params![trader, EVENTS_KEPT as i64],
+    )?;
+    Ok(())
+}
+
+/// A token's SHA-256, hex.
+pub fn sha256_hex(token: &str) -> String {
+    use sha2::Digest as _;
+    sha2::Sha256::digest(token.as_bytes())
+        .iter()
+        .map(|x| format!("{x:02x}"))
+        .collect()
+}
+
+fn parse_hex_key(hex: &str) -> Option<[u8; 32]> {
+    let bytes: Vec<u8> = (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok())
+        .collect::<Option<_>>()?;
+    bytes.try_into().ok()
+}
+
 /// A file name made of a base58 address's characters only.
 fn safe_name(s: &str) -> bool {
     !s.is_empty() && s.len() <= 64 && s.chars().all(|c| c.is_ascii_alphanumeric())
-}
-
-/// Writes `value` to `path` atomically: see [`write_bytes`].
-pub fn write_json<T: Serialize + ?Sized>(path: &Path, value: &T) -> anyhow::Result<()> {
-    write_bytes(path, &serde_json::to_vec(value)?)
-}
-
-/// Writes `bytes` to `path` atomically: a temporary file next to it, synced, renamed over
-/// `path`, then the directory synced so the rename survives a host crash too.
-fn write_bytes(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
-    let tmp = path.with_extension("tmp");
-    {
-        let mut f = open_private(&tmp)?;
-        f.write_all(bytes)?;
-        sync_file(&f)?;
-    }
-    std::fs::rename(&tmp, path)?;
-    sync_dir(path)?;
-    Ok(())
-}
-
-/// Appends `line` to `path` and syncs it; a file this creates gets its directory synced too.
-fn append_line(path: &Path, line: &[u8]) -> anyhow::Result<()> {
-    let created = !path.exists();
-    let mut f = open_append(path)?;
-    f.write_all(line)?;
-    sync_file(&f)?;
-    if created {
-        sync_dir(path)?;
-    }
-    Ok(())
-}
-
-fn sync_file(f: &std::fs::File) -> std::io::Result<()> {
-    #[cfg(test)]
-    SYNCS.with(|s| s.borrow_mut().push("file"));
-    f.sync_all()
-}
-
-#[cfg(test)]
-thread_local! {
-    /// What this thread synced, in order, for tests.
-    pub(crate) static SYNCS: std::cell::RefCell<Vec<&'static str>> = const { std::cell::RefCell::new(Vec::new()) };
-}
-
-/// Syncs the directory holding `path`.
-#[cfg(unix)]
-fn sync_dir(path: &Path) -> std::io::Result<()> {
-    #[cfg(test)]
-    SYNCS.with(|s| s.borrow_mut().push("dir"));
-    match path.parent() {
-        Some(dir) => std::fs::File::open(dir)?.sync_all(),
-        None => Ok(()),
-    }
-}
-
-#[cfg(not(unix))]
-fn sync_dir(_: &Path) -> std::io::Result<()> {
-    Ok(())
-}
-
-#[cfg(unix)]
-fn open_private(path: &Path) -> std::io::Result<std::fs::File> {
-    use std::os::unix::fs::OpenOptionsExt as _;
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)
-}
-
-#[cfg(not(unix))]
-fn open_private(path: &Path) -> std::io::Result<std::fs::File> {
-    std::fs::File::create(path)
-}
-
-#[cfg(unix)]
-fn open_append(path: &Path) -> std::io::Result<std::fs::File> {
-    use std::os::unix::fs::OpenOptionsExt as _;
-    std::fs::OpenOptions::new()
-        .append(true)
-        .create(true)
-        .mode(0o600)
-        .open(path)
-}
-
-#[cfg(not(unix))]
-fn open_append(path: &Path) -> std::io::Result<std::fs::File> {
-    std::fs::OpenOptions::new()
-        .append(true)
-        .create(true)
-        .open(path)
 }
 
 #[cfg(unix)]
@@ -531,286 +942,35 @@ fn restrict(dir: &Path) {
 #[cfg(not(unix))]
 fn restrict(_: &Path) {}
 
+#[cfg(unix)]
+fn private(path: &Path) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+}
+
+#[cfg(not(unix))]
+fn private(_: &Path) {}
+
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64)
 }
 
-/// A fresh, empty directory for a test.
+/// A fresh directory for one test's store.
 #[cfg(test)]
 pub(crate) fn test_dir(name: &str) -> PathBuf {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let dir = std::env::temp_dir().join(format!(
-        "pao-persist-{name}-{}-{}",
+        "pao-persist-{name}-{}-{}-{}",
         std::process::id(),
-        now_ms()
+        now_ms(),
+        N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
     let _ = std::fs::remove_dir_all(&dir);
     dir
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::runtime::{OrderSpec, OrderState};
-
-    fn order(id: &str) -> OrderView {
-        OrderView {
-            order_id: id.into(),
-            trader: "T".into(),
-            symbol: "SOL".into(),
-            spec: OrderSpec::TimeExit {
-                at_unix_ms: 5,
-                close_pct: 100.0,
-            },
-            state: OrderState::Armed,
-            detail: "armed".into(),
-            created_ms: 1,
-            simulate: true,
-        }
-    }
-
-    #[test]
-    fn orders_and_pending_sends_survive_reopening() {
-        let dir = test_dir("reopen");
-        let s = Store::open(&dir).unwrap();
-        s.put_order(&order("ord-1"));
-        s.put_order(&order("ord-2"));
-        s.remove_order("ord-1");
-        s.put_pending(
-            "T",
-            PendingSend {
-                signature: "5ig".into(),
-                last_valid_block_height: 9,
-            },
-        )
-        .unwrap();
-        drop(s);
-        let s = Store::open(&dir).unwrap();
-        let r = s.runtime();
-        assert_eq!(r.orders.keys().collect::<Vec<_>>(), vec!["ord-2"]);
-        assert_eq!(r.orders["ord-2"], order("ord-2"));
-        assert_eq!(
-            r.pending["T"],
-            PendingSend {
-                signature: "5ig".into(),
-                last_valid_block_height: 9
-            }
-        );
-        assert_eq!(s.problems(), Vec::<String>::new());
-        assert!(!dir.join("runtime.tmp").exists() && !dir.join("pending.tmp").exists());
-    }
-
-    #[test]
-    fn a_corrupt_file_is_moved_aside_and_reported_and_the_store_starts_empty() {
-        let dir = test_dir("corrupt");
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("runtime.json"), b"{\"orders\": {\"ord-1\": tru").unwrap();
-        let s = Store::open(&dir).unwrap();
-        assert_eq!(s.runtime(), RuntimeState::default());
-        let problems = s.problems();
-        assert_eq!(problems.len(), 1);
-        assert!(
-            problems[0].contains("runtime.json is corrupt") && problems[0].contains("moved to"),
-            "{problems:?}"
-        );
-        assert!(!dir.join("runtime.json").exists());
-        let aside: Vec<_> = std::fs::read_dir(&dir)
-            .unwrap()
-            .flatten()
-            .filter(|e| {
-                e.file_name()
-                    .to_string_lossy()
-                    .starts_with("runtime.json.corrupt-")
-            })
-            .collect();
-        assert_eq!(aside.len(), 1);
-        assert_eq!(
-            std::fs::read(aside[0].path()).unwrap(),
-            b"{\"orders\": {\"ord-1\": tru"
-        );
-    }
-
-    fn pending(sig: &str) -> PendingSend {
-        PendingSend {
-            signature: sig.into(),
-            last_valid_block_height: 9,
-        }
-    }
-
-    #[test]
-    fn a_corrupt_orders_file_keeps_the_pending_sends() {
-        let dir = test_dir("orders-corrupt");
-        let s = Store::open(&dir).unwrap();
-        s.put_order(&order("ord-1"));
-        s.put_pending("T", pending("5ig")).unwrap();
-        drop(s);
-        std::fs::write(dir.join("runtime.json"), b"{\"orders\": tr").unwrap();
-        let s = Store::open(&dir).unwrap();
-        assert_eq!(s.runtime().orders, BTreeMap::new());
-        assert_eq!(
-            s.pending(),
-            BTreeMap::from([("T".to_string(), pending("5ig"))])
-        );
-        assert!(!s.pending_unreadable());
-    }
-
-    #[test]
-    fn pending_sends_in_an_older_orders_file_move_to_their_own() {
-        let dir = test_dir("legacy");
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(
-            dir.join("runtime.json"),
-            br#"{"orders":{},"pending":{"T":{"signature":"5ig","last_valid_block_height":9}}}"#,
-        )
-        .unwrap();
-        let s = Store::open(&dir).unwrap();
-        assert_eq!(
-            s.pending(),
-            BTreeMap::from([("T".to_string(), pending("5ig"))])
-        );
-        assert_eq!(
-            std::fs::read_to_string(dir.join("runtime.json")).unwrap(),
-            r#"{"orders":{}}"#
-        );
-        drop(s);
-        std::fs::write(dir.join("runtime.json"), b"junk").unwrap();
-        assert_eq!(
-            Store::open(&dir).unwrap().pending(),
-            BTreeMap::from([("T".to_string(), pending("5ig"))])
-        );
-    }
-
-    #[test]
-    fn a_corrupt_older_orders_file_without_a_pending_file_counts_as_unreadable() {
-        let dir = test_dir("legacy-corrupt");
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("runtime.json"), b"{\"pending\": {").unwrap();
-        assert!(Store::open(&dir).unwrap().pending_unreadable());
-        let fresh = test_dir("fresh");
-        assert!(Store::open(&fresh).unwrap().pending_unreadable());
-        assert!(!Store::open(&fresh).unwrap().pending_unreadable());
-    }
-
-    fn step(n: u64) -> Event {
-        Event::Step {
-            order_id: "ord-1".into(),
-            kind: "trailing".into(),
-            step: "ratcheted".into(),
-            slot: n,
-            detail: format!("step {n}"),
-        }
-    }
-
-    #[cfg(unix)]
-    fn inode(path: &Path) -> u64 {
-        use std::os::unix::fs::MetadataExt as _;
-        std::fs::metadata(path).unwrap().ino()
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn events_are_appended_in_place_and_compacted_to_the_last_200() {
-        let dir = test_dir("events-append");
-        let s = Store::open(&dir).unwrap();
-        let path = dir.join("events").join("T.jsonl");
-        s.append_event("T", 1, &step(0));
-        let first = inode(&path);
-        for n in 1..(EVENTS_COMPACT_AT as u64 - 1) {
-            s.append_event("T", n + 1, &step(n));
-        }
-        assert_eq!(inode(&path), first, "appends must not rewrite the file");
-        let text = std::fs::read_to_string(&path).unwrap();
-        assert_eq!(text.lines().count(), EVENTS_COMPACT_AT - 1);
-        assert_eq!(
-            text.lines().next().unwrap(),
-            r#"{"at_ms":1,"event":{"type":"step","order_id":"ord-1","kind":"trailing","step":"ratcheted","slot":0,"detail":"step 0"}}"#
-        );
-        s.append_event("T", 1_000, &step(999));
-        assert_eq!(
-            std::fs::read_to_string(&path).unwrap().lines().count(),
-            EVENTS_KEPT
-        );
-        drop(s);
-        let events = Store::open(&dir).unwrap().events();
-        assert_eq!(events["T"].len(), EVENTS_KEPT);
-        assert_eq!(events["T"][0], (201, step(200)));
-        assert_eq!(events["T"][199], (1_000, step(999)));
-    }
-
-    #[test]
-    fn a_line_cut_short_by_a_crash_is_skipped_and_reported() {
-        let dir = test_dir("events-torn");
-        let s = Store::open(&dir).unwrap();
-        s.append_event("T", 1, &step(1));
-        s.append_event("T", 2, &step(2));
-        drop(s);
-        let path = dir.join("events").join("T.jsonl");
-        let mut f = std::fs::OpenOptions::new()
-            .append(true)
-            .open(&path)
-            .unwrap();
-        f.write_all(br#"{"at_ms":3,"event":{"type":"st"#).unwrap();
-        drop(f);
-        let s = Store::open(&dir).unwrap();
-        assert_eq!(s.events()["T"], vec![(1, step(1)), (2, step(2))]);
-        assert_eq!(s.problems().len(), 1, "{:?}", s.problems());
-        assert!(s.problems()[0].ends_with("skipped 1 unreadable line(s)"));
-    }
-
-    #[test]
-    fn events_saved_whole_by_an_older_version_are_converted() {
-        let dir = test_dir("events-legacy");
-        std::fs::create_dir_all(dir.join("events")).unwrap();
-        write_json(&dir.join("events").join("T.json"), &vec![(1u64, step(1))]).unwrap();
-        let s = Store::open(&dir).unwrap();
-        assert_eq!(s.events()["T"], vec![(1, step(1))]);
-        assert!(!dir.join("events").join("T.json").exists());
-        s.append_event("T", 2, &step(2));
-        assert_eq!(s.events()["T"], vec![(1, step(1)), (2, step(2))]);
-    }
-
-    #[test]
-    fn every_write_syncs_the_file_then_the_directory_and_appends_sync_the_file() {
-        let dir = test_dir("syncs");
-        std::fs::create_dir_all(&dir).unwrap();
-        let take = || SYNCS.with(|s| std::mem::take(&mut *s.borrow_mut()));
-        take();
-        write_json(&dir.join("a.json"), &1).unwrap();
-        assert_eq!(take(), ["file", "dir"]);
-        append_line(&dir.join("e.jsonl"), b"1\n").unwrap();
-        assert_eq!(take(), ["file", "dir"]);
-        append_line(&dir.join("e.jsonl"), b"2\n").unwrap();
-        assert_eq!(take(), ["file"]);
-    }
-
-    #[test]
-    fn a_settled_send_never_removes_a_newer_one() {
-        let s = Store::open(test_dir("newer")).unwrap();
-        let pending = |sig: &str| PendingSend {
-            signature: sig.into(),
-            last_valid_block_height: 9,
-        };
-        s.put_pending("T", pending("new")).unwrap();
-        s.remove_pending_if("T", "old");
-        assert_eq!(s.runtime().pending["T"], pending("new"));
-        s.remove_pending_if("T", "new");
-        assert_eq!(s.runtime().pending, BTreeMap::new());
-    }
-
-    #[test]
-    fn a_pending_send_that_cant_be_saved_is_an_error_and_not_kept() {
-        let dir = test_dir("unwritable");
-        let s = Store::open(&dir).unwrap();
-        std::fs::create_dir_all(dir.join("pending.tmp")).unwrap();
-        let r = s.put_pending(
-            "T",
-            PendingSend {
-                signature: "5ig".into(),
-                last_valid_block_height: 9,
-            },
-        );
-        assert!(r.is_err());
-        assert_eq!(s.runtime().pending, BTreeMap::new());
-    }
-}
+#[path = "persist_tests.rs"]
+mod tests;

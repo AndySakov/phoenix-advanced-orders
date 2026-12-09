@@ -1,0 +1,8 @@
+# Litestream replicates Ratchet's database to an S3-compatible bucket (Cloudflare R2).
+# LITESTREAM_REPLICA_URL, e.g. s3://<bucket>.<account-id>.r2.cloudflarestorage.com/ratchet
+dbs:
+  - path: /app/keys/state/ratchet.db
+    replicas:
+      - url: ${LITESTREAM_REPLICA_URL}
+        access-key-id: ${LITESTREAM_ACCESS_KEY_ID}
+        secret-access-key: ${LITESTREAM_SECRET_ACCESS_KEY}

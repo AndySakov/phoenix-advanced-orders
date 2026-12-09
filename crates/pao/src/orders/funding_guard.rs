@@ -122,6 +122,22 @@ impl FundingGuard {
         })
     }
 
+    /// When the cost went over the threshold, while the clock runs (Unix ms).
+    pub fn above_since_ms(&self) -> Option<u64> {
+        self.above_since_ms
+    }
+
+    /// Closes sent so far.
+    pub fn attempts(&self) -> u32 {
+        self.attempts
+    }
+
+    /// Takes back the clock and the closes an earlier run counted.
+    pub fn recall(&mut self, above_since_ms: Option<u64>, attempts: u32) {
+        self.above_since_ms = above_since_ms;
+        self.attempts = attempts;
+    }
+
     pub fn phase(&self) -> Phase {
         self.phase
     }

@@ -62,6 +62,14 @@ pub(crate) trait Machine {
     /// include its fill.
     fn on_sim(&mut self, ctx: &Ctx<'_>, tx: &Tx, sim: &SimResult) -> Vec<Intent>;
     fn state(&self) -> (OrderState, String);
+    /// What this order learned while running that a fresh build from its params and a chain
+    /// read can't know, saved so a restart takes it back with [`Machine::recall`]. `None`:
+    /// nothing.
+    fn memory(&self) -> Option<serde_json::Value> {
+        None
+    }
+    /// Takes back what [`Machine::memory`] saved, before the first mark after a restart.
+    fn recall(&mut self, _memory: &serde_json::Value) {}
     /// A live placement this order sent for `symbol` landed; `stop` is the stop it placed as
     /// read from chain after (index, trigger), `None` if the read doesn't show it. An order
     /// that replaces its stop replaces this one next.
@@ -132,6 +140,7 @@ pub(crate) fn build(
                 backstop_tries,
                 tries: 0,
                 stop: None,
+                recalled_high: None,
                 backstop: None,
                 state: OrderState::Armed,
                 detail,
@@ -273,9 +282,20 @@ struct TrailingOrder {
     backstop_tries: Option<u32>,
     tries: u32,
     stop: Option<TrailingStop>,
+    /// The best mark an earlier run saw: the trail arms from it, never from a worse mark.
+    recalled_high: Option<u64>,
     backstop: Option<Backstop>,
     state: OrderState,
     detail: String,
+}
+
+/// What a trailing stop keeps across a restart.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct TrailingMemory {
+    /// The best mark seen, in ticks: the high for a long, the low for a short.
+    high: Option<u64>,
+    /// Backstop closes made.
+    tries: u32,
 }
 
 impl TrailingOrder {
@@ -307,11 +327,16 @@ impl Machine for TrailingOrder {
             let steps = match self.stop.as_mut() {
                 Some(s) => s.on_mark(tick.slot, mark),
                 None => {
+                    let from = match (self.recalled_high.take(), self.side) {
+                        (Some(h), PositionSide::Long) => mark.max(h),
+                        (Some(h), PositionSide::Short) => mark.min(h),
+                        (None, _) => mark,
+                    };
                     let armed = match self.live {
                         Some((_, live)) => {
-                            TrailingStop::arm_over(self.config, tick.slot, mark, live)
+                            TrailingStop::arm_over(self.config, tick.slot, from, live)
                         }
-                        None => TrailingStop::arm(self.config, tick.slot, mark),
+                        None => TrailingStop::arm(self.config, tick.slot, from),
                     };
                     match armed {
                         Ok((s, first)) => {
@@ -455,6 +480,29 @@ impl Machine for TrailingOrder {
 
     fn state(&self) -> (OrderState, String) {
         (self.state, self.detail.clone())
+    }
+
+    fn memory(&self) -> Option<serde_json::Value> {
+        let high = self
+            .stop
+            .as_ref()
+            .map(TrailingStop::high)
+            .or(self.recalled_high);
+        if high.is_none() && self.tries == 0 {
+            return None;
+        }
+        serde_json::to_value(TrailingMemory {
+            high,
+            tries: self.tries,
+        })
+        .ok()
+    }
+
+    fn recall(&mut self, memory: &serde_json::Value) {
+        if let Ok(m) = serde_json::from_value::<TrailingMemory>(memory.clone()) {
+            self.recalled_high = m.high;
+            self.tries = m.tries;
+        }
     }
 
     fn on_stop_landed(&mut self, symbol: &str, stop: Option<(u8, u64)>) {

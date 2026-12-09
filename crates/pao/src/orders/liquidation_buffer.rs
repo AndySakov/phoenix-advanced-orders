@@ -124,6 +124,11 @@ impl LiquidationBuffer {
         self.trims
     }
 
+    /// Takes back the trims an earlier run made, so their client order ids aren't reused.
+    pub fn recall(&mut self, trims: u32) {
+        self.trims = trims;
+    }
+
     /// The last margin ratio read, in basis points.
     pub fn margin_ratio_bps(&self) -> Option<i64> {
         self.last_ratio_bps

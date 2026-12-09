@@ -28,6 +28,20 @@ enum Native {
     Off,
 }
 
+/// What a scale-out keeps across a restart.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ScaleOutMemory {
+    /// The position's size when the order was armed: the levels' chunks come from it.
+    basis_lots: u64,
+    /// Which levels fired, nearest-first.
+    fired: Vec<bool>,
+    /// The levels with native legs on chain (or in a placement that was out).
+    legs: Option<Vec<usize>>,
+    /// The legs couldn't be placed: every level is taken with IOCs.
+    off: bool,
+    attempts: u32,
+}
+
 pub(crate) struct ScaleOutMachine {
     id: String,
     symbol: String,
@@ -351,5 +365,50 @@ impl Machine for ScaleOutMachine {
 
     fn state(&self) -> (OrderState, String) {
         (self.state, self.detail.clone())
+    }
+
+    fn memory(&self) -> Option<serde_json::Value> {
+        let order = self.engine.order(&self.id)?;
+        let (legs, off) = match &self.native {
+            Native::Unplaced => (None, false),
+            Native::Placing(k) | Native::Placed(k) => (Some(k.clone()), false),
+            Native::Off => (None, true),
+        };
+        serde_json::to_value(ScaleOutMemory {
+            basis_lots: order.basis_lots,
+            fired: self.engine.fired(&self.id),
+            legs,
+            off,
+            attempts: self.attempts,
+        })
+        .ok()
+    }
+
+    fn recall(&mut self, memory: &serde_json::Value) {
+        let Ok(m) = serde_json::from_value::<ScaleOutMemory>(memory.clone()) else {
+            return;
+        };
+        let Some(mut order) = self.engine.order(&self.id).cloned() else {
+            return;
+        };
+        order.basis_lots = m.basis_lots;
+        let mut engine = ScaleOut::default();
+        if engine.arm(order).is_err() {
+            return;
+        }
+        engine.recall_fired(&self.id, &m.fired);
+        self.engine = engine;
+        self.native = match (m.legs, m.off) {
+            (Some(k), _) => Native::Placed(k),
+            (None, true) => Native::Off,
+            (None, false) => Native::Unplaced,
+        };
+        self.attempts = m.attempts;
+        let left = m.fired.iter().filter(|f| !**f).count();
+        self.detail = format!(
+            "resumed with {left} of {} level(s) left, sized from the {} lots it was armed on",
+            m.fired.len(),
+            m.basis_lots
+        );
     }
 }
