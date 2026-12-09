@@ -69,7 +69,12 @@ struct SavedEventLine {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedAlert {
     pub trader: String,
-    pub token: String,
+    /// The registration token's SHA-256, hex. The token itself is never stored.
+    #[serde(default)]
+    pub token_sha256: String,
+    /// The token itself, as files written before tokens were hashed carry it.
+    #[serde(default, skip_serializing)]
+    pub token: Option<String>,
     pub webhook_url: Option<String>,
     pub telegram_chat_id: Option<String>,
     /// The wallet that proved it owns `trader` when it registered. `None`: saved before
@@ -119,6 +124,10 @@ impl Store {
         if had_runtime && runtime.is_none() && !had_pending {
             store.pending_unreadable = true;
         }
+        // Neither file: a new or replaced volume. An earlier machine's sends are unknown.
+        if !had_pending && !had_runtime {
+            store.pending_unreadable = true;
+        }
         let runtime = runtime.unwrap_or_default();
         let mut pending = pending.unwrap_or_default();
         let legacy = !runtime.pending.is_empty();
@@ -130,6 +139,8 @@ impl Store {
         if legacy {
             store.save_pending_now()?;
             store.change_orders(|_| {});
+        } else if !had_pending {
+            store.save_pending_now()?;
         }
         Ok(store)
     }
@@ -138,8 +149,8 @@ impl Store {
         &self.dir
     }
 
-    /// Whether `pending.json` existed and couldn't be read at startup: a send that may still
-    /// land could have been lost.
+    /// Whether sends that may still land are unknown: `pending.json` couldn't be read at
+    /// startup, or there was no state at all (a new or replaced volume).
     pub fn pending_unreadable(&self) -> bool {
         self.pending_unreadable
     }
@@ -147,6 +158,11 @@ impl Store {
     /// Files that didn't parse, and writes that failed, since the server started.
     pub fn problems(&self) -> Vec<String> {
         self.problems.lock().expect("lock").clone()
+    }
+
+    /// Reports `problem` in [`Store::problems`] and the log.
+    pub fn note(&self, problem: String) {
+        self.report(problem);
     }
 
     fn report(&self, problem: String) {
@@ -671,7 +687,9 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("runtime.json"), b"{\"pending\": {").unwrap();
         assert!(Store::open(&dir).unwrap().pending_unreadable());
-        assert!(!Store::open(test_dir("fresh")).unwrap().pending_unreadable());
+        let fresh = test_dir("fresh");
+        assert!(Store::open(&fresh).unwrap().pending_unreadable());
+        assert!(!Store::open(&fresh).unwrap().pending_unreadable());
     }
 
     fn step(n: u64) -> Event {

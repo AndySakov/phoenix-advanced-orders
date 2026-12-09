@@ -580,12 +580,25 @@ impl Gate {
     /// an earlier run recorded until the chain settles it. If the record couldn't be read,
     /// sends nothing for [`BLIND_MS`] from `now_ms`.
     pub fn with_store(mut self, store: Arc<crate::persist::Store>, now_ms: u64) -> Self {
-        for (trader, p) in store.pending() {
-            if let Ok(trader) = trader.parse() {
-                self.hold(trader, p.signature, p.last_valid_block_height);
+        let mut unknown = false;
+        for (t, p) in store.pending() {
+            match (
+                t.parse(),
+                p.signature.parse::<solana_transaction::Signature>(),
+            ) {
+                (Ok(trader), Ok(_)) => self.hold(trader, p.signature, p.last_valid_block_height),
+                _ => {
+                    store.note(format!(
+                        "the pending send {} of {t} can't be checked on chain: nothing is sent \
+                         for 3 minutes, until it has expired",
+                        p.signature
+                    ));
+                    store.remove_pending(&t);
+                    unknown = true;
+                }
             }
         }
-        if store.pending_unreadable() {
+        if unknown || store.pending_unreadable() {
             self.blind_until_ms = now_ms + BLIND_MS;
         }
         self.store = Some(store);
@@ -609,7 +622,7 @@ impl Gate {
         check_limits(&self.config, check)?;
         if now_ms < self.blind_until_ms {
             return Err(format!(
-                "the record of live sends that may still land couldn't be read at startup; \
+                "the record of live sends that may still land was missing or unreadable at startup; \
                  nothing is sent for {} more seconds, until any such send has expired",
                 (self.blind_until_ms - now_ms).div_ceil(1_000)
             ));
