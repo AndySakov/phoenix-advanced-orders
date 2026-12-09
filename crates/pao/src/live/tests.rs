@@ -1239,15 +1239,18 @@ async fn the_mark_a_stop_is_signed_against_is_read_on_chain_at_signing() {
         read_at: 1_010,
     })
     .await;
-    let e = format!("{:#}", landed.unwrap_err());
+    let e = landed.unwrap_err();
     assert!(
-        e.contains(
-            "refused to sign the final transaction: a long's stop must sit at least 0.10% below \
-             the mark: its trigger is 6000 ticks, the mark 6006 (0.09% below)"
+        format!("{e:#}").contains(
+            "held back by the mark on chain: refused to sign the final transaction: a long's \
+             stop must sit at least 0.10% below the mark: its trigger is 6000 ticks, the mark \
+             6006 (0.09% below)"
         ),
-        "{e}"
+        "{e:#}"
     );
     assert!(signed.is_empty());
+    // The mark moves: the order tries again rather than stop.
+    assert!(outcome(Err(e)).retry);
     // The mark at signing hasn't moved for 60 slots: refused, whatever it says.
     let (signed, landed) = sign_a_stop_after_the_mark_moved(ChainMark {
         ticks: 6_100,
@@ -1255,13 +1258,17 @@ async fn the_mark_a_stop_is_signed_against_is_read_on_chain_at_signing() {
         read_at: 1_010,
     })
     .await;
-    let e = format!("{:#}", landed.unwrap_err());
-    assert!(e.contains("the mark on chain is 60 slots old"), "{e}");
+    let e = landed.unwrap_err();
+    assert!(
+        format!("{e:#}").contains("the mark on chain is 60 slots old"),
+        "{e:#}"
+    );
     assert!(signed.is_empty());
+    assert!(outcome(Err(e)).retry);
 }
 
 #[tokio::test]
-async fn a_stop_is_not_armed_against_a_mark_the_simulation_did_not_read() {
+async fn a_stop_is_not_armed_against_a_mark_the_simulation_did_not_read_and_waits_for_one() {
     let tx = Tx::PlaceStop {
         symbol: "SOL".into(),
         side: PositionSide::Long,
@@ -1290,9 +1297,44 @@ async fn a_stop_is_not_armed_against_a_mark_the_simulation_did_not_read() {
     .expect("refused");
     assert_eq!(
         refused.refused.as_deref(),
-        Some("no mark price on chain to check the order's triggers against")
+        Some(
+            "held back by the mark on chain: no mark price on chain to check the order's \
+             triggers against"
+        )
     );
-    assert!(!refused.retry);
+    assert!(refused.retry);
+}
+
+/// A trigger too near the mark waits for the mark to move; a broken limit is final, even
+/// with the trigger near the mark too.
+#[test]
+fn a_trigger_near_the_mark_waits_and_a_broken_limit_does_not() {
+    let near = Check {
+        mark: Some(ChainMark {
+            ticks: 6_005,
+            set_at: 1_000,
+            read_at: 1_000,
+        }),
+        ..stop_check(stop_order(482), Vec::new())
+    };
+    assert_eq!(
+        check(&config(), &near),
+        Err(Refusal::Mark(
+            "a long's stop must sit at least 0.10% below the mark: its trigger is 6000 ticks, \
+             the mark 6005 (0.08% below)"
+                .into()
+        ))
+    );
+    let over = Check {
+        notional_bound_usdc: 16.0,
+        ..near
+    };
+    assert_eq!(
+        check(&config(), &over),
+        Err(Refusal::Final(
+            "notional cap: could fill 16.00 USDC, the cap is 15.00".into()
+        ))
+    );
 }
 
 mod restart {

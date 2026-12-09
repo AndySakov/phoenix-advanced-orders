@@ -11,7 +11,7 @@ Until `pao app` serves the UI: `python3 -m http.server 8411 --bind 127.0.0.1 -d 
 - Wordmark top left reads "Ratchet, Advanced orders for Phoenix"; the tab has a red staircase favicon.
 - Open `/?mock=1&api=https://example.com`: the footer says the `?api` was ignored. (failure case)
 - Replay card: while the server lists `demo_engine` as a stub, it says the replay streams marks only.
-- Ticket: Trail 6000 is refused ("1 to 5,000 bps", the server's range).
+- Ticket: Trail 6000 and Trail 9 are refused ("10 to 5,000 bps", the server's range).
 - Builder fees: "What would a close pay?" with 10000 USDC of SOL shows Phoenix's taker fee and the builder's 5 bps of the rest. Before the fees route lands it says "the server returned no estimate". (failure case)
 - Positions with no Phoenix mark show "no mark", not 0.
 - Replay: once the runtime drives it, a boxed "About this replay" line under the header says how the tape was rebased onto today's marks. Simulated closes that fail show the full error, wrapped, in Simulated transactions. Since our builder was onboarded (2026-12-08), closes through it fill.

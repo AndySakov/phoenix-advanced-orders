@@ -1079,9 +1079,13 @@ pub async fn simulate_live(
         )),
         _ => Some(Vec::new()),
     };
-    let mark = mark
-        .transpose()
-        .map_err(|e| e.context(format!("couldn't read the {symbol} mark on chain")))?;
+    let mark = mark.transpose().map_err(|e| {
+        let e = e.context(format!("couldn't read the {symbol} mark on chain"));
+        match crate::rpc::transient(&e) {
+            true => e,
+            false => crate::live::MarkWait(format!("{e:#}")).into(),
+        }
+    })?;
     let fill = fill_from_events(&sim.events, trader, builder_account);
     let fill_usdc = metadata
         .get_market_calculator(symbol)
@@ -1728,8 +1732,9 @@ mod tests {
     }
 
     /// A stop is simulated for live mode only with the mark read on chain. A read the RPC
-    /// couldn't serve is the network's (`rpc::transient`), so the order tries again, whether it
-    /// failed before arming or right before signing. A close doesn't read the mark.
+    /// couldn't serve is the network's (`rpc::transient`); one it served that has no mark is
+    /// the mark's (`live::waits_on_mark`). Either way the order tries again, whether it failed
+    /// before arming or right before signing. A close doesn't read the mark.
     #[tokio::test]
     async fn a_stop_needs_the_mark_on_chain_and_a_close_does_not() {
         let trader: Pubkey = "27M9AcPRL32UngegXPuCDvW72m3dx43xRK42X4S9BpUh"
@@ -1772,8 +1777,11 @@ mod tests {
         .unwrap_err();
         assert_eq!(
             format!("{e:#}"),
-            "couldn't read the SOL mark on chain: no perp asset map"
+            "held back by the mark on chain: couldn't read the SOL mark on chain: no perp asset map"
         );
+        // Not the network's, but the order still waits for a mark it can read.
+        assert!(!crate::rpc::transient(&e));
+        assert!(crate::live::outcome(Err(e)).retry);
         chain.lock().unwrap().marks_down = true;
         let e = simulate_live(
             &rpc,

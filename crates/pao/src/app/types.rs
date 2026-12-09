@@ -102,15 +102,21 @@ pub use crate::runtime::{
     CrossAction, Direction, Event, Fill, NewOrder, OrderSpec, OrderState, OrderView,
 };
 
+/// The trails an order may arm with: from 0.1% (no live stop may sit nearer the mark) to 50%.
+const TRAIL_RANGE: &str =
+    "trail_bps must be 10..=5000: a live stop must sit at least 0.1% from the mark";
+
 /// Refuses parameters no order of this kind can run with.
 pub fn validate(spec: &OrderSpec) -> Result<(), String> {
     let pct = |p: f64| (p > 0.0 && p <= 100.0).then_some(());
     let positive = |x: f64| (x.is_finite() && x > 0.0).then_some(());
-    let bps = |b: u32| (1..=5_000).contains(&b).then_some(());
+    let trail = |b: u32| {
+        (u64::from(b) >= crate::live::MIN_TRIGGER_DISTANCE_BPS && b <= 5_000)
+            .then_some(())
+            .ok_or(TRAIL_RANGE)
+    };
     match spec {
-        OrderSpec::Trailing { trail_bps, .. } => {
-            bps(*trail_bps).ok_or("trail_bps must be 1..=5000")?
-        }
+        OrderSpec::Trailing { trail_bps, .. } => trail(*trail_bps)?,
         OrderSpec::Cross {
             ref_symbol,
             level,
@@ -134,7 +140,7 @@ pub fn validate(spec: &OrderSpec) -> Result<(), String> {
             trail_bps,
             take_profit_price,
         } => {
-            bps(*trail_bps).ok_or("trail_bps must be 1..=5000")?;
+            trail(*trail_bps)?;
             positive(*take_profit_price).ok_or("take_profit_price must be a positive price")?
         }
         OrderSpec::TimeExit { close_pct, .. } => {
@@ -168,7 +174,7 @@ pub fn validate(spec: &OrderSpec) -> Result<(), String> {
             pct(*close_pct).ok_or("close_pct must be in (0, 100]")?
         }
         OrderSpec::AutoProtect { trail_bps, symbols } => {
-            bps(*trail_bps).ok_or("trail_bps must be 1..=5000")?;
+            trail(*trail_bps)?;
             if symbols.as_ref().is_some_and(Vec::is_empty) {
                 return Err("symbols, if given, must name at least one market".into());
             }

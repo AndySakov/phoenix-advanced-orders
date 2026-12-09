@@ -77,8 +77,8 @@ pub(crate) trait Machine {
     /// read from chain after (index, trigger), `None` if the read doesn't show it. An order
     /// that replaces its stop replaces this one next.
     fn on_stop_landed(&mut self, _symbol: &str, _stop: Option<(u8, u64)>) {}
-    /// `tx` wasn't sent because the network failed (`why`). Returns whether this order tries
-    /// again by itself; if not, it stops.
+    /// `tx` wasn't sent because the network failed, or the mark on chain held it back (`why`).
+    /// Returns whether this order tries again by itself; if not, it stops.
     fn on_unsent(&mut self, _tx: &Tx, _why: &str) -> bool {
         false
     }
@@ -613,7 +613,10 @@ impl Machine for TrailingOrder {
             return false;
         }
         s.unsent(self.on_chain);
-        self.detail = format!("the stop wasn't moved, the network failed: {why}. Trying again");
+        self.detail = format!(
+            "the stop wasn't moved, {}. Trying again",
+            super::world::unsent(why)
+        );
         true
     }
 
