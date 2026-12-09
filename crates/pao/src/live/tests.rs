@@ -985,3 +985,101 @@ fn the_legs_firing_the_same_way_add_up_to_the_position_at_most() {
         Err("reduce-only: a resting conditional order would grow the position".into())
     );
 }
+
+mod restart {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::persist::{Store, test_dir};
+
+    fn build(h: Hash) -> solana_transaction::versioned::VersionedTransaction {
+        live_transaction(&[], wallet(), h)
+    }
+
+    /// The server dies after landing recorded and sent a transaction, before any status came
+    /// back. The next run's gate, built from the same store, sends nothing for the trader
+    /// until the chain settles that signature, then clears its record.
+    #[tokio::test]
+    async fn a_send_cut_off_by_a_restart_holds_the_trader_in_the_next_run_until_it_settles() {
+        let dir = test_dir("gate-restart");
+        let wire = FakeWire::ok(382);
+        {
+            let mut gate = Gate::new(config()).with_store(Arc::new(Store::open(&dir).unwrap()), 0);
+            let ticket = gate.reserve(&wire, &close_check(), 0).await.unwrap();
+            ticket.record("cut-off", 300).unwrap();
+        }
+        let store = Arc::new(Store::open(&dir).unwrap());
+        let mut gate = Gate::new(config()).with_store(store.clone(), 0);
+        let e = gate
+            .send(&wire, &close_check(), &build, 1)
+            .await
+            .err()
+            .unwrap();
+        assert!(e.contains("an earlier send cut-off may still land"), "{e}");
+        assert_eq!(wire.landed.borrow().len(), 0);
+        assert_eq!(*wire.asked.borrow(), [("cut-off".to_string(), 300)]);
+
+        *wire.settled.borrow_mut() = true;
+        assert!(gate.release(&wire, temi()).await);
+        assert_eq!(store.pending(), BTreeMap::new());
+        assert_eq!(Store::open(&dir).unwrap().pending(), BTreeMap::new());
+        assert!(gate.send(&wire, &close_check(), &build, 2).await.is_ok());
+        assert_eq!(wire.landed.borrow().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn settling_a_send_clears_its_record_unless_it_may_still_land() {
+        let store = Arc::new(Store::open(test_dir("gate-settle")).unwrap());
+        let wire = FakeWire::ok(382);
+        let mut gate = Gate::new(config()).with_store(store.clone(), 0);
+
+        let ticket = gate.reserve(&wire, &close_check(), 0).await.unwrap();
+        ticket.record("unknown", 300).unwrap();
+        let unknown: anyhow::Result<Landed> = Err(LandError::Unknown {
+            signature: "unknown".into(),
+            last_valid_block_height: 300,
+        }
+        .into());
+        gate.settle(temi(), &unknown);
+        assert_eq!(store.pending()[&temi().to_string()].signature, "unknown");
+
+        *wire.settled.borrow_mut() = true;
+        let ticket = gate.reserve(&wire, &close_check(), 1).await.unwrap();
+        ticket.record("landed", 400).unwrap();
+        gate.settle(
+            temi(),
+            &Ok(Landed {
+                signature: "landed".into(),
+                slot: 1,
+                status: Status::Confirmed,
+            }),
+        );
+        assert_eq!(store.pending(), BTreeMap::new());
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_record_sends_nothing_until_any_send_it_held_has_expired() {
+        let dir = test_dir("gate-blind");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("pending.json"), b"{\"T\": {\"signature\": ").unwrap();
+        let store = Arc::new(Store::open(&dir).unwrap());
+        assert!(store.pending_unreadable());
+        let wire = FakeWire::ok(382);
+        let mut gate = Gate::new(config()).with_store(store, 1_000);
+        let e = gate
+            .send(&wire, &close_check(), &build, 1_000 + BLIND_MS - 1)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(
+            e,
+            "the record of live sends that may still land couldn't be read at startup; nothing is sent for 1 more seconds, until any such send has expired"
+        );
+        assert_eq!(wire.landed.borrow().len(), 0);
+        assert!(
+            gate.send(&wire, &close_check(), &build, 1_000 + BLIND_MS)
+                .await
+                .is_ok()
+        );
+    }
+}

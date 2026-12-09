@@ -481,11 +481,8 @@ pub trait Shadow {
     fn landings(&self) -> Option<mpsc::UnboundedReceiver<Landing>> {
         None
     }
-    /// Sends nothing for `trader` until `pending`, a live send an earlier run left without a
-    /// final status, settles.
-    async fn hold(&self, _trader: Pubkey, _pending: &crate::persist::PendingSend) {}
-    /// Whether `trader` has no send that may still land, settling a held one if the chain
-    /// says it has settled.
+    /// Whether `trader` has no send that may still land, settling a held one (an earlier
+    /// run's too: the live gate reads them from the store) if the chain says it has settled.
     async fn release(&self, _trader: Pubkey) -> bool {
         true
     }
