@@ -1979,6 +1979,7 @@ async fn a_refused_first_send_fails_the_arm_and_never_lists_the_order() {
         status: None,
         refused: Some("the shadow simulation failed: the fee payer has no SOL account".into()),
         error: None,
+        retry: false,
     });
     let app = live_app_on(rt);
     // Plays the tape once the runtime subscribes to the order's market.
@@ -2041,6 +2042,7 @@ async fn orders_still_placing_count_against_the_cap() {
         status: Some("sending".into()),
         refused: None,
         error: None,
+        retry: false,
     });
     let app = live_app_on(rt);
     let order = json!({ "trader": TRADER, "symbol": "SOL", "kind": "time_exit", "params": { "at_unix_ms": 1_765_000_000_000u64 } });

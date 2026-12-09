@@ -138,7 +138,12 @@ pub struct TrailingStop {
     last_ratchet_slot: u64,
     /// Whether the last mark was rate limited, so a run of limited marks reports once.
     limited: bool,
+    /// Ratchets in a row the network failed to send: each doubles the wait before the next.
+    failures: u32,
 }
+
+/// The most doublings of the ratchet interval after failed sends.
+const MAX_BACKOFF: u32 = 6;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConfigError {
@@ -165,6 +170,7 @@ impl TrailingStop {
             stop,
             last_ratchet_slot: slot,
             limited: false,
+            failures: 0,
         };
         Ok((trailing, Step::Armed { slot, mark, stop }))
     }
@@ -195,6 +201,23 @@ impl TrailingStop {
                 stop: live,
             },
         ))
+    }
+
+    /// The last stop wasn't sent because the network failed: the stop on chain is still
+    /// `on_chain` (`None`: none), so the next allowed mark places the trail's stop again,
+    /// after a wait that doubles with each failure in a row.
+    pub fn unsent(&mut self, on_chain: Option<u64>) {
+        self.stop = on_chain.unwrap_or(match self.config.side {
+            PositionSide::Long => 0,
+            PositionSide::Short => u64::MAX,
+        });
+        self.failures = (self.failures + 1).min(MAX_BACKOFF);
+        self.limited = false;
+    }
+
+    /// The last stop was placed: the ratchet interval is back to the configured one.
+    pub fn placed(&mut self) {
+        self.failures = 0;
     }
 
     pub fn phase(&self) -> Phase {
@@ -244,7 +267,11 @@ impl TrailingStop {
             self.limited = false;
             return steps;
         }
-        if slot.saturating_sub(self.last_ratchet_slot) < self.config.min_interval_slots {
+        let interval = match self.failures {
+            0 => self.config.min_interval_slots,
+            n => self.config.min_interval_slots.max(1) << n,
+        };
+        if slot.saturating_sub(self.last_ratchet_slot) < interval {
             if !self.limited {
                 steps.push(Step::RateLimited { slot, wanted });
             }

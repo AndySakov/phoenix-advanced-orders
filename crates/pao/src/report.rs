@@ -58,6 +58,12 @@ pub fn live_legs(
 
 const PHOENIX: &str = "EtrnLzgbS7nMMy5fbD42kXiUzGg8XQzJ972Xtk1cjWih";
 
+/// Whether `sim` failed on the network's side and may pass when tried again: a blockhash the
+/// node doesn't know yet. Every other error comes from a program or the transaction.
+pub fn sim_retry(sim: &Simulation) -> bool {
+    sim.err.as_ref().and_then(|e| e.as_str()) == Some("BlockhashNotFound")
+}
+
 /// Why a failed simulation failed, in words that blame Phoenix only when its program's log
 /// shows the failure; a transaction-level error (the fee payer, the blockhash) is Ratchet's
 /// side of the transaction.

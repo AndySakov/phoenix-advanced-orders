@@ -267,6 +267,7 @@ impl FakeWire {
         Self {
             sim: LiveSim {
                 error: None,
+                retry: false,
                 units: Some(60_000),
                 position_after: Some(position_after),
                 fill_usdc: 9.9,
@@ -483,6 +484,7 @@ async fn execute_simulates_checks_and_lands_once_recording_the_signature() {
             status: Some("confirmed".into()),
             refused: None,
             error: None,
+            retry: false,
         }
     );
     assert!(out.landed());
