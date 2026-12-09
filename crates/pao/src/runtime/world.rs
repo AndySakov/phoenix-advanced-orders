@@ -536,6 +536,7 @@ impl<S: Shadow> World<S> {
             state,
             detail,
             created_ms: now_ms,
+            simulate: order.simulate,
         };
         self.out.send(
             Some(&trader),
@@ -745,8 +746,9 @@ impl<S: Shadow> World<S> {
                         continue;
                     }
                     let info = self.traders[&trader].clone();
-                    // Only the live world sends; a demo session simulates, whoever its trader.
-                    let sim = if self.out.session.is_none() {
+                    // Only the live world sends, and never for a simulated order; a demo
+                    // session simulates, whoever its trader.
+                    let sim = if self.out.session.is_none() && !self.orders[i].view.simulate {
                         self.shadow.execute(&info, &tx).await
                     } else {
                         self.shadow.simulate(&info, &tx).await
@@ -999,10 +1001,8 @@ impl<S: Shadow> World<S> {
             let Some(landed) = self.shadow.resolved(trader, &signature).await else {
                 continue;
             };
-            let (order_id, tx, slot, signature) = self
-                .maybe_landed
-                .remove(&trader)
-                .expect("listed above");
+            let (order_id, tx, slot, signature) =
+                self.maybe_landed.remove(&trader).expect("listed above");
             let sim = if landed {
                 SimResult {
                     ok: true,
@@ -1151,7 +1151,14 @@ impl<S: Shadow> World<S> {
                 .stop_after
                 .zip(calc)
                 .map(|(t, c)| c.ticks_to_price(Ticks::new(t))),
-            live: sim.live.as_ref().map(Into::into).unwrap_or_default(),
+            live: sim
+                .live
+                .as_ref()
+                .map(Into::into)
+                .unwrap_or(super::LiveView {
+                    simulated: true,
+                    ..Default::default()
+                }),
         }
     }
 }
@@ -1267,6 +1274,7 @@ pub(crate) const DEMO_BTC_LEVEL: f64 = 46_100.0;
 pub(crate) fn demo_orders(trader: &str, btc_level: f64) -> Vec<NewOrder> {
     vec![
         NewOrder {
+            simulate: false,
             trader: trader.to_string(),
             symbol: "SOL".into(),
             spec: OrderSpec::Trailing {
@@ -1277,6 +1285,7 @@ pub(crate) fn demo_orders(trader: &str, btc_level: f64) -> Vec<NewOrder> {
             },
         },
         NewOrder {
+            simulate: false,
             trader: trader.to_string(),
             symbol: "SOL".into(),
             spec: OrderSpec::Cross {

@@ -765,6 +765,36 @@ async fn nothing_is_signed_or_sent_when_the_final_transaction_breaks_a_limit() {
     assert!(sent.is_empty());
 }
 
+#[test]
+fn live_all_makes_every_trader_live_and_the_kill_switch_still_wins() {
+    let stranger = Pubkey::new_from_array([42; 32]);
+    assert!(!config().is_live(&stranger));
+    let all = LiveConfig::from_vars_all(None, None, None, Some("1"))
+        .unwrap()
+        .unwrap();
+    assert!(all.all);
+    assert!(all.is_live(&stranger) && all.is_live(&temi()));
+    // Off unless set.
+    assert_eq!(
+        LiveConfig::from_vars_all(None, None, None, None).unwrap(),
+        None
+    );
+    assert_eq!(
+        LiveConfig::from_vars_all(None, Some(TEMI), None, Some("0"))
+            .unwrap()
+            .map(|c| c.is_live(&stranger)),
+        Some(false)
+    );
+    for kill in ["0", "false", "off"] {
+        assert_eq!(
+            LiveConfig::from_vars_all(Some(kill), Some(TEMI), None, Some("1")).unwrap(),
+            None,
+            "{kill}"
+        );
+    }
+    assert!(LiveConfig::from_vars_all(None, None, None, Some("yes")).is_err());
+}
+
 #[tokio::test]
 async fn a_send_an_earlier_run_left_pending_holds_the_trader_until_it_settles() {
     let wire = FakeWire::ok(382);
@@ -854,33 +884,51 @@ fn a_conditional_order_is_checked_in_the_bytes() {
     };
     let leg = stop_order(482).less.unwrap();
     assert_eq!(
-        refused(ConditionalOrder { asset_id: 1, ..stop_order(482) }),
+        refused(ConditionalOrder {
+            asset_id: 1,
+            ..stop_order(482)
+        }),
         "a conditional order for asset 1 in a SOL transaction (asset 0)"
     );
     assert_eq!(
         refused(ConditionalOrder {
-            less: Some(TriggerLeg { side: Side::Bid, execution: 6_120, ..leg }),
+            less: Some(TriggerLeg {
+                side: Side::Bid,
+                execution: 6_120,
+                ..leg
+            }),
             ..stop_order(482)
         }),
         "reduce-only: a conditional Bid order would grow the position"
     );
     assert_eq!(
         refused(ConditionalOrder {
-            less: Some(TriggerLeg { greater_than: true, ..leg }),
+            less: Some(TriggerLeg {
+                greater_than: true,
+                ..leg
+            }),
             ..stop_order(482)
         }),
         "a conditional order's trigger direction doesn't match its leg"
     );
     assert_eq!(
         refused(ConditionalOrder {
-            less: Some(TriggerLeg { execution: 6_100, ..leg }),
+            less: Some(TriggerLeg {
+                execution: 6_100,
+                ..leg
+            }),
             ..stop_order(482)
         }),
         "a conditional order executes at 6100 for a trigger at 6000: the limit is on the wrong side"
     );
     assert_eq!(
         refused(ConditionalOrder {
-            greater: Some(TriggerLeg { greater_than: true, trigger: 5_900, execution: 5_800, ..leg }),
+            greater: Some(TriggerLeg {
+                greater_than: true,
+                trigger: 5_900,
+                execution: 5_800,
+                ..leg
+            }),
             ..stop_order(482)
         }),
         "a conditional order's rising trigger 5900 is not above its falling one 6000"
@@ -890,12 +938,20 @@ fn a_conditional_order_is_checked_in_the_bytes() {
         "reduce-only: a conditional order for 483 lots, the position 482"
     );
     assert_eq!(
-        refused(ConditionalOrder { base_lots: None, percent: Some(100), ..stop_order(482) }),
+        refused(ConditionalOrder {
+            base_lots: None,
+            percent: Some(100),
+            ..stop_order(482)
+        }),
         "notional cap: a conditional order sized as a percent of the position could fill more \
          than the cap once the position grows"
     );
     assert_eq!(
-        refused(ConditionalOrder { greater: None, less: None, ..stop_order(482) }),
+        refused(ConditionalOrder {
+            greater: None,
+            less: None,
+            ..stop_order(482)
+        }),
         "a conditional order without a trigger"
     );
 }
@@ -913,10 +969,19 @@ fn the_legs_firing_the_same_way_add_up_to_the_position_at_most() {
         Err("the conditional orders firing on a fall add up to 682 lots, the position 482".into())
     );
     // A take-profit ladder fires the other way and has its own 100%.
-    let rising = RestingLeg { greater_than: true, ..falling(Some(482)) };
+    let rising = RestingLeg {
+        greater_than: true,
+        ..falling(Some(482))
+    };
     assert_eq!(check(vec![falling(Some(482)), rising]), Ok(()));
     assert_eq!(
-        check(vec![falling(Some(200)), RestingLeg { bid: true, ..falling(Some(1)) }]),
+        check(vec![
+            falling(Some(200)),
+            RestingLeg {
+                bid: true,
+                ..falling(Some(1))
+            }
+        ]),
         Err("reduce-only: a resting conditional order would grow the position".into())
     );
 }

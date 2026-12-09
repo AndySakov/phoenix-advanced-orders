@@ -932,7 +932,9 @@ mod http {
             );
         }
         assert!(matches!(
-            classify(&json!({"code": -32003, "message": "Transaction signature verification failure"})),
+            classify(
+                &json!({"code": -32003, "message": "Transaction signature verification failure"})
+            ),
             SendError::Rejected(_)
         ));
     }

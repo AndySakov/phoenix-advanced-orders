@@ -1199,7 +1199,9 @@ mod tests {
     #[tokio::test]
     async fn every_conditional_order_ratchet_builds_passes_the_byte_checks() {
         let shadow = recorded_shadow();
-        let trader: Pubkey = "27M9AcPRL32UngegXPuCDvW72m3dx43xRK42X4S9BpUh".parse().unwrap();
+        let trader: Pubkey = "27M9AcPRL32UngegXPuCDvW72m3dx43xRK42X4S9BpUh"
+            .parse()
+            .unwrap();
         let who = shadow
             .trader_info(trader, &recorded("trader-27M9Ac"), None)
             .unwrap();
@@ -1406,7 +1408,9 @@ mod tests {
     /// (the keeper filled part). The close is refused in the same moment it would be built.
     #[tokio::test]
     async fn a_live_close_sized_from_a_bigger_position_than_the_chain_has_is_refused() {
-        let trader: Pubkey = "27M9AcPRL32UngegXPuCDvW72m3dx43xRK42X4S9BpUh".parse().unwrap();
+        let trader: Pubkey = "27M9AcPRL32UngegXPuCDvW72m3dx43xRK42X4S9BpUh"
+            .parse()
+            .unwrap();
         let co = get_conditional_orders_address(&trader).unwrap().to_string();
         let chain: Chain = Arc::new(std::sync::Mutex::new(FakeChain {
             accounts: [(trader.to_string(), recorded("trader-27M9Ac"))].into(),
@@ -1464,9 +1468,20 @@ mod tests {
             .unwrap();
         let who = shadow.trader(trader).await.unwrap();
         assert!(!who.conditional_orders, "the leg must land at slot 1");
-        let (symbol, lots) = who.positions.iter().next().map(|(s, l)| (s.clone(), *l)).unwrap();
-        let side = if lots > 0 { PositionSide::Long } else { PositionSide::Short };
-        let mark = LiveMarks::default().latest(std::slice::from_ref(&symbol)).await[&symbol];
+        let (symbol, lots) = who
+            .positions
+            .iter()
+            .next()
+            .map(|(s, l)| (s.clone(), *l))
+            .unwrap();
+        let side = if lots > 0 {
+            PositionSide::Long
+        } else {
+            PositionSide::Short
+        };
+        let mark = LiveMarks::default()
+            .latest(std::slice::from_ref(&symbol))
+            .await[&symbol];
         let calc = shadow.metadata.get_market_calculator(&symbol).unwrap();
         let mark = calc.price_to_ticks(mark).unwrap().as_inner();
         // 0.5% through the mark, so the leg's trigger is already met.
@@ -1479,7 +1494,11 @@ mod tests {
         let authority: Pubkey = keys.current_authorities.market_authority.parse().unwrap();
         let parse = |s: &String| s.parse::<Pubkey>().unwrap();
         for size in [lots.unsigned_abs(), lots.unsigned_abs() * 60] {
-            let tx = Tx::PlaceTakeProfits { symbol: symbol.clone(), side, legs: vec![(tp, size)] };
+            let tx = Tx::PlaceTakeProfits {
+                symbol: symbol.clone(),
+                side,
+                legs: vec![(tp, size)],
+            };
             let mut ixs = shadow.instructions(&who, &tx).await.unwrap();
             let keeper = ConditionalOrderKeeperAccounts::builder()
                 .signer(authority)
@@ -1491,15 +1510,36 @@ mod tests {
                 .active_trader_buffer(keys.active_trader_buffer.iter().map(parse).collect())
                 .build()
                 .unwrap();
-            ixs.push(create_execute_conditional_orders_ix(keeper, 1, direction).unwrap().into());
-            let sim = simulate_reading(&shadow.rpc, &unsigned_transaction(&ixs, who.signer), &[trader])
-                .await
-                .unwrap();
+            ixs.push(
+                create_execute_conditional_orders_ix(keeper, 1, direction)
+                    .unwrap()
+                    .into(),
+            );
+            let sim = simulate_reading(
+                &shadow.rpc,
+                &unsigned_transaction(&ixs, who.signer),
+                &[trader],
+            )
+            .await
+            .unwrap();
             let after = sim.accounts.first().cloned().flatten().map(|d| {
-                shadow.trader_info(trader, &d, None).unwrap().positions.get(&symbol).copied().unwrap_or(0)
+                shadow
+                    .trader_info(trader, &d, None)
+                    .unwrap()
+                    .positions
+                    .get(&symbol)
+                    .copied()
+                    .unwrap_or(0)
             });
-            println!("{trader} {symbol} {lots} lots, leg of {size} lots fired: err {:?}, position after {after:?}", sim.err);
-            for l in sim.logs.iter().filter(|l| l.contains("rror") || l.contains("failed") || l.contains("xecut")) {
+            println!(
+                "{trader} {symbol} {lots} lots, leg of {size} lots fired: err {:?}, position after {after:?}",
+                sim.err
+            );
+            for l in sim
+                .logs
+                .iter()
+                .filter(|l| l.contains("rror") || l.contains("failed") || l.contains("xecut"))
+            {
                 println!("    {l}");
             }
         }
@@ -1544,11 +1584,16 @@ mod tests {
             .collect();
         assert_eq!(active, vec![1]);
         let shadow = recorded_shadow();
-        let trader: Pubkey = "4jFc9mvciEyVPYmtRMkvt9x935i7K75uj55GwngHvMAF".parse().unwrap();
+        let trader: Pubkey = "4jFc9mvciEyVPYmtRMkvt9x935i7K75uj55GwngHvMAF"
+            .parse()
+            .unwrap();
         let who = shadow
             .trader_info(trader, &recorded("trader-4jFc9m"), Some(&data))
             .unwrap();
-        assert_eq!(who.stops["SOL"].iter().map(|(i, _)| *i).collect::<Vec<_>>(), vec![1]);
+        assert_eq!(
+            who.stops["SOL"].iter().map(|(i, _)| *i).collect::<Vec<_>>(),
+            vec![1]
+        );
     }
 
     /// The index Ratchet reads is the one Phoenix cancels: simulating a cancel of the stop at
@@ -1570,14 +1615,21 @@ mod tests {
             .cancel_stop(delegation(&who), shadow.metadata, symbol, index)
             .unwrap();
         let co = get_conditional_orders_address(&trader).unwrap();
-        let sim = simulate_reading(&shadow.rpc, &unsigned_transaction(&[cancel], who.fee_payer), &[co])
-            .await
-            .unwrap();
+        let sim = simulate_reading(
+            &shadow.rpc,
+            &unsigned_transaction(&[cancel], who.fee_payer),
+            &[co],
+        )
+        .await
+        .unwrap();
         assert_eq!(sim.err, None, "{:?}", sim.logs);
         let after = sim.accounts[0].clone().unwrap();
         let orders = ConditionalOrders::try_from_account_bytes(&after).unwrap();
         let slot = orders.iter().nth(usize::from(index)).unwrap().unwrap();
-        println!("{trader} {symbol}: cancelled index {index}, slot {index} active after: {}", slot.is_active());
+        println!(
+            "{trader} {symbol}: cancelled index {index}, slot {index} active after: {}",
+            slot.is_active()
+        );
         assert!(!slot.is_active());
     }
 
