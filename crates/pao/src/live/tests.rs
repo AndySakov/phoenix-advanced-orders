@@ -296,11 +296,11 @@ impl Wire for FakeWire {
         self.land.clone().map_err(Into::into)
     }
 
-    async fn settled(&self, signature: &str, last_valid: u64) -> anyhow::Result<bool> {
+    async fn settled(&self, signature: &str, last_valid: u64) -> anyhow::Result<Option<bool>> {
         self.asked
             .borrow_mut()
             .push((signature.to_string(), last_valid));
-        Ok(*self.settled.borrow())
+        Ok(self.settled.borrow().then_some(true))
     }
 }
 

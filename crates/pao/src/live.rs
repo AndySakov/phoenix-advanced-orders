@@ -308,10 +308,10 @@ pub trait Wire {
         trader: Pubkey,
         build: Build<'_>,
     ) -> anyhow::Result<Landed>;
-    /// Whether a send that may still land is settled: on chain with a final status, or never
-    /// able to land (finalized height past `last_valid` and still no status). Errors are
-    /// "not settled".
-    async fn settled(&self, signature: &str, last_valid: u64) -> anyhow::Result<bool>;
+    /// How a send that may still land settled: `Some(true)` on chain with a final status,
+    /// `Some(false)` never able to land (finalized height past `last_valid` and still no
+    /// status), `None` not yet. Errors are "not settled".
+    async fn settled(&self, signature: &str, last_valid: u64) -> anyhow::Result<Option<bool>>;
 }
 
 /// A send landing couldn't settle.
@@ -329,6 +329,9 @@ pub struct Gate {
     /// Sends landing couldn't settle: they may still land, so the trader gets nothing else
     /// until the chain shows a final status (or the server restarts).
     unresolved: BTreeMap<Pubkey, Unresolved>,
+    /// How each settled unresolved send ended (`true`: it landed), until [`Gate::resolved`]
+    /// takes it.
+    resolved: BTreeMap<Pubkey, (String, bool)>,
 }
 
 impl Gate {
@@ -338,6 +341,7 @@ impl Gate {
             sent: BTreeMap::new(),
             in_flight: BTreeSet::new(),
             unresolved: BTreeMap::new(),
+            resolved: BTreeMap::new(),
         }
     }
 
@@ -410,14 +414,32 @@ impl Gate {
         let Some(u) = self.unresolved.get(&trader) else {
             return true;
         };
-        if !matches!(
-            wire.settled(&u.signature, u.last_valid_block_height).await,
-            Ok(true)
-        ) {
+        let Ok(Some(landed)) = wire.settled(&u.signature, u.last_valid_block_height).await else {
             return false;
-        }
+        };
+        let signature = u.signature.clone();
         self.unresolved.remove(&trader);
+        self.resolved.insert(trader, (signature, landed));
         true
+    }
+
+    /// How `trader`'s send `signature`, which might still land, settled: `Some(true)` it
+    /// landed, `Some(false)` it can't, `None` not settled yet (or no such send).
+    pub async fn resolved<W: Wire>(
+        &mut self,
+        wire: &W,
+        trader: Pubkey,
+        signature: &str,
+    ) -> Option<bool> {
+        self.release(wire, trader).await;
+        match self.resolved.get(&trader) {
+            Some((s, landed)) if s == signature => {
+                let landed = *landed;
+                self.resolved.remove(&trader);
+                Some(landed)
+            }
+            _ => None,
+        }
     }
 
     /// Releases `trader` after landing; a send that may still land keeps it blocked.

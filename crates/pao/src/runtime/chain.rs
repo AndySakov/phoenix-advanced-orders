@@ -644,6 +644,15 @@ impl Shadow for ChainShadow {
         }
     }
 
+    async fn resolved(&self, trader: Pubkey, signature: &str) -> Option<bool> {
+        let live = self.live.as_ref()?;
+        live.gate
+            .lock()
+            .await
+            .resolved(&live.wire, trader, signature)
+            .await
+    }
+
     async fn health(&self, trader: Pubkey, symbols: &[String]) -> anyhow::Result<HealthRead> {
         let margin = crate::hawkeye::margin(&self.rpc, self.metadata, trader).await?;
         let mut funding_micro_bps = BTreeMap::new();
@@ -814,15 +823,19 @@ impl Wire for ChainWire {
         .await
     }
 
-    async fn settled(&self, signature: &str, last_valid: u64) -> anyhow::Result<bool> {
-        use crate::landing::Settled;
+    async fn settled(&self, signature: &str, last_valid: u64) -> anyhow::Result<Option<bool>> {
+        use crate::landing::{Settled, Status};
         let s = crate::landing::settle(
             &crate::landing::Rpc::new(self.rpc.url()),
             signature,
             last_valid,
         )
         .await?;
-        Ok(matches!(s, Settled::Landed(_) | Settled::Expired))
+        Ok(match s {
+            Settled::Landed(l) => Some(l.status != Status::Failed),
+            Settled::Expired => Some(false),
+            Settled::Pending => None,
+        })
     }
 }
 
