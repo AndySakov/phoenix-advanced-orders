@@ -2202,3 +2202,42 @@ async fn a_session_slides_for_seven_days_of_use() {
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert_eq!(body["error"], "your sign-in expired: sign in again");
 }
+
+/// However much it slides, a session ends thirty days after its sign-in.
+#[tokio::test]
+async fn a_session_ends_thirty_days_after_sign_in() {
+    let dir = state_dir("cap");
+    let clock = Arc::new(std::sync::atomic::AtomicU64::new(1_800_000_000_000));
+    let app = restarted(&dir, clock.clone());
+    let mut token = signed_in(&app).await;
+    let day = 24 * 60 * 60_000;
+    for _ in 0..4 {
+        clock.fetch_add(6 * day, std::sync::atomic::Ordering::SeqCst);
+        let (_, headers, _) = call_full(&app, "GET", "/api/auth/session", None, &[("cookie", &with_cookie(&token))]).await;
+        token = headers["set-cookie"].to_str().unwrap().strip_prefix("ratchet_session=").unwrap().split(';').next().unwrap().to_string();
+    }
+    let (status, _) = arm_as(&app, &with_cookie(&token)).await;
+    assert_eq!(status, StatusCode::OK);
+    clock.fetch_add(6 * day, std::sync::atomic::Ordering::SeqCst);
+    let (status, _) = arm_as(&app, &with_cookie(&token)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+/// A restart voids sign-ins in progress: a signed challenge from before can't be used after.
+#[tokio::test]
+async fn a_restart_voids_a_challenge_from_before() {
+    let dir = state_dir("challenge");
+    let clock = Arc::new(std::sync::atomic::AtomicU64::new(1_800_000_000_000));
+    let (_, c) = challenge(&restarted(&dir, clock.clone()), &owner().pubkey().to_string()).await;
+    let (status, body, _) = sign_in(&restarted(&dir, clock), &owner(), &c).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+}
+
+/// A sign-out list that can't be read stops the server from starting.
+#[test]
+fn an_unreadable_sign_out_list_fails_closed() {
+    let dir = state_dir("unreadable");
+    std::fs::create_dir_all(dir.join("signed-out")).unwrap();
+    let auth = Arc::try_unwrap(auth_with(Arc::new(0u64.into()), Arc::new(Mutex::new(owner().pubkey())), Arc::default())).ok().unwrap();
+    assert!(auth.keep_in(&dir).is_err());
+}

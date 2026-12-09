@@ -33,3 +33,29 @@ test("Ratchet's line falls back to each armed order's last stop", () => {
   assert.deepEqual(ratchetLine([], [{ order_id: "ord-1" }, { order_id: "ord-2" }], { "ord-1": 60.56 }, 7), [{ slot: 7, price: 60.56 }]);
   assert.deepEqual(ratchetLine([], [], { "ord-1": 60.56 }, 7), []);
 });
+
+import { simRow } from "./view.js";
+const price = (p) => p.toFixed(2);
+const trail = { kind: "trailing", label: "Trailing stop", simulate: false };
+
+test("transaction rows say what happened, with the order type and every column", () => {
+  assert.deepEqual(simRow({ ok: true, stop_after: 60.56, live: true }, { o: trail, held: "0.16 SOL", price }),
+    { kind: "orders", text: "Trailing stop placed at 60.56", size: "0.16 SOL", price: 60.56, fee: 0, bfee: 0 });
+  assert.equal(simRow({ ok: true, stop_after: 60.06, live: true }, { o: trail, prevStop: 60.56, held: "0.16 SOL", price }).text,
+    "Trailing stop moved to 60.06");
+  assert.deepEqual(
+    simRow({ ok: true, live: true, fill: { lots: 16, avg_price: 60.06, phoenix_fee_usdc: 0.0038, builder_fee_usdc: 0.0019 } },
+      { o: trail, filled: "0.16 SOL", price }),
+    { kind: "fills", text: "Stop hit, closed 0.16 SOL at 60.06", size: "0.16 SOL", price: 60.06, fee: 0.0038, bfee: 0.0019 });
+  assert.equal(simRow({ ok: true, fill: { avg_price: 61, phoenix_fee_usdc: 0, builder_fee_usdc: 0 } }, { o: { kind: "time_exit", label: "Time exit" }, filled: "0.1 SOL", price }).text,
+    "Time exit, closed 0.1 SOL at 61.00");
+});
+
+test("a simulation shows only for an order armed with Simulate, or in the demo", () => {
+  assert.equal(simRow({ ok: true, stop_after: 60.5, simulated: true }, { o: trail, price }), null);
+  assert.equal(simRow({ ok: true, stop_after: 60.5, simulated: true }, { o: undefined, price }), null);
+  assert.equal(simRow({ ok: true, stop_after: 60.5, simulated: true }, { o: { ...trail, simulate: true }, held: "1 SOL", price }).text,
+    "Trailing stop (simulated) placed at 60.50");
+  assert.equal(simRow({ ok: true, stop_after: 60.5, simulated: true }, { o: trail, demo: true, held: "1 SOL", price }).text,
+    "Trailing stop placed at 60.50");
+});
