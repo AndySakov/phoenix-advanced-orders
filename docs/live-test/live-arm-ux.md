@@ -1,0 +1,5 @@
+# live-arm-ux: what to check
+
+1. Refused first send. Open https://ratchet-app.teminife.com/?mock=1&refuse=1&seed=1#/trader/27M9AcPRL32UngegXPuCDvW72m3dx43xRK42X4S9BpUh, pick Trailing stop on SOL, untick Simulate, press Arm. The button says `Placing...`, then the ticket keeps its inputs and shows "Couldn't place it. The check before sending failed: Ratchet's fee payer account has no SOL on chain. Ratchet didn't send it." Open orders stays empty. Transactions shows the attempt as a Live row, `Not sent`.
+2. Later failure. Open the same link with `refuse=later` and arm a live trailing stop. It shows in Open orders as armed. When a ratchet is refused, the row turns to a red `stopped` chip with "stopped: a later send wasn't placed. Phoenix rejected it in the check before sending (custom program error: 0x1f), so Ratchet didn't send it. What it placed before stays on Phoenix." and a Dismiss button.
+3. Live trader, real server. Arm a small live trailing stop. The button says `Placing...` until Phoenix confirms the stop; only then does the order show in Open orders, armed. If the fee payer has no SOL, the ticket says so and does not blame Phoenix.

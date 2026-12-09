@@ -786,13 +786,14 @@ async fn create_order(
         .await
         .map_err(|e| ApiError(StatusCode::UNPROCESSABLE_ENTITY, e))?;
     {
+        // Read under the lock, so a stale list can't prune another arm's order.
+        let mut inner = state.inner.lock().expect("unpoisoned");
         let known: std::collections::BTreeSet<String> = state
             .runtime
             .list_orders(None)
             .into_iter()
             .map(|o| o.order_id)
             .collect();
-        let mut inner = state.inner.lock().expect("unpoisoned");
         inner.placed_by.retain(|id, _| known.contains(id));
         inner.placed_by.insert(id.clone(), client.0.clone());
     }
