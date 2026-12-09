@@ -142,7 +142,7 @@ enum Unplaced {
     Waiting(String),
     /// Refused before sending, or failed: nothing is on Phoenix, and the order ends.
     Not(String),
-    /// Its sends failed on the network for [`GIVE_UP_MS`]: the order stops, saying this.
+    /// Its sends were kept from going out for [`GIVE_UP_MS`]: the order stops, saying this.
     GaveUp(String),
 }
 
@@ -377,41 +377,41 @@ impl<S: Shadow> World<S> {
                 self.orders[i].waiting = false;
                 continue;
             }
-            let (state, detail, machine) = match &read {
-                Err(why) => {
-                    let detail = format!("resuming after a restart: {why}; trying again");
-                    if detail != self.orders[i].view.detail {
-                        self.orders[i].view.detail = detail;
-                        let order = self.orders[i].view.clone();
-                        self.out.send(Some(&trader), Event::Order { order });
-                    }
-                    continue;
+            // A read that failed, or a stop another order or app drives: it waits, and tries
+            // again at the next resume.
+            let blocked = read.clone().and_then(|()| {
+                self.one_stop_driver(&trader, &e.view.spec, &e.view.symbol, false)?;
+                self.stops_of_others(&trader, &e.view.spec, &e.view.symbol)
+            });
+            if let Err(why) = blocked {
+                let detail = format!("resuming after a restart: {why}; trying again");
+                if detail != self.orders[i].view.detail {
+                    self.orders[i].view.detail = detail;
+                    let order = self.orders[i].view.clone();
+                    self.out.send(Some(&trader), Event::Order { order });
                 }
-                Ok(()) => match self
-                    .one_stop_driver(&trader, &e.view.spec, &e.view.symbol, false)
-                    .and_then(|()| {
-                        machine::build(
-                            &e.view.spec,
-                            &e.view.symbol,
-                            &self.traders[&trader],
-                            self.metadata,
-                            &e.view.order_id,
-                            self.backstop_tries,
-                        )
-                    }) {
-                    Ok(mut m) => {
-                        if let Some(memory) = &e.memory {
-                            m.recall(memory);
-                        }
-                        let (state, detail) = m.state();
-                        (state, detail, Some(m))
+                continue;
+            }
+            let (state, detail, machine) = match machine::build(
+                &e.view.spec,
+                &e.view.symbol,
+                &self.traders[&trader],
+                self.metadata,
+                &e.view.order_id,
+                self.backstop_tries,
+            ) {
+                Ok(mut m) => {
+                    if let Some(memory) = &e.memory {
+                        m.recall(memory);
                     }
-                    Err(why) => (
-                        OrderState::Error,
-                        format!("couldn't resume after a restart: {why}"),
-                        None,
-                    ),
-                },
+                    let (state, detail) = m.state();
+                    (state, detail, Some(m))
+                }
+                Err(why) => (
+                    OrderState::Error,
+                    format!("couldn't resume after a restart: {why}"),
+                    None,
+                ),
             };
             let e = &mut self.orders[i];
             e.waiting = false;
@@ -563,6 +563,7 @@ impl<S: Shadow> World<S> {
             .map_err(|_| format!("not a trader account address: {}", order.trader))?;
         self.one_stop_driver(&trader, &order.spec, &order.symbol, true)?;
         self.refresh(trader).await?;
+        self.stops_of_others(&trader, &order.spec, &order.symbol)?;
         if self.orders.len() >= MAX_ORDERS {
             let oldest = self
                 .orders
@@ -662,6 +663,44 @@ impl<S: Shadow> World<S> {
         Ok(())
     }
 
+    /// Refuses an order that moves the Phoenix stop of a position holding more than one stop
+    /// on chain. Ratchet drives one stop per position (the order takes over the one there),
+    /// so the others were placed in Phoenix's UI or by another app, and it would move its
+    /// stop next to them.
+    fn stops_of_others(
+        &self,
+        trader: &Pubkey,
+        spec: &OrderSpec,
+        symbol: &str,
+    ) -> Result<(), String> {
+        let (Some(moved), Some(info)) = (moves_stop(spec, symbol), self.traders.get(trader)) else {
+            return Ok(());
+        };
+        for (s, stops) in &info.stops {
+            if stops.len() < 2 || !(moved.is_empty() || moved.contains(s)) {
+                continue;
+            }
+            let at = |t: u64| {
+                self.metadata.get_market_calculator(s).map_or_else(
+                    || format!("{t} ticks"),
+                    |c| c.ticks_to_price(Ticks::new(t)).to_string(),
+                )
+            };
+            let list: Vec<String> = stops
+                .iter()
+                .map(|&(i, t)| format!("#{i} at {}", at(t)))
+                .collect();
+            return Err(format!(
+                "This {s} position has {} stops on Phoenix ({}), placed in Phoenix's UI or by \
+                 another app. Cancel all but one of them first: Ratchet would move one and leave \
+                 the others",
+                stops.len(),
+                list.join(", ")
+            ));
+        }
+        Ok(())
+    }
+
     pub fn cancel(&mut self, id: &str) -> Result<(), String> {
         let e = self
             .orders
@@ -740,6 +779,7 @@ impl<S: Shadow> World<S> {
                     positions: &self.traders[&e.trader].positions,
                     take_profits: &self.traders[&e.trader].take_profits,
                     resting: &self.traders[&e.trader].resting,
+                    sequences: &self.traders[&e.trader].sequences,
                     health: self.health.get(&e.trader).map(|(_, h)| h),
                     now_ms: self.now_ms,
                 };
@@ -909,6 +949,7 @@ impl<S: Shadow> World<S> {
                             positions: &self.traders[&trader].positions,
                             take_profits: &self.traders[&trader].take_profits,
                             resting: &self.traders[&trader].resting,
+                            sequences: &self.traders[&trader].sequences,
                             health: self.health.get(&trader).map(|(_, h)| h),
                             now_ms: self.now_ms,
                         };
@@ -947,7 +988,7 @@ impl<S: Shadow> World<S> {
             }
             _ if !state.is_terminal() && e.net.as_ref().is_some_and(|n| !n.held.is_empty()) => {
                 let why = e.net.as_ref().map(|n| n.why.as_str()).unwrap_or_default();
-                detail = format!("not sent, the network failed: {why}. Trying again");
+                detail = format!("not sent, {}. Trying again", unsent(why));
                 if placing {
                     state = OrderState::Placing;
                 }
@@ -978,15 +1019,19 @@ impl<S: Shadow> World<S> {
         }
     }
 
-    /// What live send `tx` of order `i` left, as `sim` says. Returns whether the network kept
-    /// it from going out: then the order tries it again, by itself or from what this holds
-    /// once its backoff passes, unless its sends have failed so for [`GIVE_UP_MS`], when it
-    /// stops. Any other outcome ends the order's run of network failures.
+    /// What live send `tx` of order `i` left, as `sim` says. Returns whether the network, or
+    /// the mark on chain on a send after the order's first, kept it from going out: then the
+    /// order tries it again, by itself or from what this holds once its backoff passes, unless
+    /// its sends have been kept so for [`GIVE_UP_MS`], when it stops. Any other outcome ends
+    /// the order's run of failures. A first send the mark held back is refused, so arming
+    /// says why at once.
     fn network(&mut self, i: usize, tx: &Tx, sim: &SimResult, slot: u64) -> bool {
         let Some(out) = sim.live.as_ref() else {
             return false;
         };
-        if !out.retry {
+        let first = self.orders[i].view.state == OrderState::Placing;
+        let held = |w: &Option<String>| w.as_deref().is_some_and(crate::live::held_by_mark);
+        if !out.retry || (first && (held(&out.refused) || held(&out.error))) {
             let e = &mut self.orders[i];
             if out.status.as_deref() != Some(super::chain::SENDING) {
                 e.net = None;
@@ -1035,8 +1080,12 @@ impl<S: Shadow> World<S> {
         n.held.retain(|(held, _)| !same_send(held, tx));
         if now.saturating_sub(n.since_ms) >= GIVE_UP_MS {
             n.held.clear();
+            let failures = match crate::live::held_by_mark(&why) {
+                true => format!("trying again, the last time {why}"),
+                false => "network failures".into(),
+            };
             e.live = Some(Unplaced::GaveUp(format!(
-                "stopped after {} minutes of network failures; {stop}",
+                "stopped after {} minutes of {failures}; {stop}",
                 GIVE_UP_MS / 60_000
             )));
         } else if !e.machine.on_unsent(tx, &why) {
@@ -1109,6 +1158,7 @@ impl<S: Shadow> World<S> {
                     positions,
                     take_profits: &self.traders[&trader].take_profits,
                     resting: &self.traders[&trader].resting,
+                    sequences: &self.traders[&trader].sequences,
                     health: self.health.get(&trader).map(|(_, h)| h),
                     now_ms: self.now_ms,
                 };
@@ -1209,6 +1259,7 @@ impl<S: Shadow> World<S> {
                     positions: &self.traders[&l.trader].positions,
                     take_profits: &self.traders[&l.trader].take_profits,
                     resting: &self.traders[&l.trader].resting,
+                    sequences: &self.traders[&l.trader].sequences,
                     health: self.health.get(&l.trader).map(|(_, h)| h),
                     now_ms: self.now_ms,
                 };
@@ -1553,6 +1604,14 @@ pub(crate) fn source_note(
         "replaying {recorded}, each market's moves rebased onto its mark now: {}",
         moves.join(", ")
     )
+}
+
+/// Why a send that will be tried again wasn't sent, after "not sent, ".
+pub(crate) fn unsent(why: &str) -> String {
+    match crate::live::held_by_mark(why) {
+        true => why.to_string(),
+        false => format!("the network failed: {why}"),
+    }
 }
 
 fn now_ms() -> u64 {

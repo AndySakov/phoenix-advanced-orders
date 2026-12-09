@@ -533,6 +533,7 @@ mod tests {
                 take_profits: BTreeMap::new(),
                 resting: BTreeMap::new(),
                 entries: BTreeMap::new(),
+                sequences: BTreeMap::new(),
                 conditional_orders: true,
             })
         }

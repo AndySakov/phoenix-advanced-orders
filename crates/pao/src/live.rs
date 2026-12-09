@@ -24,8 +24,10 @@ use crate::privy::{Privy, Signed};
 use crate::runtime::Tx;
 use crate::trailing::PositionSide;
 
-/// The markets live mode may trade.
-pub const LIVE_SYMBOLS: [&str; 2] = ["SOL", "BTC"];
+/// The markets live mode may trade: each was simulated end to end on a real position with
+/// `pao live check --sim-only --symbol`. Every check below reads the market's asset id, ticks
+/// and lots from Phoenix's metadata, so adding one is this list.
+pub const LIVE_SYMBOLS: [&str; 4] = ["SOL", "BTC", "ETH", "SUI"];
 /// Default for `RATCHET_LIVE_MAX_USDC`: the most a live fill may be worth.
 pub const DEFAULT_MAX_USDC: f64 = 15.0;
 
@@ -197,6 +199,8 @@ pub struct Check {
     pub mark: Option<ChainMark>,
     /// Every conditional order the transaction places, decoded from its bytes.
     pub conditional_orders: Vec<ConditionalOrder>,
+    /// The index of every conditional order the transaction cancels, decoded from its bytes.
+    pub cancels: Vec<u8>,
     /// The legs on `symbol` resting after the simulation; `None`: not read.
     pub resting_after: Option<Vec<RestingLeg>>,
     /// The most the transaction's fills could be worth, in USDC.
@@ -205,8 +209,62 @@ pub struct Check {
     pub simulated_fill_usdc: f64,
 }
 
-/// The limits that don't depend on history: allowlist, market, reduce-only, notional.
+/// Why the checks refused a send.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// It breaks a limit: the same send would break it again.
+    Final(String),
+    /// A trigger too close to the mark on chain, or no fresh mark to hold it against. The mark
+    /// moves, so the same send may pass later.
+    Mark(String),
+}
+
+/// What a send the mark on chain held back says, ahead of why.
+pub const MARK_HELD: &str = "held back by the mark on chain: ";
+
+/// Whether `why`, the reason a send wasn't sent, is the mark on chain's (see
+/// [`Refusal::Mark`]) rather than the network's.
+pub fn held_by_mark(why: &str) -> bool {
+    why.contains(MARK_HELD)
+}
+
+/// A send the mark on chain held back: a trigger too close to it, no fresh mark, or a mark
+/// that couldn't be read. Kept in an error's chain, it makes the send one to try again.
+#[derive(Debug)]
+pub struct MarkWait(pub String);
+
+impl std::fmt::Display for MarkWait {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{MARK_HELD}{}", self.0)
+    }
+}
+
+impl std::error::Error for MarkWait {}
+
+/// Whether `e` is, or was caused by, a [`MarkWait`].
+pub fn waits_on_mark(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.is::<MarkWait>())
+}
+
+/// [`check`], with either refusal in words.
 pub fn check_limits(config: &LiveConfig, c: &Check) -> Result<(), String> {
+    check(config, c).map_err(|r| match r {
+        Refusal::Final(why) | Refusal::Mark(why) => why,
+    })
+}
+
+/// The limits that don't depend on history: allowlist, market, reduce-only, notional, then
+/// each trigger against the mark on chain.
+pub fn check(config: &LiveConfig, c: &Check) -> Result<(), Refusal> {
+    fixed_limits(config, c).map_err(Refusal::Final)?;
+    let closing = if c.before > 0 { Side::Ask } else { Side::Bid };
+    for o in &c.conditional_orders {
+        check_against_mark(c.mark, closing, o).map_err(Refusal::Mark)?;
+    }
+    Ok(())
+}
+
+fn fixed_limits(config: &LiveConfig, c: &Check) -> Result<(), String> {
     if !config.is_live(&c.trader) {
         return Err(format!("{} is not a live trader", c.trader));
     }
@@ -214,7 +272,7 @@ pub fn check_limits(config: &LiveConfig, c: &Check) -> Result<(), String> {
         return Err(format!(
             "{} is not a live market (only {})",
             c.symbol,
-            LIVE_SYMBOLS.join(" and ")
+            LIVE_SYMBOLS.join(", ")
         ));
     }
     if c.market_orders.is_empty() && c.conditional_orders.is_empty() && c.close_lots.is_none() {
@@ -274,6 +332,13 @@ pub fn check_limits(config: &LiveConfig, c: &Check) -> Result<(), String> {
         return Err(format!(
             "reduce-only: the position would grow from {} to {after} lots",
             c.before
+        ));
+    }
+    if !c.cancels.is_empty() && !c.market_orders.is_empty() && after != 0 {
+        return Err(format!(
+            "the close cancels the position's stop but would leave {} of {held} lots open \
+             without it: its IOC fills short",
+            after.unsigned_abs()
         ));
     }
     if !c.conditional_orders.is_empty() {
@@ -363,7 +428,6 @@ fn check_conditional_orders(c: &Check, held: u64, closing: Side) -> Result<(), S
                 g.trigger, l.trigger
             ));
         }
-        check_against_mark(c.mark, closing, o)?;
         match (o.base_lots, o.percent) {
             (Some(lots), None) if lots > 0 && lots <= held => {}
             (Some(lots), None) => {
@@ -572,6 +636,8 @@ impl<S: LiveSigner> LiveSigner for SimulateFirst<'_, S> {
                 market_orders(&bytes).map_err(|e| anyhow::anyhow!("refused to sign: {e}"))?;
             let conditional_orders =
                 conditional_orders(&bytes).map_err(|e| anyhow::anyhow!("refused to sign: {e}"))?;
+            let cancels =
+                cancelled_orders(&bytes).map_err(|e| anyhow::anyhow!("refused to sign: {e}"))?;
             let sim = self
                 .sim
                 .simulate_exact(&bytes, check.trader, &check.symbol)
@@ -583,13 +649,23 @@ impl<S: LiveSigner> LiveSigner for SimulateFirst<'_, S> {
                 after: sim.position_after,
                 market_orders,
                 conditional_orders,
+                cancels,
                 resting_after: sim.resting_after,
                 simulated_fill_usdc: sim.fill_usdc,
                 mark: sim.mark,
                 ..check.clone()
             };
-            check_limits(&self.ticket.config, &check)
-                .map_err(|e| anyhow::anyhow!("refused to sign the final transaction: {e}"))?;
+            match self::check(&self.ticket.config, &check) {
+                Ok(()) => {}
+                Err(Refusal::Final(e)) => {
+                    anyhow::bail!("refused to sign the final transaction: {e}")
+                }
+                Err(Refusal::Mark(e)) => {
+                    return Err(
+                        MarkWait(format!("refused to sign the final transaction: {e}")).into(),
+                    );
+                }
+            }
             self.signer.sign(tx).await
         })
     }
@@ -889,6 +965,22 @@ pub fn conditional_orders(tx: &[u8]) -> Result<Vec<ConditionalOrder>, String> {
     Ok(out)
 }
 
+/// The index of every Phoenix `CancelConditionalOrder` in `tx`. Refuses anything
+/// [`crate::privy::check`] refuses.
+pub fn cancelled_orders(tx: &[u8]) -> Result<Vec<u8>, String> {
+    crate::privy::check(tx)?;
+    let d = crate::register::decode(tx).map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    for (program, data) in &d.instructions {
+        if *program == crate::register::PHOENIX
+            && data.get(..8) == Some(&crate::privy::CANCEL_CONDITIONAL_ORDER[..])
+        {
+            out.push(*data.get(8).ok_or("a cancel without its index")?);
+        }
+    }
+    Ok(out)
+}
+
 /// A borsh `PlacePositionConditionalOrderData`.
 fn decode_conditional_order(data: &[u8]) -> Result<ConditionalOrder, String> {
     let mut r = Reader(data);
@@ -1088,9 +1180,10 @@ pub struct Outcome {
     pub refused: Option<String>,
     /// Why landing failed after the guards passed.
     pub error: Option<String>,
-    /// Nothing was sent because the network failed (an RPC error, or a blockhash it didn't
-    /// recognise): the same send may go through later. A refusal by a program or a limit is
-    /// not one.
+    /// Nothing was sent, for a reason that may pass: the network failed (an RPC error, or a
+    /// blockhash it didn't recognise), or the mark on chain held a trigger back
+    /// ([`held_by_mark`]). The same send may go through later. A refusal by a program or any
+    /// other limit is not one.
     pub retry: bool,
 }
 
@@ -1101,6 +1194,12 @@ impl Outcome {
             retry: true,
             ..Self::refused(why)
         }
+    }
+
+    /// Not sent: the mark on chain held a trigger back ([`Refusal::Mark`]). It moves, so
+    /// trying again may work.
+    pub fn wait(why: String) -> Self {
+        Self::unreached(format!("{MARK_HELD}{why}"))
     }
 
     pub fn refused(why: String) -> Self {
@@ -1154,6 +1253,7 @@ pub async fn prepare<W: Wire>(
     let unsigned = crate::landing::wire(&live_transaction(&a.ixs, a.signer, blockhash));
     let market_orders = market_orders(&unsigned).map_err(Outcome::refused)?;
     let conditional_orders = conditional_orders(&unsigned).map_err(Outcome::refused)?;
+    let cancels = cancelled_orders(&unsigned).map_err(Outcome::refused)?;
     let sim = wire
         .simulate(&unsigned, a.trader, &symbol)
         .await
@@ -1177,10 +1277,14 @@ pub async fn prepare<W: Wire>(
         asset_id: a.asset_id,
         mark: sim.mark,
         conditional_orders,
+        cancels,
         resting_after: sim.resting_after,
         notional_bound_usdc: a.notional_bound_usdc,
         simulated_fill_usdc: sim.fill_usdc,
     };
+    if let Err(Refusal::Mark(why)) = self::check(gate.config(), &check) {
+        return Err(Outcome::wait(why));
+    }
     gate.reserve(wire, &check, now_ms())
         .await
         .map_err(Outcome::refused)
@@ -1250,11 +1354,13 @@ pub fn outcome(landed: anyhow::Result<Landed>) -> Outcome {
                 refused: None,
                 error: Some(format!("{e:#}")),
                 // Both blockhashes expired and nothing landed, or Privy couldn't be reached
-                // to sign: the network's doing.
+                // to sign: the network's doing. Or the mark on chain held a trigger back
+                // right before signing.
                 retry: matches!(
                     e.downcast_ref::<LandError>(),
                     Some(LandError::Expired { .. })
-                ) || crate::rpc::transient(&e),
+                ) || crate::rpc::transient(&e)
+                    || waits_on_mark(&e),
             }
         }
     }

@@ -2544,6 +2544,39 @@ mod restart {
     }
 
     #[tokio::test]
+    async fn a_restart_arms_auto_protect_again() {
+        let dir = crate::persist::test_dir("restart-protect");
+        let protect = NewOrder {
+            simulate: false,
+            trader: DEMO_TRADER.into(),
+            symbol: "SOL".into(),
+            spec: OrderSpec::AutoProtect {
+                trail_bps: 150,
+                symbols: None,
+            },
+        };
+        let (rt, _feeds) = spawn_stored(Arc::new(Store::open(&dir).unwrap()), Restart::default());
+        let id = rt.add_order(protect.clone()).await.unwrap();
+        stop(rt).await;
+
+        let (rt, _feeds) = spawn_stored(Arc::new(Store::open(&dir).unwrap()), Restart::default());
+        let after = resumed(&rt).await;
+        assert_eq!(
+            after
+                .iter()
+                .map(|o| (o.order_id.as_str(), o.state, &o.spec))
+                .collect::<Vec<_>>(),
+            vec![(id.as_str(), OrderState::Armed, &protect.spec)]
+        );
+        assert_eq!(
+            rt.add_order(protect).await.unwrap_err(),
+            format!(
+                "This account already has a trailing stop from Auto-protect ({id}). Cancel it first: two orders moving one stop on Phoenix would undo each other."
+            )
+        );
+    }
+
+    #[tokio::test]
     async fn a_send_left_pending_is_settled_before_its_traders_orders_resume() {
         let dir = crate::persist::test_dir("pending");
         {
@@ -2669,23 +2702,16 @@ mod restart {
         );
     }
 
-    /// A trail and a breakeven on one position, both saved before the one-order-per-stop
-    /// rule: the older one is armed again, the newer ends in error naming it.
+    /// Two trails on one position, both saved before the one-order-per-stop rule: the older
+    /// one is armed again, the newer waits, naming it, until it is cancelled.
     #[tokio::test]
-    async fn a_second_order_moving_the_same_stop_is_not_armed_again_after_a_restart() {
+    async fn a_second_order_moving_the_same_stop_waits_after_a_restart_until_it_can() {
         let dir = crate::persist::test_dir("two-drivers");
         {
             let s = Store::open(&dir).unwrap();
-            for (id, spec, created_ms) in [
-                ("ord-1", trailing().spec, 5),
-                (
-                    "ord-2",
-                    OrderSpec::Breakeven {
-                        trigger_profit_pct: 2.0,
-                    },
-                    6,
-                ),
-            ] {
+            for (id, spec, created_ms) in
+                [("ord-1", trailing().spec, 5), ("ord-2", trailing().spec, 6)]
+            {
                 s.put_order(&OrderView {
                     simulate: false,
                     order_id: id.into(),
@@ -2699,14 +2725,43 @@ mod restart {
             }
         }
         let (rt, _feeds) = spawn_stored(Arc::new(Store::open(&dir).unwrap()), Restart::default());
-        let orders = resumed(&rt).await;
-        assert_eq!(orders[0].state, OrderState::Armed, "{}", orders[0].detail);
-        assert_eq!(orders[1].state, OrderState::Error);
-        assert_eq!(
-            orders[1].detail,
-            "couldn't resume after a restart: This SOL position already has a trailing stop \
-             (ord-1). Cancel it first: two orders moving one stop on Phoenix would undo each other."
+        let waiting = "resuming after a restart: This SOL position already has a trailing stop \
+                       (ord-1). Cancel it first: two orders moving one stop on Phoenix would \
+                       undo each other.; trying again";
+        let orders = until(&rt, |o| {
+            o[0].state == OrderState::Armed && o[1].detail == waiting
+        })
+        .await;
+        assert!(
+            !orders[0].detail.starts_with("resuming"),
+            "{}",
+            orders[0].detail
         );
+        assert_eq!(orders[1].state, OrderState::Armed);
+        rt.cancel_order("ord-1").await.unwrap();
+        let orders = until(&rt, |o| !o[1].detail.starts_with("resuming")).await;
+        assert_eq!(
+            (orders[1].state, orders[1].detail.as_str()),
+            (
+                OrderState::Armed,
+                "waiting for the first SOL mark; will ratchet native stop #1 (now at 58.93)"
+            )
+        );
+    }
+
+    /// The orders once `done` holds for them.
+    async fn until(rt: &Runtime, done: impl Fn(&[OrderView]) -> bool) -> Vec<OrderView> {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let orders = rt.list_orders(None);
+                if orders.len() > 1 && done(&orders) {
+                    return orders;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("orders should get there")
     }
 
     #[tokio::test]
@@ -3079,6 +3134,204 @@ async fn a_ratchet_the_network_failed_to_send_is_tried_again() {
     );
 }
 
+/// A ratchet the mark on chain held back (the mark came back toward the stop by signing)
+/// doesn't stop an open trail: it stays armed and places the same stop again after its
+/// backoff.
+#[tokio::test]
+async fn a_ratchet_the_mark_held_back_is_tried_again() {
+    let mut fake = Fake::new(true);
+    fake.live = true;
+    fake.placed = Some(crate::live::Outcome {
+        signature: Some("5ig".into()),
+        status: Some("confirmed".into()),
+        refused: None,
+        error: None,
+        retry: false,
+    });
+    fake.info.get_mut().positions = BTreeMap::from([("SOL".to_string(), -16)]);
+    fake.info.get_mut().stops = BTreeMap::from([("SOL".to_string(), vec![(3, 6006)])]);
+    let fake = Rc::new(fake);
+    let (mut world, mut rx) = live_world(fake.clone());
+    let id = world
+        .add(
+            live_order(OrderSpec::Trailing {
+                trail_bps: 80,
+                min_step_ticks: 5,
+                min_interval_slots: 25,
+                backstop_slots: 20,
+            }),
+            0,
+        )
+        .await
+        .unwrap();
+    // Arms over the stop at 60.06 and opens after five ticks with nothing to send.
+    for slot in 1_000..1_005 {
+        world.on_tick(&sol(slot, 59.60), slot).await;
+    }
+    assert_eq!(last_view(&mut rx, &id).state, OrderState::Armed);
+    fake.unreached.borrow_mut().push(format!(
+        "{}refused to sign the final transaction: a short's stop must sit at least 0.10% above \
+         the mark: its trigger is 5988 ticks, the mark 5984 (0.06% above)",
+        crate::live::MARK_HELD
+    ));
+    world.on_tick(&sol(1_100, 59.40), 1_100).await;
+    let order = last_view(&mut rx, &id);
+    assert_eq!(
+        (order.state, order.detail.as_str()),
+        (
+            OrderState::Armed,
+            "the stop wasn't moved, held back by the mark on chain: refused to sign the final \
+             transaction: a short's stop must sit at least 0.10% above the mark: its trigger is \
+             5988 ticks, the mark 5984 (0.06% above). Trying again"
+        )
+    );
+    world.on_tick(&sol(1_149, 59.40), 1_149).await;
+    assert_eq!(fake.sims.borrow().len(), 1, "still backing off");
+    world.on_tick(&sol(1_150, 59.40), 1_150).await;
+    let placed: Vec<_> = fake
+        .sims
+        .borrow()
+        .iter()
+        .filter_map(|tx| match tx {
+            Tx::PlaceStop { trigger, .. } => Some(*trigger),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(placed, vec![5988, 5988]);
+    let order = last_view(&mut rx, &id);
+    assert_eq!(
+        (order.state, order.detail.as_str()),
+        (OrderState::Armed, "native stop at 59.88")
+    );
+}
+
+/// An order's first send the mark on chain held back is refused, not held: arming says why
+/// at once.
+#[tokio::test]
+async fn a_first_send_the_mark_held_back_is_not_placed() {
+    let mut fake = Fake::new(true);
+    fake.live = true;
+    fake.info.get_mut().entries = BTreeMap::from([("SOL".to_string(), (482, -298_840_000))]);
+    let why = format!(
+        "{}the mark on chain is 51 slots old (at most 50): too stale to check the order's \
+         triggers against",
+        crate::live::MARK_HELD
+    );
+    fake.unreached = std::cell::RefCell::new(vec![why.clone()]);
+    let fake = Rc::new(fake);
+    let (mut world, mut rx) = live_world(fake.clone());
+    let id = world
+        .add(
+            live_order(OrderSpec::Breakeven {
+                trigger_profit_pct: 2.0,
+            }),
+            0,
+        )
+        .await
+        .unwrap();
+    world.on_tick(&sol(1_000, 63.30), 1_000).await;
+    let order = last_view(&mut rx, &id);
+    assert_eq!(
+        (order.state, order.detail),
+        (OrderState::NotPlaced, format!("not placed: {why}"))
+    );
+    world.on_tick(&sol(1_100, 63.30), 1_100).await;
+    assert_eq!(fake.sims.borrow().len(), 1, "not sent again");
+}
+
+/// A position with two stops on Phoenix: an order that moves its stop isn't armed, since it
+/// would move one and leave the other. Orders that don't move it still arm.
+#[tokio::test]
+async fn an_order_is_not_armed_to_move_one_of_two_stops_on_phoenix() {
+    let mut fake = Fake::new(true);
+    fake.info.get_mut().stops = BTreeMap::from([("SOL".to_string(), vec![(1, 5893), (4, 5850)])]);
+    fake.info.get_mut().entries = BTreeMap::from([("SOL".to_string(), (482, -298_840_000))]);
+    let (mut world, _rx) = live_world(Rc::new(fake));
+    let refused = "This SOL position has 2 stops on Phoenix (#1 at 58.93, #4 at 58.5), placed in \
+                   Phoenix's UI or by another app. Cancel all but one of them first: Ratchet \
+                   would move one and leave the others";
+    assert_eq!(world.add(trailing("SOL"), 0).await.unwrap_err(), refused);
+    assert_eq!(
+        world
+            .add(
+                live_order(OrderSpec::Breakeven {
+                    trigger_profit_pct: 2.0,
+                }),
+                0,
+            )
+            .await
+            .unwrap_err(),
+        refused
+    );
+    let protect = |symbols| {
+        live_order(OrderSpec::AutoProtect {
+            trail_bps: 150,
+            symbols,
+        })
+    };
+    assert_eq!(world.add(protect(None), 0).await.unwrap_err(), refused);
+    world
+        .add(protect(Some(vec!["BTC".into()])), 0)
+        .await
+        .unwrap();
+    world
+        .add(
+            live_order(OrderSpec::TimeExit {
+                at_unix_ms: TAPE_START_MS + 60_000,
+                close_pct: 50.0,
+            }),
+            0,
+        )
+        .await
+        .unwrap();
+}
+
+/// After a restart, an order whose position has a second stop on Phoenix waits, and is armed
+/// again once that stop is gone.
+#[tokio::test]
+async fn a_resumed_order_waits_while_another_app_has_a_stop_on_its_position() {
+    let mut fake = Fake::new(true);
+    fake.info.get_mut().stops = BTreeMap::from([("SOL".to_string(), vec![(1, 5893), (4, 5850)])]);
+    let fake = Rc::new(fake);
+    let (mut world, mut rx) = live_world(fake.clone());
+    let view = OrderView {
+        simulate: false,
+        order_id: "ord-1".into(),
+        trader: DEMO_TRADER.into(),
+        symbol: "SOL".into(),
+        spec: trailing("SOL").spec,
+        state: OrderState::Armed,
+        detail: String::new(),
+        created_ms: 5,
+    };
+    world.restore(crate::persist::RuntimeState {
+        orders: BTreeMap::from([("ord-1".to_string(), view)]),
+        memory: BTreeMap::new(),
+        pending: BTreeMap::new(),
+    });
+    assert!(world.resume_ready().await, "still waiting");
+    let order = last_view(&mut rx, "ord-1");
+    assert_eq!(
+        (order.state, order.detail.as_str()),
+        (
+            OrderState::Armed,
+            "resuming after a restart: This SOL position has 2 stops on Phoenix (#1 at 58.93, #4 \
+             at 58.5), placed in Phoenix's UI or by another app. Cancel all but one of them \
+             first: Ratchet would move one and leave the others; trying again"
+        )
+    );
+    fake.info.borrow_mut().stops = BTreeMap::from([("SOL".to_string(), vec![(1, 5893)])]);
+    assert!(!world.resume_ready().await, "resumed");
+    let order = last_view(&mut rx, "ord-1");
+    assert_eq!(
+        (order.state, order.detail.as_str()),
+        (
+            OrderState::Armed,
+            "waiting for the first SOL mark; will ratchet native stop #1 (now at 58.93)"
+        )
+    );
+}
+
 /// The order's last published view, from the events since the last call.
 fn last_view(rx: &mut broadcast::Receiver<Published>, id: &str) -> OrderView {
     let mut order = None;
@@ -3365,6 +3618,57 @@ async fn an_order_stops_after_thirty_minutes_of_network_failures() {
     assert_eq!(fake.sims.borrow().len(), 7, "nothing more once stopped");
 }
 
+/// Sends the mark on chain keeps holding back stop the order after 30 minutes too, saying
+/// what held the last one back.
+#[tokio::test]
+async fn an_order_stops_after_thirty_minutes_of_sends_the_mark_held_back() {
+    let mut fake = Fake::new(true);
+    fake.live = true;
+    fake.info.get_mut().positions = BTreeMap::from([("SOL".to_string(), -16)]);
+    fake.info.get_mut().stops = BTreeMap::from([("SOL".to_string(), vec![(3, 6006)])]);
+    let held = format!(
+        "{}the mark on chain is 51 slots old (at most 50): too stale to check the order's \
+         triggers against",
+        crate::live::MARK_HELD
+    );
+    fake.unreached = std::cell::RefCell::new(vec![held; 100]);
+    let fake = Rc::new(fake);
+    let (mut world, mut rx) = live_world(fake.clone());
+    let id = world
+        .add(
+            live_order(OrderSpec::Trailing {
+                trail_bps: 80,
+                min_step_ticks: 5,
+                min_interval_slots: 25,
+                backstop_slots: 20,
+            }),
+            0,
+        )
+        .await
+        .unwrap();
+    for slot in 1_000..1_005 {
+        world.on_tick(&sol(slot, 59.60), 1_000).await;
+    }
+    for k in 0..=5u64 {
+        world
+            .on_tick(&sol(1_100 + 2_000 * k, 59.40), 1_000 + 300_000 * k)
+            .await;
+    }
+    let order = last_view(&mut rx, &id);
+    assert_eq!(order.state, OrderState::Armed, "{}", order.detail);
+    world.on_tick(&sol(13_100, 59.40), 1_000 + 1_800_000).await;
+    let order = last_view(&mut rx, &id);
+    assert_eq!(
+        (order.state, order.detail.as_str()),
+        (
+            OrderState::Error,
+            "stopped after 30 minutes of trying again, the last time held back by the mark on \
+             chain: the mark on chain is 51 slots old (at most 50): too stale to check the \
+             order's triggers against; the stop on Phoenix is still at 60.06"
+        )
+    );
+}
+
 /// A trail resumed after a restart over the stop it landed itself names it as its own stop,
 /// not the trader's.
 #[test]
@@ -3386,6 +3690,7 @@ fn a_trail_resumed_over_its_own_stop_says_so() {
         positions: &info.positions,
         take_profits: &info.take_profits,
         resting: &info.resting,
+        sequences: &info.sequences,
         health: None,
         now_ms: 0,
     };
@@ -3752,6 +4057,160 @@ async fn a_take_profit_ladder_on_a_flipped_position_stops_with_an_error() {
             "the SOL position flipped to -30 lots: the take-profit ladder was for the other \
              side and stops. Its legs stay on Phoenix: cancel them there"
         )
+    );
+}
+
+/// A live trailing stop over the trader's stop #3 at 60.06 on a 16-lot SOL short (position
+/// sequence 4) crosses at 60.06. Before the backstop is due the chain shows a 7-lot short with
+/// sequence `sequence`. Returns the closes it sent and the steps after the crossing.
+async fn backstop_after_a_crossing(sequence: u8) -> (Vec<Tx>, Vec<String>) {
+    let mut fake = Fake::new(true);
+    fake.live = true;
+    fake.placed = Some(confirmed());
+    fake.info.get_mut().positions = BTreeMap::from([("SOL".to_string(), -16)]);
+    fake.info.get_mut().stops = BTreeMap::from([("SOL".to_string(), vec![(3, 6006)])]);
+    fake.info.get_mut().sequences = BTreeMap::from([("SOL".to_string(), 4)]);
+    let fake = Rc::new(fake);
+    let (mut world, mut rx) = live_world(fake.clone());
+    world
+        .add(
+            live_order(OrderSpec::Trailing {
+                trail_bps: 80,
+                min_step_ticks: 5,
+                min_interval_slots: 25,
+                backstop_slots: 20,
+            }),
+            0,
+        )
+        .await
+        .unwrap();
+    world.on_tick(&sol(1_000, 59.60), 1_000).await;
+    world.on_tick(&sol(1_001, 60.06), 1_100).await;
+    while rx.try_recv().is_ok() {}
+    {
+        let mut info = fake.info.borrow_mut();
+        info.positions.insert("SOL".into(), -7);
+        info.stops.clear();
+        info.sequences.insert("SOL".into(), sequence);
+    }
+    world.on_tick(&sol(1_021, 60.10), 5_000).await;
+    let mut steps = Vec::new();
+    while let Ok(p) = rx.try_recv() {
+        if let Event::Step { step, detail, .. } = p.event {
+            steps.push(format!("{step}: {detail}"));
+        }
+    }
+    let closes = fake
+        .sims
+        .borrow()
+        .iter()
+        .filter(|t| matches!(t, Tx::Close { .. }))
+        .cloned()
+        .collect();
+    (closes, steps)
+}
+
+/// The keeper's fill closed the 16-lot short and the trader opened a 7-lot short at once:
+/// Phoenix's position sequence moved on, so the backstop leaves the new short alone.
+#[tokio::test]
+async fn the_backstop_never_closes_a_position_opened_after_its_stop_filled() {
+    let (closes, steps) = backstop_after_a_crossing(5).await;
+    assert_eq!(closes, vec![]);
+    assert_eq!(
+        steps,
+        vec![
+            "closed: the SOL position the stop protected was closed and another opened since: \
+             the backstop leaves the new one alone"
+        ]
+    );
+}
+
+/// The same 7 lots, but the keeper filled 9 of the 16 (same sequence): the backstop closes
+/// them.
+#[tokio::test]
+async fn the_backstop_closes_what_the_keeper_left_of_its_own_position() {
+    let (closes, _) = backstop_after_a_crossing(4).await;
+    assert_eq!(
+        closes,
+        vec![Tx::Close {
+            symbol: "SOL".into(),
+            side: PositionSide::Short,
+            base_lots: 7,
+            mark: 6010,
+            client_order_id: 1_021,
+        }]
+    );
+}
+
+/// Level 1 of the live ladder (241 lots at 62) fires with its leg on chain as index 2. The
+/// backstop finds the leg still there: it cancels it, in a transaction of its own, and only
+/// closes once that has landed, from the read after it.
+#[tokio::test]
+async fn a_scale_out_backstop_cancels_its_fired_leg_before_it_closes() {
+    let (fake, mut world, _rx, _id) = live_ladder().await;
+    fake.info.borrow_mut().take_profits.insert(
+        "SOL".into(),
+        vec![(2, 6200, Some(241)), (4, 6400, Some(241))],
+    );
+    world.on_tick(&sol(1_100, 62.00), 3_000).await;
+    assert_eq!(fake.sims.borrow().len(), 1, "the keeper's turn");
+    world.on_tick(&sol(1_120, 62.00), 6_000).await;
+    let sims = fake.sims.borrow().clone();
+    let Some(&Tx::Close {
+        client_order_id, ..
+    }) = sims.get(2)
+    else {
+        panic!("{sims:?}");
+    };
+    // The fake's closes leave the chain as it was, so the ladder tries again: the first two
+    // sends are the point.
+    assert_eq!(
+        sims[1..3],
+        [
+            Tx::PlaceTakeProfits {
+                symbol: "SOL".into(),
+                side: PositionSide::Long,
+                legs: vec![],
+                cancel: vec![2],
+            },
+            Tx::Close {
+                symbol: "SOL".into(),
+                side: PositionSide::Long,
+                base_lots: 241,
+                mark: 6200,
+                client_order_id,
+            },
+        ]
+    );
+}
+
+/// The keeper filled the leg, but the conditional-orders read the backstop sees still shows
+/// it: the cancel goes, and the read after it shows the keeper's 241 lots gone, so nothing is
+/// closed on top.
+#[tokio::test]
+async fn a_scale_out_backstop_closes_nothing_on_top_of_the_keepers_fill() {
+    let (fake, mut world, mut rx, id) = live_ladder().await;
+    fake.info.borrow_mut().take_profits.insert(
+        "SOL".into(),
+        vec![(2, 6200, Some(241)), (4, 6400, Some(241))],
+    );
+    world.on_tick(&sol(1_100, 62.00), 3_000).await;
+    fake.info.borrow_mut().positions.insert("SOL".into(), 241);
+    world.on_tick(&sol(1_120, 62.00), 6_000).await;
+    assert_eq!(
+        fake.sims.borrow()[1..],
+        [Tx::PlaceTakeProfits {
+            symbol: "SOL".into(),
+            side: PositionSide::Long,
+            legs: vec![],
+            cancel: vec![2],
+        }]
+    );
+    let order = last_view(&mut rx, &id);
+    assert_eq!(order.state, OrderState::Fired, "{}", order.detail);
+    assert_eq!(
+        order.detail,
+        "level taken; 1 level(s) left; 241 SOL lots open"
     );
 }
 

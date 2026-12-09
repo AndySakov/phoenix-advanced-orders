@@ -23,6 +23,8 @@ pub(crate) struct Ctx<'a> {
     pub take_profits: &'a super::TakeProfits,
     /// Every active conditional order on chain as last read (see [`TraderInfo::resting`]).
     pub resting: &'a super::RestingOrders,
+    /// The trader's position sequence numbers as last read (see [`TraderInfo::sequences`]).
+    pub sequences: &'a BTreeMap<String, u8>,
     /// Phoenix's margin and funding for the trader, for kinds that act on them.
     pub health: Option<&'a super::HealthRead>,
     /// When the mark being handled arrived (Unix milliseconds): the wall clock live, the
@@ -79,8 +81,8 @@ pub(crate) trait Machine {
     /// read from chain after (index, trigger), `None` if the read doesn't show it. An order
     /// that replaces its stop replaces this one next.
     fn on_stop_landed(&mut self, _symbol: &str, _stop: Option<(u8, u64)>) {}
-    /// `tx` wasn't sent because the network failed (`why`). Returns whether this order tries
-    /// again by itself; if not, it stops.
+    /// `tx` wasn't sent because the network failed, or the mark on chain held it back (`why`).
+    /// Returns whether this order tries again by itself; if not, it stops.
     fn on_unsent(&mut self, _tx: &Tx, _why: &str) -> bool {
         false
     }
@@ -158,6 +160,7 @@ pub(crate) fn build(
                 cancelled: false,
                 own: None,
                 backstop: None,
+                backstop_for: None,
                 state: OrderState::Armed,
                 detail,
             }))
@@ -314,6 +317,9 @@ struct TrailingOrder {
     /// The trigger of the last stop this order landed on chain, this run or an earlier one.
     own: Option<u64>,
     backstop: Option<Backstop>,
+    /// The sequence number of the position the backstop was armed for: it never closes
+    /// another.
+    backstop_for: Option<u8>,
     state: OrderState,
     detail: String,
 }
@@ -558,6 +564,7 @@ impl Machine for TrailingOrder {
                             ),
                         ));
                         self.backstop = Some(Backstop::new(self.side, slot, self.backstop_slots));
+                        self.backstop_for = ctx.sequences.get(&self.symbol).copied();
                     }
                     Step::Breached { slot, mark, stop } => {
                         self.state = OrderState::Fired;
@@ -575,6 +582,7 @@ impl Machine for TrailingOrder {
                             out.push(self.close(open, mark, slot));
                         }
                         self.backstop = Some(Backstop::new(self.side, slot, self.backstop_slots));
+                        self.backstop_for = ctx.sequences.get(&self.symbol).copied();
                     }
                     Step::NewHigh { .. } | Step::Backstop { .. } | Step::Closed { .. } => {}
                 }
@@ -582,6 +590,23 @@ impl Machine for TrailingOrder {
             if !out.iter().any(|i| matches!(i, Intent::Tx(_))) {
                 out.extend(self.resize(ctx, tick.slot));
             }
+        }
+        if self.backstop.is_some()
+            && let (Some(armed), Some(&now)) = (self.backstop_for, ctx.sequences.get(&self.symbol))
+            && armed != now
+        {
+            self.backstop = None;
+            self.state = OrderState::Done;
+            self.detail = "position closed: the one open now is another".into();
+            out.push(step(
+                "closed",
+                format!(
+                    "the {} position the stop protected was closed and another opened since: \
+                     the backstop leaves the new one alone",
+                    self.symbol
+                ),
+            ));
+            return out;
         }
         if let Some(b) = self.backstop.as_mut() {
             let position = ctx.positions.get(&self.symbol).copied().unwrap_or(0);
@@ -653,7 +678,10 @@ impl Machine for TrailingOrder {
             return false;
         }
         s.unsent(self.on_chain);
-        self.detail = format!("the stop wasn't moved, the network failed: {why}. Trying again");
+        self.detail = format!(
+            "the stop wasn't moved, {}. Trying again",
+            super::world::unsent(why)
+        );
         true
     }
 
