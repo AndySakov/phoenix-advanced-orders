@@ -2151,8 +2151,9 @@ async fn a_restart_keeps_the_fees_ledger_and_who_placed_each_order() {
     assert_eq!(body["simulated_builder_fees_usdc"], 0.521041);
 }
 
-/// The challenge key outlives a restart, but the used nonces don't: a challenge issued
-/// before the restart is refused, so a captured sign-in can't be replayed.
+/// The server key outlives a restart, but the used nonces don't: a challenge from before the
+/// restart doesn't check out, whatever the clock says, so a captured sign-in can't be
+/// replayed.
 #[tokio::test]
 async fn a_challenge_issued_before_a_restart_is_refused() {
     let clock = Arc::new(std::sync::atomic::AtomicU64::new(1_800_000_000_000));
@@ -2173,13 +2174,14 @@ async fn a_challenge_issued_before_a_restart_is_refused() {
     let before = app([5; 32]);
     let (_, c) = challenge(&before, &owner().pubkey().to_string()).await;
     assert_eq!(sign_in(&before, &owner(), &c).await.0, StatusCode::OK);
-    clock.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    // The clock even steps back across the restart.
+    clock.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
     let after = app([5; 32]);
     let (status, body, _) = sign_in(&after, &owner(), &c).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert_eq!(
         body["error"],
-        "this sign-in request was issued before the server restarted: start again"
+        "this sign-in request isn't one this server issued: start again"
     );
     let (_, fresh) = challenge(&after, &owner().pubkey().to_string()).await;
     assert_eq!(sign_in(&after, &owner(), &fresh).await.0, StatusCode::OK);

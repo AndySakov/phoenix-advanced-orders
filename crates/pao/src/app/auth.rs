@@ -60,11 +60,11 @@ pub struct Auth {
     owner_of: OwnerOf,
     traders_of: TradersOf,
     clock: Clock,
-    /// Keys the challenges' HMACs: drawn at start, or kept in the database.
+    /// Keys the challenges' HMACs: HMAC(the server key, a boot id drawn at start). Used
+    /// nonces are kept in memory only, so a challenge from an earlier run, which could have
+    /// been used already, must not check out, even under a key kept in the database.
     key: [u8; 32],
-    /// When this server started (Unix ms). Used nonces are kept in memory only, so a challenge
-    /// issued before this is refused: it could have been used already.
-    started_ms: u64,
+    boot_id: [u8; 32],
     /// Nonces signed in with, until they expire.
     used: Mutex<HashMap<String, u64>>,
     sessions: Mutex<HashMap<String, Session>>,
@@ -74,22 +74,23 @@ pub struct Auth {
 
 impl Auth {
     pub fn new(owner_of: OwnerOf, traders_of: TradersOf, clock: Clock) -> Self {
-        let started_ms = clock();
+        let boot_id = random_bytes();
         Self {
             owner_of,
             traders_of,
             clock,
-            key: random_bytes(),
-            started_ms,
+            key: hmac(&random_bytes(), &boot_id),
+            boot_id,
             used: Mutex::default(),
             sessions: Mutex::default(),
             owners: Mutex::default(),
         }
     }
 
-    /// Signs sign-in challenges with `key` instead of one drawn at start.
+    /// Derives this run's challenge key from `key` (kept in the database) instead of one
+    /// drawn at start. Challenges still don't outlive the run.
     pub fn with_key(mut self, key: [u8; 32]) -> Self {
-        self.key = key;
+        self.key = hmac(&key, &self.boot_id);
         self
     }
 
@@ -253,11 +254,6 @@ impl Auth {
         if fields.expires_ms <= now {
             return Err(unauthorized("this sign-in request expired: start again"));
         }
-        if fields.issued_ms < self.started_ms {
-            return Err(unauthorized(
-                "this sign-in request was issued before the server restarted: start again",
-            ));
-        }
         let sig: [u8; 64] = bs58::decode(signature)
             .into_vec()
             .ok()
@@ -325,7 +321,6 @@ struct Fields {
     domain: String,
     owner: Pubkey,
     nonce: String,
-    issued_ms: u64,
     expires_ms: u64,
 }
 
@@ -343,11 +338,6 @@ impl Fields {
             domain,
             owner,
             nonce: field("Nonce")?.to_string(),
-            issued_ms: chrono::DateTime::parse_from_rfc3339(field("Issued At")?)
-                .ok()?
-                .timestamp_millis()
-                .try_into()
-                .ok()?,
             expires_ms: chrono::DateTime::parse_from_rfc3339(field("Expiration Time")?)
                 .ok()?
                 .timestamp_millis()
