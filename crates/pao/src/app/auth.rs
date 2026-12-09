@@ -306,6 +306,16 @@ impl Auth {
     }
 
     /// Whether `headers` carry the session of `trader`'s owner.
+    /// Whether `headers` carry a live sign-in that covers `trader`, whether or not the owner
+    /// check on chain then passes.
+    pub(super) fn claims(&self, headers: &HeaderMap, trader: &str) -> bool {
+        let Ok(trader) = trader.parse::<Pubkey>() else {
+            return false;
+        };
+        self.session_of(headers)
+            .is_ok_and(|s| s.traders.contains(&trader))
+    }
+
     pub(super) async fn is_owner(&self, headers: &HeaderMap, trader: &str) -> bool {
         self.require(headers, trader).await.is_ok()
     }

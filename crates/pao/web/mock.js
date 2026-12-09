@@ -60,6 +60,8 @@ export function createMock() {
       : { symbol: "SOL", side: "long", base_lots: 7, size: 0.07, mark: marks.SOL, entry_price: marks.SOL * 0.99, unrealized_pnl_usdc: null },
     { symbol: "BTC", side: "long", base_lots: 3, size: 0.0003, mark: marks.BTC, entry_price: marks.BTC * 0.995, unrealized_pnl_usdc: null },
   ] });
+  // `?flat=1`: the live trader holds no position.
+  if (params.get("flat") === "1") liveT.positions = [];
   const samples = [liveT, ...["SOL", "SOL", "BTC", "SOL", "ETH", "SOL"].map((s, i) =>
     makeTrader(fakeAddress(`sample${i}`), fakeAddress(`owner${i}`), s, i % 3 === 1 ? "short" : "long"))];
 
@@ -348,7 +350,7 @@ export function createMock() {
   // `?ended=1`: Temi's mix: ended orders (failed, cancelled, stopped) next to the armed one.
   if (params.get("ended") === "1") {
     const ago = (m) => Date.now() - m * 60_000;
-    for (const [state, detail, m] of [["error", "the stop send failed three times", 90], ["cancelled", "cancelled by the owner", 60], ["error", "stopped: the stop on Phoenix couldn't be moved: the send expired", 30]]) {
+    for (const [state, detail, m] of [["error", "the stop send failed three times", 90], ["cancelled", "cancelled by the owner", 60], ...(params.get("flat") === "1" ? [["done", "the position is flat; closed 100%", 10]] : []), ["error", "stopped: the stop on Phoenix couldn't be moved: the send expired", 30]]) {
       const id = `ord-${++seq}`;
       orders.set(id, { view: { order_id: id, trader: LIVE_TRADER, symbol: "SOL", kind: "trailing", params: { trail_bps: 80 }, state, detail, created_ms: ago(m), simulate: false } });
     }

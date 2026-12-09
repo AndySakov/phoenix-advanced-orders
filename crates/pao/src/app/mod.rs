@@ -1042,10 +1042,13 @@ async fn list_orders(
         "trader",
     )?
     .to_string();
-    if !state.auth.is_owner(&headers, &t).await {
-        return Ok(Json(vec![]));
+    // Anyone else sees no orders. The owner's own sign-in that fails the check (owner changed,
+    // chain unreadable) gets the reason, not an empty list that looks like no orders.
+    match state.auth.require(&headers, &t).await {
+        Ok(_) => Ok(Json(state.runtime.list_orders(Some(&t)))),
+        Err(e) if state.auth.claims(&headers, &t) => Err(e),
+        Err(_) => Ok(Json(vec![])),
     }
-    Ok(Json(state.runtime.list_orders(Some(&t))))
 }
 
 /// What someone who isn't the trader's owner sees of one of its events: marks, and each

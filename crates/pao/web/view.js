@@ -83,3 +83,17 @@ export function splitOrders(orders, dismissed = new Set()) {
     dismissed: ended.filter((o) => dismissed.has(o.order_id)),
   };
 }
+
+// What Open orders says when nothing is open. The server lists orders only to the owner's sign-in, so without one an
+// empty list says nothing about the account: never "No open orders." then.
+export function emptyOrdersNote({ ownerView, needSignIn }) {
+  if (needSignIn) return { kind: "signin" };
+  if (!ownerView) return { kind: "owner-only", text: "Only this account's owner sees its orders. Connect the owner wallet and sign in to see the open ones and the ones that ended." };
+  return { kind: "empty", text: "No open orders." };
+}
+
+// The ticket's explainer when the order needs a position and there is none: say so, plainly.
+export function noPositionNote(kind, positions, accountKinds) {
+  if (accountKinds.has(kind) || positions.length) return null;
+  return "There is no open position to protect. Open one on Phoenix, then arm an order for it here.";
+}

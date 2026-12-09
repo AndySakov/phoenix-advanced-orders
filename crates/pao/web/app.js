@@ -2,7 +2,7 @@ import { api, stream, alertStream, MOCK, BASE, API_REFUSED } from "./api.js";
 import { check as checkTx } from "./txcheck.js";
 import * as W from "./wallet.js";
 import { chart } from "./chart.js";
-import { tpslLegs, landed, ratchetLine, simRow, splitOrders, isStopped, triggerRefusal } from "./view.js";
+import { tpslLegs, landed, ratchetLine, simRow, splitOrders, isStopped, triggerRefusal, emptyOrdersNote, noPositionNote } from "./view.js";
 
 const $ = (s, root = document) => root.querySelector(s);
 const main = $("#main");
@@ -205,6 +205,8 @@ async function signInAsOwner(t) {
   const c = await api.challenge(me);
   toast("Sign the message in your wallet to prove you own this account. It isn't a transaction and costs nothing.");
   S.signedIn = await api.signIn(c.message, c.mac, await W.signMessage(S.session, c.message));
+  // What the page read before the sign-in was the public view: read the owner's again.
+  window.dispatchEvent(new CustomEvent("ratchet:signed-in"));
 }
 // `fn` as `t`'s owner; signs in again once if the server says the sign-in ended.
 async function withOwner(t, fn) {
@@ -541,7 +543,11 @@ function traderView(traderAddr, sessionId) {
     // Until the server answers, say so: never an empty list it didn't return.
     if (!V.ordersLoaded && !sessionId) { els.orders.replaceChildren(h("p.empty", "Loading open orders...")); return; }
     const history = endedSection(ended, gone);
-    if (!list.length && !natives.length) { els.orders.replaceChildren(prompt, V.needSignIn ? "" : h("p.empty", "No open orders."), history); renderAcctTabs(); return; }
+    if (!list.length && !natives.length) {
+      const note = emptyOrdersNote({ ownerView: V.ownerView, needSignIn: V.needSignIn });
+      els.orders.replaceChildren(prompt, note.text ? h("p.empty", note.text) : "", history);
+      renderAcctTabs(); return;
+    }
     els.orders.replaceChildren(prompt, tw("table.grid.acct-grid",
       h("thead", h("tr", th("Market"), th("Type"), th("Trigger"), th("Status"), th("Created", null, ".r"), th("", null, ".r"))),
       h("tbody",
@@ -751,7 +757,10 @@ function traderView(traderAddr, sessionId) {
       const list = await api.orders(traderAddr);
       if (V.traderLoaded) await V.traderLoaded;
       // The owner's wallet is connected but holds no live sign-in: the server lists it nothing, so ask.
-      V.needSignIn = !sessionId && (isOwner() || MOCK) && !(await ownerNow());
+      const ownerNowSignedIn = !!sessionId || (await ownerNow());
+      V.needSignIn = !sessionId && (isOwner() || MOCK) && !ownerNowSignedIn;
+      // The server lists orders only to the owner's sign-in: any order means this is the owner's view.
+      V.ownerView = ownerNowSignedIn || list.length > 0;
       V.orders = new Map(list.map((o) => [o.order_id, o]));
       V.ordersLoaded = true;
       renderOrders(); renderTabs(); renderTx();
@@ -843,6 +852,11 @@ function traderView(traderAddr, sessionId) {
   els.head.replaceChildren(h("div.ident", h("h1", sessionId ? "Demo" : "Trader"), h("span.skel.w8")));
   renderPositions(); renderOrders(); renderTx(); renderAcctTabs(); renderTicket();
   V.traderLoaded = loadTrader();
+  const onSignedIn = () => {
+    if (!els.orders.isConnected) { window.removeEventListener("ratchet:signed-in", onSignedIn); return; }
+    loadOrders(); replayHistory();
+  };
+  window.addEventListener("ratchet:signed-in", onSignedIn);
   const ordersLoaded = loadOrders();
   api.templates().then((ts) => { V.templates = Array.isArray(ts) ? ts : []; renderTicket(); }).catch(() => { V.templates = []; });
   let opened = false;
@@ -1327,6 +1341,8 @@ function ticket(V, { onArmed, isReplay }) {
   }
 
   function sentence() {
+    const none = noPositionNote(V.kind, positions, ACCOUNT_KINDS);
+    if (none) return none;
     const s = V.ticketSymbol, m = mark(s), p = pos(), long = isLong();
     const side = p ? `${p.symbol} ${p.side}` : "position";
     const now = m != null ? `${s} mark now ${fmt.price(m)}` : `no ${s} mark yet`;
