@@ -319,6 +319,10 @@ pub fn router(state: AppState, web_dir: &std::path::Path) -> Router {
             state.store.clone(),
         ))
         .merge(auth::router(state.auth.clone()))
+        .layer(axum::middleware::from_fn_with_state(
+            state.auth.clone(),
+            auth::refresh,
+        ))
         .layer(RequestBodyLimitLayer::new(MAX_BODY))
         .layer(cors(state.access.clone()));
     let app = if web_dir.join("index.html").is_file() {
@@ -486,6 +490,8 @@ pub async fn serve(config: Config) -> anyhow::Result<()> {
         )?
         .with_shared_privy(privy)
         .with_live(live.clone())
+        // Sessions are signed with a key kept beside the orders: a restart signs nobody out.
+        .with_auth(Arc::new(auth::Auth::mainnet().keep_in(store.dir())?))
         .with_store(store);
     // The first sample scan takes about 30 s on public RPC: start it now so it's cached by the
     // time someone opens the read-only demo.

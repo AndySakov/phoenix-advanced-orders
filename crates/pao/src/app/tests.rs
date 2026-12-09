@@ -1183,10 +1183,12 @@ async fn the_session_is_an_http_only_cookie_the_page_never_sees() {
         .split(';')
         .next()
         .unwrap();
-    assert_eq!(token.len(), 64);
+    assert!(token.contains('.'), "{token}");
     assert_eq!(
         set,
-        format!("ratchet_session={token}; Path=/; Max-Age=1800; HttpOnly; Secure; SameSite=Strict")
+        format!(
+            "ratchet_session={token}; Path=/; Max-Age=604800; HttpOnly; Secure; SameSite=Strict"
+        )
     );
     let (status, _) = call_with(
         &app,
@@ -2107,4 +2109,96 @@ fn the_trading_wallet_is_low_under_a_hundredth_of_a_sol() {
     assert_eq!((v.low, v.can_send), (false, true));
     let v = super::fee_wallet_view(w, 509_999);
     assert_eq!((v.low, v.can_send), (true, false));
+}
+
+fn app_on(auth: Arc<auth::Auth>) -> Router {
+    router(
+        AppState::new(
+            APP_KEY.parse().unwrap(),
+            Access::new([127, 0, 0, 1].into(), 8400, &[PUBLIC.into()]),
+            crate::runtime::testing::spawn_runtime().0,
+        )
+        .with_auth(auth),
+        std::path::Path::new("/nonexistent"),
+    )
+}
+
+fn state_dir(name: &str) -> std::path::PathBuf {
+    let d = std::env::temp_dir().join(format!("pao-sessions-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    d
+}
+
+/// The server as it starts in production: its sessions' key and sign-outs kept in `dir`.
+fn restarted(dir: &std::path::Path, clock: Arc<std::sync::atomic::AtomicU64>) -> Router {
+    let auth = auth_with(clock, Arc::new(Mutex::new(owner().pubkey())), Arc::default());
+    let auth = Arc::try_unwrap(auth).ok().unwrap().keep_in(dir).unwrap();
+    app_on(Arc::new(auth))
+}
+
+/// A restart signs nobody out: the key is kept, 0600, and the new server accepts the cookie.
+#[tokio::test]
+async fn a_session_survives_a_restart() {
+    let dir = state_dir("restart");
+    let clock = Arc::new(std::sync::atomic::AtomicU64::new(1_800_000_000_000));
+    let token = signed_in(&restarted(&dir, clock.clone())).await;
+    let after = restarted(&dir, clock.clone());
+    let (status, body) = arm_as(&after, &with_cookie(&token)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(dir.join("session.key")).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    // A server with a key of its own doesn't.
+    let (status, _) = arm_as(&restarted(&state_dir("other"), clock), &with_cookie(&token)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+/// Signing out holds across a restart, for every token the session was slid to.
+#[tokio::test]
+async fn a_sign_out_survives_a_restart() {
+    let dir = state_dir("signout");
+    let clock = Arc::new(std::sync::atomic::AtomicU64::new(1_800_000_000_000));
+    let app = restarted(&dir, clock.clone());
+    let token = signed_in(&app).await;
+    let (status, _) = call_with(&app, "DELETE", "/api/auth/session", None, &[("cookie", &with_cookie(&token))]).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, body) = arm_as(&restarted(&dir, clock), &with_cookie(&token)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body["error"], "you signed out: sign in again");
+}
+
+/// Seven days, sliding: a session in use is signed again with a fresh expiry; one left
+/// alone for seven days ends.
+#[tokio::test]
+async fn a_session_slides_for_seven_days_of_use() {
+    let dir = state_dir("slide");
+    let clock = Arc::new(std::sync::atomic::AtomicU64::new(1_800_000_000_000));
+    let app = restarted(&dir, clock.clone());
+    let mut token = signed_in(&app).await;
+    let day = 24 * 60 * 60_000;
+    // Six days at a time, three times: eighteen days signed in.
+    for _ in 0..3 {
+        clock.fetch_add(6 * day, std::sync::atomic::Ordering::SeqCst);
+        let (status, headers, body) = call_full(
+            &app,
+            "GET",
+            "/api/auth/session",
+            None,
+            &[("cookie", &with_cookie(&token))],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let set = headers["set-cookie"].to_str().unwrap();
+        assert!(set.ends_with("; Path=/; Max-Age=604800; HttpOnly; Secure; SameSite=Strict"), "{set}");
+        token = set.strip_prefix("ratchet_session=").unwrap().split(';').next().unwrap().to_string();
+    }
+    let (status, _) = arm_as(&app, &with_cookie(&token)).await;
+    assert_eq!(status, StatusCode::OK);
+    clock.fetch_add(7 * day, std::sync::atomic::Ordering::SeqCst);
+    let (status, body) = arm_as(&app, &with_cookie(&token)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body["error"], "your sign-in expired: sign in again");
 }
