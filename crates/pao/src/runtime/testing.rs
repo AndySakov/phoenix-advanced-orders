@@ -77,6 +77,7 @@ impl Fake {
                 subaccount_index: 0,
                 positions: BTreeMap::from([("SOL".to_string(), 482)]),
                 stops: BTreeMap::from([("SOL".to_string(), vec![(1, 5893)])]),
+                take_profits: BTreeMap::new(),
                 entries: BTreeMap::new(),
                 conditional_orders: true,
             }),

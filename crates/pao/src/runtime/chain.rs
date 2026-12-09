@@ -171,9 +171,15 @@ impl ChainShadow {
                     }
                 }
             }
-            Tx::PlaceTakeProfits { symbol, side, legs } => legs
+            Tx::PlaceTakeProfits {
+                symbol,
+                side,
+                legs,
+                cancel,
+            } => cancel
                 .iter()
-                .map(|&(trigger, base_lots)| {
+                .map(|&index| self.executor.cancel_stop(d, self.metadata, symbol, index))
+                .chain(legs.iter().map(|&(trigger, base_lots)| {
                     let execution = NativeStop::with_slippage(*side, trigger, STOP_SLIPPAGE_BPS)
                         .execution_ticks;
                     self.executor.wrap(
@@ -188,7 +194,7 @@ impl ChainShadow {
                         )?,
                         d,
                     )
-                })
+                }))
                 .collect::<anyhow::Result<Vec<_>>>()?,
             Tx::Close { .. } => self.close_ixs(who, tx).await?.0,
         });
@@ -362,6 +368,7 @@ impl ChainShadow {
             }
         }
         let mut stops = BTreeMap::new();
+        let mut take_profits = BTreeMap::new();
         if let Some(data) = co_data {
             let orders = ConditionalOrders::try_from_account_bytes(data)?;
             for (symbol, lots) in &positions {
@@ -374,6 +381,10 @@ impl ChainShadow {
                 let live = crate::report::live_stops(&orders, asset_id, side);
                 if !live.is_empty() {
                     stops.insert(symbol.clone(), live);
+                }
+                let tps = crate::report::live_take_profits(&orders, asset_id, side);
+                if !tps.is_empty() {
+                    take_profits.insert(symbol.clone(), tps);
                 }
             }
         }
@@ -392,6 +403,7 @@ impl ChainShadow {
             subaccount_index: t.subaccount_index,
             positions,
             stops,
+            take_profits,
             entries,
             conditional_orders: co_data.is_some(),
         })
@@ -1337,6 +1349,7 @@ mod tests {
                 symbol: symbol.clone(),
                 side,
                 legs: vec![(take_profit, lots)],
+                cancel: Vec::new(),
             },
             Tx::Close {
                 symbol,
@@ -2316,6 +2329,7 @@ mod tests {
                 symbol: symbol.clone(),
                 side,
                 legs: vec![(tp, size)],
+                cancel: Vec::new(),
             };
             let mut ixs = shadow.instructions(&who, &tx).await.unwrap();
             let keeper = ConditionalOrderKeeperAccounts::builder()
