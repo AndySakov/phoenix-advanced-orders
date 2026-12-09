@@ -26,6 +26,24 @@ export function ratchetLine(seen, armed, lastStop, firstSlot) {
     .map((price) => ({ slot: firstSlot, price }));
 }
 
+// Live mode's refusal of a trigger too close to the mark on chain, or of a mark it couldn't
+// trust, in a trader's words; null for any other refusal.
+export function triggerRefusal(raw) {
+  const near = /a (?:long|short)'s (stop|take-profit) must sit at least ([\d.]+%) (above|below) the mark: its trigger is \d+ ticks, the mark \d+ \(([^)]+)\)/.exec(raw || "");
+  if (near) {
+    const [, what, min, side, at] = near;
+    const was = at === "at the mark" ? "at the mark price" : `${at} the mark price`;
+    return `The ${what} was ${was}. A live ${what} must sit at least ${min} ${side} it, so a small move can't close the position early. Ratchet didn't send it.`;
+  }
+  if (/the mark on chain is \d+ slots old/.test(raw || "")) {
+    return "Phoenix's mark price hadn't updated for a while, so Ratchet couldn't check the trigger against it and didn't send it.";
+  }
+  if (/no mark price on chain/.test(raw || "")) {
+    return "Ratchet couldn't read Phoenix's mark price to check the trigger against, so it didn't send it.";
+  }
+  return null;
+}
+
 // What closing a position is called for each order type.
 const CLOSED = {
   trailing: "Stop hit", bracket: "Stop hit", auto_protect: "Stop hit", breakeven: "Stop hit",
@@ -52,3 +70,16 @@ export function simRow(e, { o, demo, prevStop, held, filled, price }) {
   return { kind: "orders", bad: true, text: `${name}: transaction failed, ${e.error || "unknown"}` };
 }
 
+// Open orders are the ones still working; the rest ended. A dismissed ended order stays findable, set apart.
+export const OPEN_STATES = new Set(["placing", "armed", "fired"]);
+export const isStopped = (o) => o.state === "error" && /^stopped:/.test(o.detail || "");
+export function splitOrders(orders, dismissed = new Set()) {
+  const byNew = (a, b) => (b.created_ms || 0) - (a.created_ms || 0);
+  const all = [...orders].sort(byNew);
+  const ended = all.filter((o) => !OPEN_STATES.has(o.state));
+  return {
+    open: all.filter((o) => OPEN_STATES.has(o.state)),
+    ended: ended.filter((o) => !dismissed.has(o.order_id)),
+    dismissed: ended.filter((o) => dismissed.has(o.order_id)),
+  };
+}

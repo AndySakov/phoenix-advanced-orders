@@ -2,7 +2,7 @@ import { api, stream, alertStream, MOCK, BASE, API_REFUSED } from "./api.js";
 import { check as checkTx } from "./txcheck.js";
 import * as W from "./wallet.js";
 import { chart } from "./chart.js";
-import { tpslLegs, landed, ratchetLine, simRow } from "./view.js";
+import { tpslLegs, landed, ratchetLine, simRow, splitOrders, isStopped, triggerRefusal } from "./view.js";
 
 const $ = (s, root = document) => root.querySelector(s);
 const main = $("#main");
@@ -105,6 +105,8 @@ const REFUSED = [
   [/not confirmed/, () => "The network hasn't confirmed it. Check Solscan before trying again."],
 ];
 function refusedText(raw) {
+  const trigger = triggerRefusal(raw);
+  if (trigger) return trigger;
   for (const [re, say] of REFUSED) { const m = re.exec(raw || ""); if (m) return say(m); }
   const t = plain(raw) || "a safety check stopped it";
   return t[0].toUpperCase() + t.slice(1) + (/[.!?]$/.test(t) ? "" : ".");
@@ -394,15 +396,14 @@ function traderView(traderAddr, sessionId) {
     return p.entry_price != null && m != null ? (p.side === "long" ? 1 : -1) * (m - p.entry_price) * p.size : p.unrealized_pnl_usdc;
   };
   const armed = () => [...V.orders.values()].filter((o) => o.state === "armed");
-  // An order that was placed and later stopped on a send that failed stays listed, saying so, until it's dismissed.
-  // One whose first send failed (`not_placed`) or is still going out (`placing`) is never listed.
-  const notPlaced = (o) => o.state === "error" && /^stopped:/.test(o.detail || "");
+  const notPlaced = isStopped;
   // Dismissed orders are the owner's settings on the server, not this browser's.
   const prefs = prefsOf(sessionId ? null : traderAddr);
   const dismissed = () => new Set(prefs.doc.dismissed || []);
   const dismiss = (id) => { prefs.doc.dismissed = [...dismissed(), id].slice(-200); prefs.save(); renderOrders(); };
   prefs.ready.then(() => renderOrders());
-  const listed = () => [...V.orders.values()].filter((o) => o.state === "armed" || (notPlaced(o) && !dismissed().has(o.order_id)));
+  const split = () => splitOrders(V.orders.values(), dismissed());
+  const listed = () => split().open;
   const sign = (n) => (n > 0 ? "pos" : n < 0 ? "neg" : "");
 
   function renderHead() {
@@ -534,12 +535,13 @@ function traderView(traderAddr, sessionId) {
   }
 
   function renderOrders() {
-    const list = listed().sort((a, b) => b.created_ms - a.created_ms);
+    const { open: list, ended, dismissed: gone } = split();
     const natives = orphanStops();
     const prompt = V.needSignIn ? signInPrompt() : "";
     // Until the server answers, say so: never an empty list it didn't return.
     if (!V.ordersLoaded && !sessionId) { els.orders.replaceChildren(h("p.empty", "Loading open orders...")); return; }
-    if (!list.length && !natives.length) { els.orders.replaceChildren(prompt, V.needSignIn ? "" : h("p.empty", "No open orders.")); renderAcctTabs(); return; }
+    const history = endedSection(ended, gone);
+    if (!list.length && !natives.length) { els.orders.replaceChildren(prompt, V.needSignIn ? "" : h("p.empty", "No open orders."), history); renderAcctTabs(); return; }
     els.orders.replaceChildren(prompt, tw("table.grid.acct-grid",
       h("thead", h("tr", th("Market"), th("Type"), th("Trigger"), th("Status"), th("Created", null, ".r"), th("", null, ".r"))),
       h("tbody",
@@ -547,9 +549,9 @@ function traderView(traderAddr, sessionId) {
           td("Market", ".sym", o.symbol),
           td("Type", "", KIND_LABEL[o.kind] || o.kind, o.simulate ? h("span.sub", " simulated") : null),
           td("Trigger", ".trig", h("span", describeParams(o)), o.detail ? h("span.sub", ` ${plain(o.detail)}`) : null),
-          td("Status", "", notPlaced(o) ? h("span.chip.s-error", "stopped") : chip(o.state)),
+          td("Status", "", chip(o.state)),
           td("Created", ".r.mono.muted", o.created_ms ? fmt.time(o.created_ms) : "–"),
-          td("", ".r", notPlaced(o) ? h("button.textbtn.always", { type: "button", onclick: () => dismiss(o.order_id) }, "Dismiss") : h("button.textbtn.always", { type: "button", onclick: async (ev) => {
+          td("", ".r", h("button.textbtn.always", { type: "button", onclick: async (ev) => {
             const b = ev.currentTarget;
             b.disabled = true;
             try { await withOwner(V.trader, () => api.cancel(o.order_id)); } catch (e) { toast(`Couldn't cancel: ${e.message}`); b.disabled = false; }
@@ -564,8 +566,27 @@ function traderView(traderAddr, sessionId) {
           td("Created", ".r.muted", "–"), td("", ".r", ""),
         )),
       ),
-    ));
+    ), history);
     renderAcctTabs();
+  }
+  // Orders that ended (done, cancelled, failed, stopped, never placed), each with its reason. Opens by itself while a
+  // stopped order hasn't been dismissed; dismissing sets an order apart here, it doesn't hide it.
+  function endedSection(ended, gone) {
+    if (!ended.length && !gone.length) return "";
+    const row = (o, canDismiss) => h("tr",
+      td("Market", ".sym", o.symbol),
+      td("Type", "", KIND_LABEL[o.kind] || o.kind, o.simulate ? h("span.sub", " simulated") : null),
+      td("Trigger", ".trig", h("span", describeParams(o)), o.detail ? h("span.sub", ` ${plain(o.detail)}`) : null),
+      td("Status", "", notPlaced(o) ? h("span.chip.s-error", "stopped") : o.state === "not_placed" ? h("span.chip.s-error", "not placed") : chip(o.state)),
+      td("Created", ".r.mono.muted", o.created_ms ? fmt.time(o.created_ms) : "–"),
+      td("", ".r", canDismiss ? h("button.textbtn.always", { type: "button", onclick: () => dismiss(o.order_id) }, "Dismiss") : ""));
+    const table = (rows, canDismiss) => tw("table.grid.acct-grid",
+      h("thead", h("tr", th("Market"), th("Type"), th("Trigger"), th("Status"), th("Created", null, ".r"), th("", null, ".r"))),
+      h("tbody", rows.map((o) => row(o, canDismiss))));
+    return h("details.ended", { open: V.endedOpen ?? ended.some(notPlaced), ontoggle: (e) => { V.endedOpen = e.currentTarget.open; } },
+      h("summary", `Ended (${ended.length})`),
+      ended.length ? table(ended, true) : h("p.empty.small", "Nothing else ended."),
+      gone.length ? h("details.dismissed", h("summary.small.muted", `Dismissed (${gone.length})`), table(gone, false)) : null);
   }
 
   function lotsToSize(sym, lots) {

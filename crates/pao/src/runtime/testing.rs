@@ -48,11 +48,9 @@ pub(crate) struct Fake {
     pub placed: Option<crate::live::Outcome>,
     /// What `is_live` says for the trader.
     pub live: bool,
-    /// Placements `execute` refuses first with this network failure, one each, before the
-    /// rest go as `placed` says.
+    /// Sends `execute` refuses first with this network failure, one each, before the rest go
+    /// as `placed` (or, for a close, the simulation) says.
     pub unreached: RefCell<Vec<String>>,
-    /// The mark each `execute` was given.
-    pub marks: RefCell<Vec<Option<u64>>>,
     /// What `resolved` says for a send that may still land.
     pub resolved: RefCell<Option<bool>>,
     /// Reads of the trader that fail before one succeeds.
@@ -92,7 +90,6 @@ impl Fake {
             live: false,
             unreached: RefCell::default(),
             resolved: RefCell::default(),
-            marks: RefCell::default(),
             failing_reads: std::cell::Cell::new(0),
             restart: Restart::default(),
         }
@@ -117,9 +114,8 @@ impl Shadow for Fake {
                 .load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    async fn execute(&self, who: &TraderInfo, tx: &Tx, mark: Option<u64>) -> SimResult {
+    async fn execute(&self, who: &TraderInfo, tx: &Tx) -> SimResult {
         *self.executes.borrow_mut() += 1;
-        self.marks.borrow_mut().push(mark);
         if self.sending && matches!(tx, Tx::Close { .. }) {
             self.sims.borrow_mut().push(tx.clone());
             return SimResult {
@@ -134,7 +130,7 @@ impl Shadow for Fake {
                 ..SimResult::default()
             };
         }
-        if !matches!(tx, Tx::Close { .. }) && !self.unreached.borrow().is_empty() {
+        if !self.unreached.borrow().is_empty() {
             self.sims.borrow_mut().push(tx.clone());
             let why = self.unreached.borrow_mut().remove(0);
             return SimResult {

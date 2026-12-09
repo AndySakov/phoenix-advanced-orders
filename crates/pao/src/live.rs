@@ -168,6 +168,16 @@ pub struct RestingLeg {
     pub base_lots: Option<u64>,
 }
 
+/// A market's mark as Phoenix's perp asset map holds it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChainMark {
+    pub ticks: u64,
+    /// The slot Phoenix set it at.
+    pub set_at: u64,
+    /// The slot it was read at.
+    pub read_at: u64,
+}
+
 /// Everything the limits look at for one transaction.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Check {
@@ -185,8 +195,9 @@ pub struct Check {
     pub market_orders: Vec<MarketOrder>,
     /// The Phoenix asset id of `symbol`.
     pub asset_id: u32,
-    /// `symbol`'s latest mark in ticks when the order sent it; `None`: none yet.
-    pub mark_ticks: Option<u64>,
+    /// `symbol`'s mark on chain, read alongside the simulation of `after`; `None`: not read
+    /// (the transaction places no trigger).
+    pub mark: Option<ChainMark>,
     /// Every conditional order the transaction places, decoded from its bytes.
     pub conditional_orders: Vec<ConditionalOrder>,
     /// The legs on `symbol` resting after the simulation; `None`: not read.
@@ -326,7 +337,7 @@ fn check_conditional_orders(c: &Check, held: u64, closing: Side) -> Result<(), S
                 g.trigger, l.trigger
             ));
         }
-        check_against_mark(c.mark_ticks, closing, o)?;
+        check_against_mark(c.mark, closing, o)?;
         match (o.base_lots, o.percent) {
             (Some(lots), None) if lots > 0 && lots <= held => {}
             (Some(lots), None) => {
@@ -346,20 +357,41 @@ fn check_conditional_orders(c: &Check, held: u64, closing: Side) -> Result<(), S
     Ok(())
 }
 
-/// Each trigger on the right side of the mark: a long's stop below it and take-profit above,
-/// a short's the other way. One on the wrong side would fire as soon as it lands.
+/// How close to the mark a trigger may sit, in basis points of the mark: one closer could
+/// fire on the next small move.
+pub const MIN_TRIGGER_DISTANCE_BPS: u64 = 10;
+/// How many slots old the mark on chain may be (about 20 seconds). Phoenix updates it every
+/// few slots.
+pub const MAX_MARK_AGE_SLOTS: u64 = 50;
+
+/// Each trigger at least [`MIN_TRIGGER_DISTANCE_BPS`] from the mark on chain, on its side: a
+/// long's stop below it and take-profit above, a short's the other way. One on the wrong side
+/// would fire as soon as it lands; one a tick away, on the next move.
 fn check_against_mark(
-    mark: Option<u64>,
+    mark: Option<ChainMark>,
     closing: Side,
     o: &ConditionalOrder,
 ) -> Result<(), String> {
-    let Some(mark) = mark else {
-        return Err("no mark price yet to check the order's triggers against".into());
+    let Some(ChainMark {
+        ticks: mark,
+        set_at,
+        read_at,
+    }) = mark.filter(|m| m.ticks > 0)
+    else {
+        return Err("no mark price on chain to check the order's triggers against".into());
     };
+    let age = read_at.saturating_sub(set_at);
+    if age > MAX_MARK_AGE_SLOTS {
+        return Err(format!(
+            "the mark on chain is {age} slots old (at most {MAX_MARK_AGE_SLOTS}): too stale to \
+             check the order's triggers against"
+        ));
+    }
     let (position, stop_rises) = match closing {
         Side::Ask => ("long", false),
         Side::Bid => ("short", true),
     };
+    let min = (u128::from(mark) * u128::from(MIN_TRIGGER_DISTANCE_BPS)).div_ceil(10_000) as u64;
     for (leg, rises) in [(o.greater, true), (o.less, false)] {
         let Some(leg) = leg else { continue };
         let what = if rises == stop_rises {
@@ -367,19 +399,32 @@ fn check_against_mark(
         } else {
             "take-profit"
         };
-        let (ok, side) = if rises {
-            (leg.trigger > mark, "above")
+        let (distance, side) = if rises {
+            (i128::from(leg.trigger) - i128::from(mark), "above")
         } else {
-            (leg.trigger < mark, "below")
+            (i128::from(mark) - i128::from(leg.trigger), "below")
         };
-        if !ok {
+        if distance < i128::from(min) {
+            let off = u128::from(leg.trigger.abs_diff(mark)) * 10_000 / u128::from(mark);
+            let at = match leg.trigger.cmp(&mark) {
+                std::cmp::Ordering::Equal => "at the mark".to_string(),
+                std::cmp::Ordering::Greater => format!("{} above", percent(off)),
+                std::cmp::Ordering::Less => format!("{} below", percent(off)),
+            };
             return Err(format!(
-                "a {position}'s {what} must sit {side} the mark: its trigger is {} ticks, the mark {mark}",
-                leg.trigger
+                "a {position}'s {what} must sit at least {} {side} the mark: its trigger is {} \
+                 ticks, the mark {mark} ({at})",
+                percent(u128::from(MIN_TRIGGER_DISTANCE_BPS)),
+                leg.trigger,
             ));
         }
     }
     Ok(())
+}
+
+/// Basis points as a percent: `9` is `0.09%`.
+fn percent(bps: u128) -> String {
+    format!("{}.{:02}%", bps / 100, bps % 100)
 }
 
 /// The legs resting after a transaction that places conditional orders: each closes the
@@ -423,6 +468,9 @@ pub struct LiveSim {
     pub logs: Vec<String>,
     /// The legs on the market resting after; `None`: not read.
     pub resting_after: Option<Vec<RestingLeg>>,
+    /// The market's mark on chain, read alongside the simulation when the transaction places a
+    /// trigger; `None`: not read.
+    pub mark: Option<ChainMark>,
 }
 
 /// Proof that [`Gate::reserve`] cleared a transaction for one trader. Only this module can
@@ -511,6 +559,7 @@ impl<S: LiveSigner> LiveSigner for SimulateFirst<'_, S> {
                 conditional_orders,
                 resting_after: sim.resting_after,
                 simulated_fill_usdc: sim.fill_usdc,
+                mark: sim.mark,
                 ..check.clone()
             };
             check_limits(&self.ticket.config, &check)
@@ -1022,8 +1071,6 @@ pub struct Attempt<'a> {
     pub before: i64,
     /// The Phoenix asset id of the transaction's market.
     pub asset_id: u32,
-    /// The market's latest mark in ticks; `None`: none yet.
-    pub mark_ticks: Option<u64>,
     pub notional_bound_usdc: f64,
 }
 
@@ -1125,7 +1172,7 @@ pub async fn prepare<W: Wire>(
         close_lots,
         market_orders,
         asset_id: a.asset_id,
-        mark_ticks: a.mark_ticks,
+        mark: sim.mark,
         conditional_orders,
         resting_after: sim.resting_after,
         notional_bound_usdc: a.notional_bound_usdc,
@@ -1199,11 +1246,12 @@ pub fn outcome(landed: anyhow::Result<Landed>) -> Outcome {
                 status: Some(status.into()),
                 refused: None,
                 error: Some(format!("{e:#}")),
-                // Both blockhashes expired and nothing landed: the network's doing.
+                // Both blockhashes expired and nothing landed, or Privy couldn't be reached
+                // to sign: the network's doing.
                 retry: matches!(
                     e.downcast_ref::<LandError>(),
                     Some(LandError::Expired { .. })
-                ),
+                ) || crate::rpc::transient(&e),
             }
         }
     }

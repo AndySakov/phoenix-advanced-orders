@@ -453,3 +453,36 @@ fn a_fee_override_other_than_zero_is_refused() {
         Some(PLACE_MARKET_ORDER.to_vec())
     );
 }
+
+/// Privy at `status`, whatever is asked.
+async fn privy_answering(status: u16) -> Client {
+    let app = axum::Router::new().fallback(move || async move {
+        (
+            axum::http::StatusCode::from_u16(status).unwrap(),
+            axum::Json(serde_json::json!({"error": "busy"})),
+        )
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    Client::new(Config::new("app".into(), "secret".into(), url))
+}
+
+/// A sign Privy couldn't take (unreachable, 429, 5xx) is the network's failure, so the send
+/// may be tried again; a 4xx refusal stays Privy's answer.
+#[tokio::test]
+async fn a_sign_privy_could_not_take_is_transient() {
+    let down = Client::new(Config::new(
+        "app".into(),
+        "secret".into(),
+        "http://127.0.0.1:9".into(),
+    ));
+    for client in [down, privy_answering(429).await, privy_answering(503).await] {
+        let e = client.sign_transaction("w", &[0]).await.unwrap_err();
+        assert!(crate::rpc::transient(&e), "{e:#}");
+    }
+    assert!(matches!(
+        privy_answering(400).await.sign_transaction("w", &[0]).await,
+        Ok(Signed::Refused { status: 400, .. })
+    ));
+}

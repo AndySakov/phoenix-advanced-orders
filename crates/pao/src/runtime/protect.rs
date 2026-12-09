@@ -169,6 +169,14 @@ impl Machine for AutoProtectMachine {
             child.on_stop_landed(symbol, stop);
         }
     }
+
+    fn on_unsent(&mut self, tx: &Tx, why: &str) -> bool {
+        let retries = tx_symbol(tx)
+            .and_then(|s| self.children.get_mut(s))
+            .is_some_and(|child| child.on_unsent(tx, why));
+        self.refresh();
+        retries
+    }
 }
 
 pub(crate) struct BreakevenMachine {
