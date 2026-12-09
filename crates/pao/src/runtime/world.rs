@@ -834,12 +834,11 @@ impl<S: Shadow> World<S> {
                     // Only the live world sends, and never for a simulated order; a demo
                     // session simulates, whoever its trader.
                     let sim = if self.out.session.is_none() && !self.orders[i].view.simulate {
-                        let mark = self.marks.get(tx.symbol()).copied();
                         let order = crate::persist::SavedOrder {
                             view: self.orders[i].view.clone(),
                             memory: self.orders[i].machine.memory(),
                         };
-                        self.shadow.execute_for(&info, &tx, mark, Some(order)).await
+                        self.shadow.execute_for(&info, &tx, Some(order)).await
                     } else {
                         self.shadow.simulate(&info, &tx).await
                     };

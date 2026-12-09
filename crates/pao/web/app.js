@@ -2,7 +2,7 @@ import { api, stream, alertStream, MOCK, BASE, API_REFUSED } from "./api.js";
 import { check as checkTx } from "./txcheck.js";
 import * as W from "./wallet.js";
 import { chart } from "./chart.js";
-import { tpslLegs, landed, ratchetLine, simRow, splitOrders, isStopped } from "./view.js";
+import { tpslLegs, landed, ratchetLine, simRow, splitOrders, isStopped, triggerRefusal } from "./view.js";
 
 const $ = (s, root = document) => root.querySelector(s);
 const main = $("#main");
@@ -105,6 +105,8 @@ const REFUSED = [
   [/not confirmed/, () => "The network hasn't confirmed it. Check Solscan before trying again."],
 ];
 function refusedText(raw) {
+  const trigger = triggerRefusal(raw);
+  if (trigger) return trigger;
   for (const [re, say] of REFUSED) { const m = re.exec(raw || ""); if (m) return say(m); }
   const t = plain(raw) || "a safety check stopped it";
   return t[0].toUpperCase() + t.slice(1) + (/[.!?]$/.test(t) ? "" : ".");
