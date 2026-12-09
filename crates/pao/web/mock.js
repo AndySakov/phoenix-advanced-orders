@@ -49,9 +49,14 @@ export function createMock() {
     return t;
   }
   // A small live account: closing the SOL position fits under the cap, closing the BTC one does not.
+  // `?short=1`: its SOL position is a short. `?sol=0.004`: its trading wallet holds that much SOL.
+  const short = params.get("short") === "1";
+  const feeSol = Number(params.get("sol") ?? 0.5);
   const liveT = makeTrader(LIVE_TRADER, fakeAddress("temi"), "SOL", "long");
   Object.assign(liveT, { collateral_usdc: 41.8, stops: [], positions: [
-    { symbol: "SOL", side: "long", base_lots: 7, size: 0.07, mark: marks.SOL, entry_price: marks.SOL * 0.99, unrealized_pnl_usdc: null },
+    short
+      ? { symbol: "SOL", side: "short", base_lots: 16, size: 0.16, mark: marks.SOL, entry_price: marks.SOL * 1.003, unrealized_pnl_usdc: null }
+      : { symbol: "SOL", side: "long", base_lots: 7, size: 0.07, mark: marks.SOL, entry_price: marks.SOL * 0.99, unrealized_pnl_usdc: null },
     { symbol: "BTC", side: "long", base_lots: 3, size: 0.0003, mark: marks.BTC, entry_price: marks.BTC * 0.995, unrealized_pnl_usdc: null },
   ] });
   const samples = [liveT, ...["SOL", "SOL", "BTC", "SOL", "ETH", "SOL"].map((s, i) =>
@@ -127,7 +132,8 @@ export function createMock() {
     }],
     ["GET", /^\/api\/trader\/([^/]+)$/, ([addr]) => {
       const t = traders.get(addr) || makeTrader(addr, fakeAddress(`o${addr}`));
-      return refresh(t);
+      const v = refresh(t);
+      return t.live ? { ...v, fee_wallet: { address: fakeAddress("privy"), sol: feeSol, low: feeSol < 0.01, can_send: feeSol >= 0.00051 } } : v;
     }],
     ["GET", /^\/api\/sample-traders$/, (_, __, q) => samples.filter((t) => t.positions[0].symbol === (q.get("symbol") || "SOL")).map((t) => ({ trader: t.trader, symbol: t.positions[0].symbol, side: t.positions[0].side, size: t.positions[0].size, has_stop: t.stops.length > 0 }))],
     ["POST", /^\/api\/delegate$/, (_, b) => review(b.owner, b.trader, "DelegateTrader")],
@@ -148,6 +154,10 @@ export function createMock() {
         if (shared === undefined) continue;
         const from = x.view.kind === "auto_protect" ? "a trailing stop from Auto-protect" : x.view.kind === "bracket" ? "a trailing stop from a bracket" : "a trailing stop";
         throw new Error(`${shared ? `This ${shared} position` : "This account"} already has ${from} (${x.view.order_id}). Cancel it first: two orders moving one stop on Phoenix would undo each other.`);
+      }
+      if (t.live && !b.simulate && feeSol < 0.00051) {
+        const w = fakeAddress("privy");
+        throw new Error(`the trading wallet ${w} holds ${feeSol.toFixed(6)} SOL, too little to pay for one more send: send SOL to ${w}, then arm again`);
       }
       const id = `ord-${++seq}`;
       // As the server does: a live order opens only once its first send lands; refused, it never opens.
@@ -224,6 +234,12 @@ export function createMock() {
     if (Math.random() < 0.2) {
       emit({ ...sim, ok: false, fill: null, stop_after: null, error: `Live: ${signature} landed and failed`, live: true, signature, status: "failed" });
       return false;
+    }
+    // Landed: the stop is on Phoenix now, where a fresh read of the trader finds it.
+    const o = orders.get(sim.order_id), t = o && traders.get(o.view.trader);
+    if (t && sim.stop_after != null) {
+      t.stops = [...t.stops.filter((s) => !(s.symbol === o.view.symbol && s.kind === "stop_loss")),
+        { symbol: o.view.symbol, conditional_id: 1, trigger_price: sim.stop_after, kind: "stop_loss" }];
     }
     emit({ ...sim, live: true, signature, status: "confirmed" });
     return true;

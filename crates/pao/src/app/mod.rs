@@ -62,6 +62,38 @@ impl Default for Config {
     }
 }
 
+/// A live trader's trading wallet (its position authority, which pays its sends) and that
+/// wallet's balance in lamports.
+pub type FeeWallet = Arc<
+    dyn Fn(Pubkey) -> futures::future::BoxFuture<'static, anyhow::Result<(Pubkey, u64)>>
+        + Send
+        + Sync,
+>;
+
+/// Under this the owner is told to top the trading wallet up.
+const LOW_SOL_LAMPORTS: u64 = 10_000_000;
+/// The most one send costs: two signatures and the highest priority fee Ratchet pays.
+const ONE_SEND_LAMPORTS: u64 = crate::landing::MAX_PRIORITY_FEE_LAMPORTS + 2 * 5_000;
+
+fn fee_wallet_view(wallet: Pubkey, lamports: u64) -> crate::app::types::FeeWalletView {
+    crate::app::types::FeeWalletView {
+        address: wallet.to_string(),
+        sol: lamports as f64 / 1e9,
+        low: lamports < LOW_SOL_LAMPORTS,
+        can_send: lamports >= ONE_SEND_LAMPORTS,
+    }
+}
+
+fn chain_fee_wallet() -> FeeWallet {
+    Arc::new(|trader| {
+        Box::pin(async move {
+            let rpc = crate::rpc::SolanaRpc::from_env();
+            let wallet = crate::chain::trader(&rpc, trader).await?.position_authority;
+            Ok((wallet, crate::chain::lamports(&rpc, wallet).await?))
+        })
+    })
+}
+
 #[derive(Clone)]
 pub struct AppState {
     inner: Arc<Mutex<Inner>>,
@@ -84,6 +116,7 @@ pub struct AppState {
     live: Option<Arc<crate::live::LiveConfig>>,
     /// Where orders, events and alerts are kept across restarts. `None`: memory only.
     store: Option<Arc<crate::persist::Store>>,
+    fee_wallet: FeeWallet,
 }
 
 /// Who may call: the `Host` values this server answers to (anything else is DNS
@@ -190,7 +223,14 @@ impl AppState {
             privy: None,
             live: None,
             store: None,
+            fee_wallet: chain_fee_wallet(),
         }
+    }
+
+    /// Reads live traders' trading wallets with `f` instead of from mainnet.
+    pub fn with_fee_wallet(mut self, f: FeeWallet) -> Self {
+        self.fee_wallet = f;
+        self
     }
 
     /// Checks owners with `auth` instead of reading them from mainnet.
@@ -592,20 +632,26 @@ async fn trader(
     let trader = pubkey(&trader, "trader")?;
     let metadata = crate::account::exchange_metadata().map_err(upstream)?;
     let rpc = crate::rpc::SolanaRpc::from_env();
-    crate::account::read_trader(&rpc, metadata, trader, state.app_key_for(trader).await)
-        .await
-        .map_err(upstream)?
-        .map(|v| {
-            let mut v: TraderView = v.into();
-            v.live = state.is_live(&v.trader);
-            Json(v)
-        })
-        .ok_or_else(|| {
-            ApiError(
-                StatusCode::NOT_FOUND,
-                format!("no Phoenix trader account at {trader}"),
-            )
-        })
+    let mut v: TraderView =
+        crate::account::read_trader(&rpc, metadata, trader, state.app_key_for(trader).await)
+            .await
+            .map_err(upstream)?
+            .ok_or_else(|| {
+                ApiError(
+                    StatusCode::NOT_FOUND,
+                    format!("no Phoenix trader account at {trader}"),
+                )
+            })?
+            .into();
+    v.live = state.is_live(&v.trader);
+    // A live trader's sends are paid from its trading wallet: say how much it holds.
+    if v.live {
+        match (state.fee_wallet)(trader).await {
+            Ok((wallet, lamports)) => v.fee_wallet = Some(fee_wallet_view(wallet, lamports)),
+            Err(e) => eprintln!("reading {trader}'s trading wallet: {e:#}"),
+        }
+    }
+    Ok(Json(v))
 }
 
 #[derive(Deserialize)]
@@ -740,6 +786,24 @@ async fn create_order(
     }
     let sends = !req.simulate;
     validate(&req.spec).map_err(bad)?;
+    if sends {
+        let trader = pubkey(&req.trader, "trader")?;
+        let (wallet, lamports) = (state.fee_wallet)(trader).await.map_err(|e| {
+            ApiError(
+                StatusCode::BAD_GATEWAY,
+                format!("couldn't read the trading wallet's SOL balance: {e:#}"),
+            )
+        })?;
+        if lamports < ONE_SEND_LAMPORTS {
+            return Err(ApiError(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                format!(
+                    "the trading wallet {wallet} holds {:.6} SOL, too little to pay for one more send: send SOL to {wallet}, then arm again",
+                    lamports as f64 / 1e9
+                ),
+            ));
+        }
+    }
     req.symbol = req.symbol.trim().to_ascii_uppercase();
     if req.symbol.is_empty() {
         return Err(bad("symbol is empty"));

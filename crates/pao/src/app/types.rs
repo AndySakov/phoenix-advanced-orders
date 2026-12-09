@@ -36,8 +36,21 @@ pub struct TraderView {
     pub collateral_usdc: Option<f64>,
     pub positions: Vec<PositionView>,
     pub stops: Vec<StopView>,
+    /// A live trader's trading wallet, which pays for its sends.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fee_wallet: Option<FeeWalletView>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub stub: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct FeeWalletView {
+    pub address: String,
+    pub sol: f64,
+    /// Under 0.01 SOL: time to top it up.
+    pub low: bool,
+    /// Holds enough for one more send at the highest priority fee Ratchet pays.
+    pub can_send: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
