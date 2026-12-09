@@ -323,8 +323,14 @@ impl Store {
                         }
                         Err(e) => self.report(format!("order {id} doesn't parse ({e}); skipped")),
                     }
-                    if let Some(h) = held.and_then(|h| serde_json::from_str(&h).ok()) {
-                        out.held.insert(id.clone(), h);
+                    match held.map(|h| serde_json::from_str(&h)) {
+                        Some(Ok(h)) => {
+                            out.held.insert(id.clone(), h);
+                        }
+                        Some(Err(e)) => self.report(format!(
+                            "order {id}'s held sends don't parse ({e}); a close it held isn't sent"
+                        )),
+                        None => {}
                     }
                     if let Some(m) = memory.and_then(|m| serde_json::from_str(&m).ok()) {
                         out.memory.insert(id, m);

@@ -120,6 +120,17 @@ fn held_sends_are_kept_until_cleared() {
     s.put_held("ord-1", None);
     assert!(s.runtime().held.is_empty());
     assert_eq!(s.problems(), Vec::<String>::new());
+    s.db()
+        .execute("UPDATE orders SET held = '{}' WHERE order_id = 'ord-1'", [])
+        .unwrap();
+    assert!(s.runtime().held.is_empty());
+    assert_eq!(
+        s.problems(),
+        [
+            "order ord-1's held sends don't parse (missing field `since_ms` at line 1 column 2); \
+          a close it held isn't sent"
+        ]
+    );
 }
 
 #[test]
