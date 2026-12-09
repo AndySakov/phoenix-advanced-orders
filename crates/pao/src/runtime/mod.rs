@@ -471,6 +471,17 @@ pub trait Shadow {
     async fn execute(&self, who: &TraderInfo, tx: &Tx, _mark: Option<u64>) -> SimResult {
         self.simulate(who, tx).await
     }
+    /// [`Shadow::execute`] for `order`, whose state a live send records with its signature,
+    /// in one transaction, before it is sent.
+    async fn execute_for(
+        &self,
+        who: &TraderInfo,
+        tx: &Tx,
+        mark: Option<u64>,
+        _order: Option<crate::persist::SavedOrder>,
+    ) -> SimResult {
+        self.execute(who, tx, mark).await
+    }
     /// How `trader`'s send `signature`, which might still land, settled once it has:
     /// `Some(true)` landed (and didn't fail), `Some(false)` never will or failed; `None` not
     /// yet.

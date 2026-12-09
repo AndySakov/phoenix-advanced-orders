@@ -231,6 +231,7 @@ impl ChainShadow {
         tx: &Tx,
         shadow: SimResult,
         mark: Option<u64>,
+        order: Option<crate::persist::SavedOrder>,
     ) -> SimResult {
         if !shadow.ok {
             let why = match &shadow.error {
@@ -240,7 +241,7 @@ impl ChainShadow {
             return refused_sim(shadow, Outcome::refused(why));
         }
         let (ticket, ixs, signer) = match self.prepare_live(live, who, tx, mark).await {
-            Ok(Ok(p)) => p,
+            Ok(Ok((ticket, ixs, signer))) => (ticket.for_order(order), ixs, signer),
             Ok(Err(o)) => return refused_sim(shadow, o),
             Err(e) => return refused_sim(shadow, Outcome::refused(format!("{e:#}"))),
         };
@@ -623,6 +624,16 @@ impl Shadow for ChainShadow {
     }
 
     async fn execute(&self, who: &TraderInfo, tx: &Tx, mark: Option<u64>) -> SimResult {
+        self.execute_for(who, tx, mark, None).await
+    }
+
+    async fn execute_for(
+        &self,
+        who: &TraderInfo,
+        tx: &Tx,
+        mark: Option<u64>,
+        order: Option<crate::persist::SavedOrder>,
+    ) -> SimResult {
         match &self.live {
             Some(live) if live.gate.lock().await.config().is_live(&who.trader) => {
                 // The cached read can be stale (a stop placed in Phoenix's UI creates the
@@ -641,7 +652,7 @@ impl Shadow for ChainShadow {
                 }
                 let tx = &cancel_only_live_stops(tx, &fresh);
                 let shadow = self.simulate(&fresh, tx).await;
-                self.send_live(live, &fresh, tx, shadow, mark).await
+                self.send_live(live, &fresh, tx, shadow, mark, order).await
             }
             _ => self.simulate(who, tx).await,
         }

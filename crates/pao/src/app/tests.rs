@@ -44,8 +44,16 @@ fn auth_with(
     owner_now: Arc<Mutex<solana_pubkey::Pubkey>>,
     lookups: Arc<std::sync::atomic::AtomicUsize>,
 ) -> Arc<auth::Auth> {
+    Arc::new(auth_keyed(clock, owner_now, lookups))
+}
+
+fn auth_keyed(
+    clock: Arc<std::sync::atomic::AtomicU64>,
+    owner_now: Arc<Mutex<solana_pubkey::Pubkey>>,
+    lookups: Arc<std::sync::atomic::AtomicUsize>,
+) -> auth::Auth {
     let wallets = owner_now.clone();
-    Arc::new(auth::Auth::new(
+    auth::Auth::new(
         Arc::new(move |t| {
             lookups.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let o = *owner_now.lock().unwrap();
@@ -69,7 +77,7 @@ fn auth_with(
             })
         }),
         Arc::new(move || clock.load(std::sync::atomic::Ordering::SeqCst)),
-    ))
+    )
 }
 
 fn test_auth() -> Arc<auth::Auth> {
@@ -2111,6 +2119,40 @@ fn the_trading_wallet_is_low_under_a_hundredth_of_a_sol() {
     assert_eq!((v.low, v.can_send), (true, false));
 }
 
+#[tokio::test]
+async fn a_restart_keeps_the_fees_ledger_and_who_placed_each_order() {
+    let dir = crate::persist::test_dir("app-restart");
+    let store = Arc::new(crate::persist::Store::open(&dir).unwrap());
+    store.add_fill(&crate::fees::LedgerEntry {
+        order_id: "ord-1".into(),
+        trader: TRADER.into(),
+        session: None,
+        symbol: "SOL".into(),
+        ts_ms: 1,
+        fill: crate::fees::Fill {
+            lots: 1_811,
+            avg_price: 57.56,
+            quote_usdc: 1042.4116,
+            phoenix_fee_usdc: 0.32836,
+            builder_fee_usdc: 0.521041,
+        },
+    });
+    store.save_order_clients(&BTreeMap::from([(
+        "ord-1".to_string(),
+        "203.0.113.7".to_string(),
+    )]));
+    drop(store);
+    let state = fees_state().with_store(Arc::new(crate::persist::Store::open(&dir).unwrap()));
+    assert_eq!(
+        state.inner.lock().unwrap().placed_by,
+        BTreeMap::from([("ord-1".to_string(), "203.0.113.7".to_string())])
+    );
+    let app = router(state, std::path::Path::new("/nonexistent"));
+    let (_, body) = call(&app, "GET", "/api/fees", None).await;
+    assert_eq!(body["fills"], 1);
+    assert_eq!(body["simulated_builder_fees_usdc"], 0.521041);
+}
+
 fn app_on(auth: Arc<auth::Auth>) -> Router {
     router(
         AppState::new(
@@ -2129,15 +2171,28 @@ fn state_dir(name: &str) -> std::path::PathBuf {
     d
 }
 
-/// The server as it starts in production: its sessions' key and sign-outs kept in `dir`.
+/// The server as it starts in production: its sessions' key in the database in `dir`, and
+/// sign-outs kept in `dir`.
 fn restarted(dir: &std::path::Path, clock: Arc<std::sync::atomic::AtomicU64>) -> Router {
-    let auth = auth_with(
+    let key = crate::persist::Store::open(dir)
+        .unwrap()
+        .session_key(auth::random_bytes)
+        .unwrap();
+    app_on(Arc::new(keyed_in(dir, clock, key)))
+}
+
+fn keyed_in(
+    dir: &std::path::Path,
+    clock: Arc<std::sync::atomic::AtomicU64>,
+    key: [u8; 32],
+) -> auth::Auth {
+    auth_keyed(
         clock,
         Arc::new(Mutex::new(owner().pubkey())),
         Arc::default(),
-    );
-    let auth = Arc::try_unwrap(auth).ok().unwrap().keep_in(dir).unwrap();
-    app_on(Arc::new(auth))
+    )
+    .keep_in(dir, key)
+    .unwrap()
 }
 
 /// A restart signs nobody out: the key is kept, 0600, and the new server accepts the cookie.
@@ -2149,10 +2204,14 @@ async fn a_session_survives_a_restart() {
     let after = restarted(&dir, clock.clone());
     let (status, body) = arm_as(&after, &with_cookie(&token)).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        !dir.join("session.key").exists(),
+        "the key lives in the database"
+    );
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        let mode = std::fs::metadata(dir.join("session.key"))
+        let mode = std::fs::metadata(dir.join("ratchet.db"))
             .unwrap()
             .permissions()
             .mode();
@@ -2287,7 +2346,28 @@ fn an_unreadable_sign_out_list_fails_closed() {
     ))
     .ok()
     .unwrap();
-    assert!(auth.keep_in(&dir).is_err());
+    assert!(auth.keep_in(&dir, [0; 32]).is_err());
+}
+
+/// The key an earlier version kept in `session.key` is imported into the database once:
+/// its sessions survive the upgrade, and the file is no longer needed.
+#[tokio::test]
+async fn a_session_key_kept_in_a_file_is_imported_once() {
+    let dir = state_dir("import");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("session.key"), "5a".repeat(32)).unwrap();
+    let clock = Arc::new(std::sync::atomic::AtomicU64::new(1_800_000_000_000));
+    let old = app_on(Arc::new(keyed_in(
+        &state_dir("import-old"),
+        clock.clone(),
+        [0x5a; 32],
+    )));
+    let token = signed_in(&old).await;
+    let (status, body) = arm_as(&restarted(&dir, clock.clone()), &with_cookie(&token)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    std::fs::remove_file(dir.join("session.key")).unwrap();
+    let (status, body) = arm_as(&restarted(&dir, clock), &with_cookie(&token)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
 }
 
 /// The owner's page settings live on the server, owner-only, and outlive a restart.

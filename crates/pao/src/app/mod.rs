@@ -104,6 +104,8 @@ pub struct AppState {
     demos: Arc<limit::Slots>,
     streams: Arc<limit::Slots>,
     ledger: Arc<Mutex<crate::fees::Ledger>>,
+    /// Where the live world's fills are kept, once [`AppState::with_store`] gives a store.
+    fills_store: Arc<std::sync::OnceLock<Arc<crate::persist::Store>>>,
     /// Each trader's last events, for a page that loads after them.
     history: Arc<Mutex<events::History>>,
     /// Owner sign-in: what changes a trader's orders or alerts needs its owner's session.
@@ -249,12 +251,18 @@ impl AppState {
     /// `runtime` holds and runs the orders and demos.
     pub fn new(app_key: Pubkey, access: Access, runtime: crate::runtime::Runtime) -> Self {
         let ledger = Arc::new(Mutex::new(crate::fees::Ledger::default()));
-        tokio::spawn(record_fills(runtime.published(), ledger.clone()));
+        let fills_store = Arc::new(std::sync::OnceLock::new());
+        tokio::spawn(record_fills(
+            runtime.published(),
+            ledger.clone(),
+            fills_store.clone(),
+        ));
         let history = Arc::new(Mutex::new(events::History::default()));
         tokio::spawn(events::record(runtime.published(), history.clone()));
         Self {
             inner: Arc::default(),
             ledger,
+            fills_store,
             history,
             auth: Arc::new(auth::Auth::mainnet()),
             builder: Arc::new(crate::fees::StatusCache::new(
@@ -301,6 +309,19 @@ impl AppState {
     /// The runtime keeps its orders in the same store.
     pub fn with_store(mut self, store: Arc<crate::persist::Store>) -> Self {
         *self.history.lock().expect("lock") = events::History::restored(store.clone());
+        {
+            let mut ledger = self.ledger.lock().expect("lock");
+            let since_start = std::mem::take(&mut *ledger);
+            for e in store
+                .fills()
+                .into_iter()
+                .chain(since_start.entries().cloned())
+            {
+                ledger.record(e);
+            }
+        }
+        let _ = self.fills_store.set(store.clone());
+        self.inner.lock().expect("unpoisoned").placed_by = store.order_clients();
         self.store = Some(store);
         self
     }
@@ -549,8 +570,10 @@ pub async fn serve(config: Config) -> anyhow::Result<()> {
         )?
         .with_shared_privy(privy)
         .with_live(live.clone())
-        // Sessions are signed with a key kept beside the orders: a restart signs nobody out.
-        .with_auth(Arc::new(auth::Auth::mainnet().keep_in(store.dir())?))
+        // Sessions are signed with a key kept in the database: a restart signs nobody out.
+        .with_auth(Arc::new(
+            auth::Auth::mainnet().keep_in(store.dir(), store.session_key(auth::random_bytes)?)?,
+        ))
         .with_prefs_dir(store.dir().to_path_buf())
         .with_store(store);
     // The first sample scan takes about 30 s on public RPC: start it now so it's cached by the
@@ -962,6 +985,9 @@ async fn create_order(
             .collect();
         inner.placed_by.retain(|id, _| known.contains(id));
         inner.placed_by.insert(id.clone(), client.0.clone());
+        if let Some(store) = &state.store {
+            store.save_order_clients(&inner.placed_by);
+        }
     }
     drop(arming);
     // A live order opens only once its first send lands: wait for that, up to PLACE_WAIT.
@@ -1232,12 +1258,18 @@ async fn stream(
 async fn record_fills(
     mut published: tokio::sync::broadcast::Receiver<crate::runtime::Published>,
     ledger: Arc<Mutex<crate::fees::Ledger>>,
+    store: Arc<std::sync::OnceLock<Arc<crate::persist::Store>>>,
 ) {
     use tokio::sync::broadcast::error::RecvError;
     let mut symbols = BTreeMap::new();
     loop {
         match published.recv().await {
-            Ok(p) => record_fill(&mut ledger.lock().expect("lock"), &mut symbols, p),
+            Ok(p) => {
+                let entry = record_fill(&mut ledger.lock().expect("lock"), &mut symbols, p);
+                if let (Some(e), Some(store)) = (entry, store.get()) {
+                    store.add_fill(&e);
+                }
+            }
             Err(RecvError::Lagged(_)) => {}
             Err(RecvError::Closed) => return,
         }
@@ -1250,32 +1282,37 @@ fn record_fill(
     ledger: &mut crate::fees::Ledger,
     symbols: &mut BTreeMap<String, String>,
     p: crate::runtime::Published,
-) {
+) -> Option<crate::fees::LedgerEntry> {
     match p.event {
         Event::Order { order } => {
             symbols.insert(order.order_id, order.symbol);
+            None
         }
         Event::Sim {
             order_id,
             fill: Some(f),
             ..
-        } => ledger.record(crate::fees::LedgerEntry {
-            symbol: symbols.get(&order_id).cloned().unwrap_or_default(),
-            trader: p.trader.unwrap_or_default(),
-            session: p.session,
-            order_id,
-            ts_ms: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
-            fill: crate::fees::Fill {
-                lots: f.lots,
-                avg_price: f.avg_price,
-                quote_usdc: f.quote_usdc,
-                phoenix_fee_usdc: f.phoenix_fee_usdc,
-                builder_fee_usdc: f.builder_fee_usdc,
-            },
-        }),
-        _ => {}
+        } => {
+            let entry = crate::fees::LedgerEntry {
+                symbol: symbols.get(&order_id).cloned().unwrap_or_default(),
+                trader: p.trader.unwrap_or_default(),
+                session: p.session,
+                order_id,
+                ts_ms: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
+                fill: crate::fees::Fill {
+                    lots: f.lots,
+                    avg_price: f.avg_price,
+                    quote_usdc: f.quote_usdc,
+                    phoenix_fee_usdc: f.phoenix_fee_usdc,
+                    builder_fee_usdc: f.builder_fee_usdc,
+                },
+            };
+            ledger.record(entry.clone());
+            Some(entry)
+        }
+        _ => None,
     }
 }
 

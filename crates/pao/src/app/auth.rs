@@ -108,11 +108,11 @@ impl Auth {
         }
     }
 
-    /// Signs with the key in `dir/session.key` (made, 0600, if missing) and keeps sign-outs
-    /// in `dir/signed-out`, so both outlive a restart.
-    pub fn keep_in(mut self, dir: &std::path::Path) -> anyhow::Result<Self> {
+    /// Signs sessions with `key` (the database's: see [`crate::persist::Store::session_key`])
+    /// and keeps sign-outs in `dir/signed-out`, so both outlive a restart.
+    pub fn keep_in(mut self, dir: &std::path::Path, key: [u8; 32]) -> anyhow::Result<Self> {
         std::fs::create_dir_all(dir)?;
-        self.key = load_key(&dir.join("session.key"))?;
+        self.key = key;
         let file = dir.join("signed-out");
         let now = (self.clock)();
         // Fails closed: a sign-out list that can't be read would revive signed-out sessions.
@@ -447,23 +447,6 @@ struct Claims {
     a: u64,
 }
 
-/// The 32-byte key in `path`, made from the OS RNG and written 0600 when there is none.
-fn load_key(path: &std::path::Path) -> anyhow::Result<[u8; 32]> {
-    if let Ok(text) = std::fs::read_to_string(path) {
-        let b: Vec<u8> = (0..text.trim().len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(text.trim().get(i..i + 2).unwrap_or("zz"), 16))
-            .collect::<Result<_, _>>()
-            .map_err(|_| anyhow::anyhow!("{} isn't a hex key", path.display()))?;
-        return b
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("{} isn't a 32-byte key", path.display()));
-    }
-    let key = random_bytes();
-    write_private(path, &hex(&key))?;
-    Ok(key)
-}
-
 /// Writes `text` to `path`, readable by this user only, by way of a temporary file.
 pub(crate) fn write_private(path: &std::path::Path, text: &str) -> std::io::Result<()> {
     use std::io::Write as _;
@@ -629,7 +612,7 @@ fn iso(ms: u64) -> String {
 }
 
 /// 32 random bytes: a fresh keypair's secret seed, drawn from the OS RNG.
-fn random_bytes() -> [u8; 32] {
+pub(super) fn random_bytes() -> [u8; 32] {
     solana_keypair::Keypair::new().secret_bytes()[..32]
         .try_into()
         .expect("32 bytes")

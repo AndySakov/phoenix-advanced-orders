@@ -196,6 +196,29 @@ impl ScaleOut {
         Ok(chunks)
     }
 
+    /// Which of `id`'s levels fired, nearest-first.
+    pub fn fired(&self, id: &str) -> Vec<bool> {
+        self.runs.get(id).map_or_else(Vec::new, |r| r.fired.clone())
+    }
+
+    /// Takes back the levels of `id` an earlier run saw fire: they never fire again.
+    pub fn recall_fired(&mut self, id: &str, fired: &[bool]) {
+        let Some(run) = self.runs.get_mut(id) else {
+            return;
+        };
+        let mut gone = Vec::new();
+        for (k, f) in fired.iter().enumerate().take(run.fired.len()) {
+            if *f {
+                run.fired[k] = true;
+                gone.push(level_id(id, k));
+            }
+        }
+        run.done = run.levels_left() == 0;
+        for l in gone {
+            self.book.set_state(&l, State::Filled);
+        }
+    }
+
     pub fn order(&self, id: &str) -> Option<&ScaleOutOrder> {
         self.runs.get(id).map(|r| &r.order)
     }

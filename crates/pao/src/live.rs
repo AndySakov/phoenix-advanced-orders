@@ -430,6 +430,8 @@ pub struct Ticket {
     check: Check,
     config: LiveConfig,
     store: Option<Arc<crate::persist::Store>>,
+    /// The order sending, as it is now: committed with the send's record.
+    order: Option<crate::persist::SavedOrder>,
 }
 
 impl Ticket {
@@ -437,17 +439,25 @@ impl Ticket {
         self.check.trader
     }
 
-    /// Records the signed transaction's signature before it is sent, so a restart knows it
-    /// may still land. `Err`: it isn't on disk, so it must not be sent.
+    /// The order sending this transaction, saved with its record.
+    pub fn for_order(mut self, order: Option<crate::persist::SavedOrder>) -> Self {
+        self.order = order;
+        self
+    }
+
+    /// Records the signed transaction's signature, with the order sending it, in one
+    /// transaction before it is sent, so a restart knows it may still land. `Err`: it isn't
+    /// committed, so it must not be sent.
     pub fn record(&self, signature: &str, last_valid_block_height: u64) -> anyhow::Result<()> {
         match &self.store {
             Some(store) => store
-                .put_pending(
+                .record_send(
                     &self.trader().to_string(),
-                    crate::persist::PendingSend {
+                    &crate::persist::PendingSend {
                         signature: signature.to_string(),
                         last_valid_block_height,
                     },
+                    self.order.as_ref(),
                 )
                 .map_err(|e| anyhow::anyhow!("couldn't record the send before sending: {e:#}")),
             None => Ok(()),
@@ -598,6 +608,11 @@ impl Gate {
                 }
             }
         }
+        for (t, sends) in store.live_sends(now_ms.saturating_sub(HOUR_MS)) {
+            if let Ok(trader) = t.parse() {
+                self.sent.insert(trader, sends.into_iter().collect());
+            }
+        }
         if unknown || store.pending_unreadable() {
             self.blind_until_ms = now_ms + BLIND_MS;
         }
@@ -653,11 +668,15 @@ impl Gate {
             ));
         }
         window.push_back(now_ms);
+        if let Some(store) = &self.store {
+            store.add_live_send(&trader.to_string(), now_ms, now_ms.saturating_sub(HOUR_MS));
+        }
         self.in_flight.insert(trader);
         Ok(Ticket {
             check: check.clone(),
             config: self.config.clone(),
             store: self.store.clone(),
+            order: None,
         })
     }
 

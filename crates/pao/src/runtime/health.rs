@@ -386,6 +386,15 @@ impl FundingOrder {
     }
 }
 
+/// What a liquidation buffer keeps across a restart.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct BufferMemory {
+    /// Trims made (the steps taken).
+    trims: u32,
+    /// Trims that failed in simulation.
+    failed: u32,
+}
+
 impl Machine for BufferOrder {
     fn on_mark(&mut self, ctx: &Ctx<'_>, tick: &MarkTick, mark: u64) -> Vec<Intent> {
         BufferOrder::on_mark(self, ctx, tick, mark)
@@ -396,6 +405,32 @@ impl Machine for BufferOrder {
     fn state(&self) -> (OrderState, String) {
         BufferOrder::state(self)
     }
+    fn memory(&self) -> Option<serde_json::Value> {
+        let m = BufferMemory {
+            trims: self.machine.trims(),
+            failed: self.failed,
+        };
+        (m.trims > 0 || m.failed > 0)
+            .then(|| serde_json::to_value(m).ok())
+            .flatten()
+    }
+    fn recall(&mut self, memory: &serde_json::Value) {
+        if let Ok(m) = serde_json::from_value::<BufferMemory>(memory.clone()) {
+            self.machine.recall(m.trims);
+            self.failed = m.failed;
+        }
+    }
+}
+
+/// What a funding guard keeps across a restart.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct FundingMemory {
+    /// When the cost went over the threshold, while the clock runs (Unix ms).
+    above_since_ms: Option<u64>,
+    /// Closes sent.
+    attempts: u32,
+    /// Closes that failed in simulation.
+    failed: u32,
 }
 
 impl Machine for FundingOrder {
@@ -407,6 +442,23 @@ impl Machine for FundingOrder {
     }
     fn state(&self) -> (OrderState, String) {
         FundingOrder::state(self)
+    }
+    fn memory(&self) -> Option<serde_json::Value> {
+        let m = FundingMemory {
+            above_since_ms: self.machine.above_since_ms(),
+            attempts: self.machine.attempts(),
+            failed: self.failed,
+        };
+        (m.above_since_ms.is_some() || m.attempts > 0 || m.failed > 0)
+            .then(|| serde_json::to_value(m).ok())
+            .flatten()
+    }
+    fn recall(&mut self, memory: &serde_json::Value) {
+        if let Ok(m) = serde_json::from_value::<FundingMemory>(memory.clone()) {
+            self.machine.recall(m.above_since_ms, m.attempts);
+            self.above_since = m.above_since_ms;
+            self.failed = m.failed;
+        }
     }
 }
 
