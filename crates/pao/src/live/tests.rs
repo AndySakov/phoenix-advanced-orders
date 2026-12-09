@@ -43,6 +43,7 @@ fn close_check() -> Check {
             read_at: 1_000,
         }),
         conditional_orders: Vec::new(),
+        cancels: Vec::new(),
         resting_after: Some(Vec::new()),
         notional_bound_usdc: 10.0,
         simulated_fill_usdc: 9.9,
@@ -1527,4 +1528,149 @@ async fn a_mark_the_rpc_could_not_read_at_signing_is_tried_again() {
         )
     );
     assert!(privy.signed.into_inner().unwrap().is_empty());
+}
+
+/// A whole close of the 482-lot long behind a cancel of its crossed stop (index 1), cleared
+/// with a full fill, then signed when the final simulation leaves `after` lots.
+async fn sign_a_whole_close_that_cancels_the_stop(
+    after: i64,
+) -> (Vec<Vec<u8>>, anyhow::Result<Landed>) {
+    let store = crate::executor::store_from_json(
+        &std::fs::read(format!("{ROOT}/data/exchange/snapshot.json")).unwrap(),
+    )
+    .unwrap();
+    let ex = Executor::new(metadata(), store, crate::executor::our_builder());
+    let who = Delegation {
+        trader_account: temi(),
+        signer: wallet(),
+        subaccount_index: 0,
+    };
+    let mut ixs = vec![ex.cancel_stop(who, metadata(), "SOL", 1).unwrap()];
+    ixs.extend(close_attempt_ixs(482).await);
+    let tx = Tx::Close {
+        symbol: "SOL".into(),
+        side: PositionSide::Long,
+        base_lots: 482,
+        mark: 6_000,
+        client_order_id: 9,
+    };
+    let mut gate = Gate::new(config());
+    let wire = FakeWire::ok(0);
+    let ticket = prepare(
+        &mut gate,
+        &wire,
+        &Attempt {
+            trader: temi(),
+            signer: wallet(),
+            tx: &tx,
+            ixs: ixs.clone(),
+            before: 482,
+            asset_id: 0,
+            notional_bound_usdc: 10.0,
+        },
+    )
+    .await
+    .unwrap_or_else(|o| panic!("a full fill clears: {o:?}"));
+    let sim = RecordingSim {
+        sim: LiveSim {
+            position_after: Some(after),
+            ..wire.sim.clone()
+        },
+        seen: Default::default(),
+    };
+    let privy = RecordingSigner::default();
+    let landed = crate::landing::land_with(
+        &FakeLandingRpc::default(),
+        &SimulateFirst {
+            ticket: &ticket,
+            sim: &sim,
+            signer: &privy,
+        },
+        |h: Hash| live_transaction(&ixs, wallet(), h),
+        crate::landing::Timing {
+            poll: std::time::Duration::from_millis(1),
+            attempt_deadline: std::time::Duration::from_secs(1),
+        },
+    )
+    .await;
+    (privy.signed.into_inner().unwrap(), landed)
+}
+
+/// The book thinned between the shadow simulation and signing: the IOC would fill 382 of the
+/// 482 lots with the stop already cancelled. The final simulation catches it and nothing is
+/// signed, so the stop stays on what the close can't take.
+#[tokio::test]
+async fn a_close_that_cancels_the_stop_isnt_signed_if_it_would_fill_short() {
+    let (signed, landed) = sign_a_whole_close_that_cancels_the_stop(0).await;
+    assert_eq!(landed.unwrap().status, Status::Confirmed);
+    assert_eq!(signed.len(), 1);
+    let (signed, landed) = sign_a_whole_close_that_cancels_the_stop(100).await;
+    let e = format!("{:#}", landed.unwrap_err());
+    assert!(
+        e.contains(
+            "refused to sign the final transaction: the close cancels the position's stop but \
+             would leave 100 of 482 lots open without it: its IOC fills short"
+        ),
+        "{e}"
+    );
+    assert!(signed.is_empty());
+}
+
+#[test]
+fn a_close_that_cancels_a_stop_must_leave_the_position_flat() {
+    let c = Check {
+        cancels: vec![1],
+        ..close_check()
+    };
+    assert_eq!(
+        check_limits(&config(), &c),
+        Err(
+            "the close cancels the position's stop but would leave 382 of 482 lots open \
+             without it: its IOC fills short"
+                .into()
+        )
+    );
+    let flat = Check {
+        after: Some(0),
+        close_lots: Some(482),
+        market_orders: vec![MarketOrder {
+            base_lots: 482,
+            ..c.market_orders[0]
+        }],
+        ..c
+    };
+    assert_eq!(check_limits(&config(), &flat), Ok(()));
+    // A partial close cancels nothing and may leave lots.
+    assert_eq!(check_limits(&config(), &close_check()), Ok(()));
+}
+
+#[tokio::test]
+async fn a_cancel_is_decoded_with_its_index() {
+    let store = crate::executor::store_from_json(
+        &std::fs::read(format!("{ROOT}/data/exchange/snapshot.json")).unwrap(),
+    )
+    .unwrap();
+    let ex = Executor::new(metadata(), store, crate::executor::our_builder());
+    let who = Delegation {
+        trader_account: temi(),
+        signer: wallet(),
+        subaccount_index: 0,
+    };
+    let mut ixs = vec![
+        ex.cancel_stop(who, metadata(), "SOL", 3).unwrap(),
+        ex.cancel_stop(who, metadata(), "SOL", 7).unwrap(),
+    ];
+    ixs.extend(close_attempt_ixs(10).await);
+    let tx = wire(&live_transaction(
+        &ixs,
+        wallet(),
+        Hash::new_from_array([3; 32]),
+    ));
+    assert_eq!(cancelled_orders(&tx), Ok(vec![3, 7]));
+    let close = wire(&live_transaction(
+        &close_attempt_ixs(10).await,
+        wallet(),
+        Hash::new_from_array([3; 32]),
+    ));
+    assert_eq!(cancelled_orders(&close), Ok(Vec::new()));
 }

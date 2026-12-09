@@ -21,6 +21,8 @@ pub(crate) struct Ctx<'a> {
     /// The trader's take-profit-only orders on chain as last read (see
     /// [`TraderInfo::take_profits`]).
     pub take_profits: &'a super::TakeProfits,
+    /// The trader's position sequence numbers as last read (see [`TraderInfo::sequences`]).
+    pub sequences: &'a BTreeMap<String, u8>,
     /// Phoenix's margin and funding for the trader, for kinds that act on them.
     pub health: Option<&'a super::HealthRead>,
     /// When the mark being handled arrived (Unix milliseconds): the wall clock live, the
@@ -154,6 +156,7 @@ pub(crate) fn build(
                 resize_after: 0,
                 own: None,
                 backstop: None,
+                backstop_for: None,
                 state: OrderState::Armed,
                 detail,
             }))
@@ -306,6 +309,9 @@ struct TrailingOrder {
     /// The trigger of the last stop this order landed on chain, this run or an earlier one.
     own: Option<u64>,
     backstop: Option<Backstop>,
+    /// The sequence number of the position the backstop was armed for: it never closes
+    /// another.
+    backstop_for: Option<u8>,
     state: OrderState,
     detail: String,
 }
@@ -521,6 +527,7 @@ impl Machine for TrailingOrder {
                             ),
                         ));
                         self.backstop = Some(Backstop::new(self.side, slot, self.backstop_slots));
+                        self.backstop_for = ctx.sequences.get(&self.symbol).copied();
                     }
                     Step::Breached { slot, mark, stop } => {
                         self.state = OrderState::Fired;
@@ -538,6 +545,7 @@ impl Machine for TrailingOrder {
                             out.push(self.close(open, mark, slot));
                         }
                         self.backstop = Some(Backstop::new(self.side, slot, self.backstop_slots));
+                        self.backstop_for = ctx.sequences.get(&self.symbol).copied();
                     }
                     Step::NewHigh { .. } | Step::Backstop { .. } | Step::Closed { .. } => {}
                 }
@@ -545,6 +553,23 @@ impl Machine for TrailingOrder {
             if !out.iter().any(|i| matches!(i, Intent::Tx(_))) {
                 out.extend(self.resize(ctx, tick.slot));
             }
+        }
+        if self.backstop.is_some()
+            && let (Some(armed), Some(&now)) = (self.backstop_for, ctx.sequences.get(&self.symbol))
+            && armed != now
+        {
+            self.backstop = None;
+            self.state = OrderState::Done;
+            self.detail = "position closed: the one open now is another".into();
+            out.push(step(
+                "closed",
+                format!(
+                    "the {} position the stop protected was closed and another opened since: \
+                     the backstop leaves the new one alone",
+                    self.symbol
+                ),
+            ));
+            return out;
         }
         if let Some(b) = self.backstop.as_mut() {
             let position = ctx.positions.get(&self.symbol).copied().unwrap_or(0);

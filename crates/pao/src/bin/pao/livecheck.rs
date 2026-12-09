@@ -350,6 +350,7 @@ pub async fn run(args: Vec<String>) -> anyhow::Result<()> {
                         mark: sim.mark,
                         conditional_orders: pao::live::conditional_orders(&bytes)
                             .unwrap_or_default(),
+                        cancels: pao::live::cancelled_orders(&bytes).unwrap_or_default(),
                         resting_after: sim.resting_after.clone(),
                         notional_bound_usdc: shadow.notional_bound(tx, before.unsigned_abs())?,
                         simulated_fill_usdc: sim.fill_usdc,
@@ -446,6 +447,7 @@ mod tests {
             stops: BTreeMap::new(),
             take_profits: BTreeMap::new(),
             entries: BTreeMap::new(),
+            sequences: BTreeMap::new(),
             conditional_orders: true,
         };
         let shadow = shadow();

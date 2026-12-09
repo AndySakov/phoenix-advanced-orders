@@ -3385,6 +3385,7 @@ fn a_trail_resumed_over_its_own_stop_says_so() {
         marks: &marks,
         positions: &info.positions,
         take_profits: &info.take_profits,
+        sequences: &info.sequences,
         health: None,
         now_ms: 0,
     };
@@ -3751,5 +3752,159 @@ async fn a_take_profit_ladder_on_a_flipped_position_stops_with_an_error() {
             "the SOL position flipped to -30 lots: the take-profit ladder was for the other \
              side and stops. Its legs stay on Phoenix: cancel them there"
         )
+    );
+}
+
+/// A live trailing stop over the trader's stop #3 at 60.06 on a 16-lot SOL short (position
+/// sequence 4) crosses at 60.06. Before the backstop is due the chain shows a 7-lot short with
+/// sequence `sequence`. Returns the closes it sent and the steps after the crossing.
+async fn backstop_after_a_crossing(sequence: u8) -> (Vec<Tx>, Vec<String>) {
+    let mut fake = Fake::new(true);
+    fake.live = true;
+    fake.placed = Some(confirmed());
+    fake.info.get_mut().positions = BTreeMap::from([("SOL".to_string(), -16)]);
+    fake.info.get_mut().stops = BTreeMap::from([("SOL".to_string(), vec![(3, 6006)])]);
+    fake.info.get_mut().sequences = BTreeMap::from([("SOL".to_string(), 4)]);
+    let fake = Rc::new(fake);
+    let (mut world, mut rx) = live_world(fake.clone());
+    world
+        .add(
+            live_order(OrderSpec::Trailing {
+                trail_bps: 80,
+                min_step_ticks: 5,
+                min_interval_slots: 25,
+                backstop_slots: 20,
+            }),
+            0,
+        )
+        .await
+        .unwrap();
+    world.on_tick(&sol(1_000, 59.60), 1_000).await;
+    world.on_tick(&sol(1_001, 60.06), 1_100).await;
+    while rx.try_recv().is_ok() {}
+    {
+        let mut info = fake.info.borrow_mut();
+        info.positions.insert("SOL".into(), -7);
+        info.stops.clear();
+        info.sequences.insert("SOL".into(), sequence);
+    }
+    world.on_tick(&sol(1_021, 60.10), 5_000).await;
+    let mut steps = Vec::new();
+    while let Ok(p) = rx.try_recv() {
+        if let Event::Step { step, detail, .. } = p.event {
+            steps.push(format!("{step}: {detail}"));
+        }
+    }
+    let closes = fake
+        .sims
+        .borrow()
+        .iter()
+        .filter(|t| matches!(t, Tx::Close { .. }))
+        .cloned()
+        .collect();
+    (closes, steps)
+}
+
+/// The keeper's fill closed the 16-lot short and the trader opened a 7-lot short at once:
+/// Phoenix's position sequence moved on, so the backstop leaves the new short alone.
+#[tokio::test]
+async fn the_backstop_never_closes_a_position_opened_after_its_stop_filled() {
+    let (closes, steps) = backstop_after_a_crossing(5).await;
+    assert_eq!(closes, vec![]);
+    assert_eq!(
+        steps,
+        vec![
+            "closed: the SOL position the stop protected was closed and another opened since: \
+             the backstop leaves the new one alone"
+        ]
+    );
+}
+
+/// The same 7 lots, but the keeper filled 9 of the 16 (same sequence): the backstop closes
+/// them.
+#[tokio::test]
+async fn the_backstop_closes_what_the_keeper_left_of_its_own_position() {
+    let (closes, _) = backstop_after_a_crossing(4).await;
+    assert_eq!(
+        closes,
+        vec![Tx::Close {
+            symbol: "SOL".into(),
+            side: PositionSide::Short,
+            base_lots: 7,
+            mark: 6010,
+            client_order_id: 1_021,
+        }]
+    );
+}
+
+/// Level 1 of the live ladder (241 lots at 62) fires with its leg on chain as index 2. The
+/// backstop finds the leg still there: it cancels it, in a transaction of its own, and only
+/// closes once that has landed, from the read after it.
+#[tokio::test]
+async fn a_scale_out_backstop_cancels_its_fired_leg_before_it_closes() {
+    let (fake, mut world, _rx, _id) = live_ladder().await;
+    fake.info.borrow_mut().take_profits.insert(
+        "SOL".into(),
+        vec![(2, 6200, Some(241)), (4, 6400, Some(241))],
+    );
+    world.on_tick(&sol(1_100, 62.00), 3_000).await;
+    assert_eq!(fake.sims.borrow().len(), 1, "the keeper's turn");
+    world.on_tick(&sol(1_120, 62.00), 6_000).await;
+    let sims = fake.sims.borrow().clone();
+    let Some(&Tx::Close {
+        client_order_id, ..
+    }) = sims.get(2)
+    else {
+        panic!("{sims:?}");
+    };
+    // The fake's closes leave the chain as it was, so the ladder tries again: the first two
+    // sends are the point.
+    assert_eq!(
+        sims[1..3],
+        [
+            Tx::PlaceTakeProfits {
+                symbol: "SOL".into(),
+                side: PositionSide::Long,
+                legs: vec![],
+                cancel: vec![2],
+            },
+            Tx::Close {
+                symbol: "SOL".into(),
+                side: PositionSide::Long,
+                base_lots: 241,
+                mark: 6200,
+                client_order_id,
+            },
+        ]
+    );
+}
+
+/// The keeper filled the leg, but the conditional-orders read the backstop sees still shows
+/// it: the cancel goes, and the read after it shows the keeper's 241 lots gone, so nothing is
+/// closed on top.
+#[tokio::test]
+async fn a_scale_out_backstop_closes_nothing_on_top_of_the_keepers_fill() {
+    let (fake, mut world, mut rx, id) = live_ladder().await;
+    fake.info.borrow_mut().take_profits.insert(
+        "SOL".into(),
+        vec![(2, 6200, Some(241)), (4, 6400, Some(241))],
+    );
+    world.on_tick(&sol(1_100, 62.00), 3_000).await;
+    fake.info.borrow_mut().positions.insert("SOL".into(), 241);
+    world.on_tick(&sol(1_120, 62.00), 6_000).await;
+    assert_eq!(
+        fake.sims.borrow()[1..],
+        [Tx::PlaceTakeProfits {
+            symbol: "SOL".into(),
+            side: PositionSide::Long,
+            legs: vec![],
+            cancel: vec![2],
+        }]
+    );
+    let order = last_view(&mut rx, &id);
+    assert_eq!(order.state, OrderState::Fired, "{}", order.detail);
+    assert_eq!(
+        order.detail,
+        "level taken; 1 level(s) left; 241 SOL lots open"
     );
 }

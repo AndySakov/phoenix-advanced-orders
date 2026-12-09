@@ -739,6 +739,8 @@ impl<S: Shadow> World<S> {
                     marks: &self.marks,
                     positions: &self.traders[&e.trader].positions,
                     take_profits: &self.traders[&e.trader].take_profits,
+
+                    sequences: &self.traders[&e.trader].sequences,
                     health: self.health.get(&e.trader).map(|(_, h)| h),
                     now_ms: self.now_ms,
                 };
@@ -906,6 +908,8 @@ impl<S: Shadow> World<S> {
                             marks: &self.marks,
                             positions: &self.traders[&trader].positions,
                             take_profits: &self.traders[&trader].take_profits,
+
+                            sequences: &self.traders[&trader].sequences,
                             health: self.health.get(&trader).map(|(_, h)| h),
                             now_ms: self.now_ms,
                         };
@@ -1105,6 +1109,8 @@ impl<S: Shadow> World<S> {
                     marks: &self.marks,
                     positions,
                     take_profits: &self.traders[&trader].take_profits,
+
+                    sequences: &self.traders[&trader].sequences,
                     health: self.health.get(&trader).map(|(_, h)| h),
                     now_ms: self.now_ms,
                 };
@@ -1204,6 +1210,8 @@ impl<S: Shadow> World<S> {
                     marks: &self.marks,
                     positions: &self.traders[&l.trader].positions,
                     take_profits: &self.traders[&l.trader].take_profits,
+
+                    sequences: &self.traders[&l.trader].sequences,
                     health: self.health.get(&l.trader).map(|(_, h)| h),
                     now_ms: self.now_ms,
                 };
