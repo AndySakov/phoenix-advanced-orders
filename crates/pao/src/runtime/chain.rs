@@ -1919,6 +1919,7 @@ mod tests {
             subaccount_index: 0,
             positions: BTreeMap::from([("SOL".to_string(), lots)]),
             stops: BTreeMap::from([("SOL".to_string(), stops.to_vec())]),
+            take_profits: BTreeMap::new(),
             entries: BTreeMap::new(),
             conditional_orders: true,
         }
