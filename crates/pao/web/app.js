@@ -2,7 +2,7 @@ import { api, stream, alertStream, MOCK, BASE, API_REFUSED } from "./api.js";
 import { check as checkTx } from "./txcheck.js";
 import * as W from "./wallet.js";
 import { chart } from "./chart.js";
-import { tpslLegs, landed, ratchetLine, simRow, saveView, loadView, clearViews } from "./view.js";
+import { tpslLegs, landed, ratchetLine, simRow } from "./view.js";
 
 const $ = (s, root = document) => root.querySelector(s);
 const main = $("#main");
@@ -161,7 +161,7 @@ function renderWallet() {
     const a = S.session.account.address;
     box.replaceChildren(
       addr(a),
-      h("button.plate.plate-sm.plate-line", { type: "button", onclick: async () => { await W.disconnect(S.session); S.session = null; S.signedIn = null; clearViews(localStorage); api.signOut().catch(() => {}); renderWallet(); route(); } }, "Disconnect"),
+      h("button.plate.plate-sm.plate-line", { type: "button", onclick: async () => { await W.disconnect(S.session); S.session = null; S.signedIn = null; api.signOut().catch(() => {}); renderWallet(); route(); } }, "Disconnect"),
     );
   } else if (S.walletList.length) {
     box.replaceChildren(...connectButtons("plate-sm"));
@@ -360,7 +360,7 @@ function traderView(traderAddr, sessionId) {
     tab: ["orders", "alerts", "tx"].find((k) => k === new URLSearchParams(location.hash.split("?")[1] || "").get("tab")) || "positions",
   };
   const els = {
-    head: h("div.thead"), summary: h("div.summary", { "aria-label": "Account summary" }), note: h("div"), stale: h("div"), review: h("div"),
+    head: h("div.thead"), summary: h("div.summary", { "aria-label": "Account summary" }), note: h("div"), review: h("div"),
     positions: h("div"), orders: h("div"), tx: h("div"), ticket: h("div"),
     chart: h("div.chartwrap"), streamState: h("span.small.muted", "connecting..."),
     tabs: h("div.tabs", { role: "tablist", "aria-label": "Market" }),
@@ -374,7 +374,7 @@ function traderView(traderAddr, sessionId) {
   const bodies = { positions: els.positions, orders: els.orders, alerts, tx: els.tx };
   for (const [k, b] of Object.entries(bodies)) { b.id = `acct-${k}`; b.setAttribute("role", "tabpanel"); }
   main.replaceChildren(h("div.trader",
-    els.head, els.summary, els.note, els.stale, els.review,
+    els.head, els.summary, els.note, els.review,
     h("div.cols",
       h("div.colmain",
       h("section.panel.live.p-live",
@@ -536,7 +536,9 @@ function traderView(traderAddr, sessionId) {
     const list = listed().sort((a, b) => b.created_ms - a.created_ms);
     const natives = orphanStops();
     const prompt = V.needSignIn ? signInPrompt() : "";
-    if (!list.length && !natives.length) { els.orders.replaceChildren(prompt, h("p.empty", "No open orders.")); renderAcctTabs(); return; }
+    // Until the server answers, say so: never an empty list it didn't return.
+    if (!V.ordersLoaded && !sessionId) { els.orders.replaceChildren(h("p.empty", "Loading open orders...")); return; }
+    if (!list.length && !natives.length) { els.orders.replaceChildren(prompt, V.needSignIn ? "" : h("p.empty", "No open orders.")); renderAcctTabs(); return; }
     els.orders.replaceChildren(prompt, tw("table.grid.acct-grid",
       h("thead", h("tr", th("Market"), th("Type"), th("Trigger"), th("Status"), th("Created", null, ".r"), th("", null, ".r"))),
       h("tbody",
@@ -572,7 +574,8 @@ function traderView(traderAddr, sessionId) {
   const TX_FILTERS = [["all", "All"], ["fills", "Fills"], ["orders", "Orders"], ["system", "System"]];
   function renderTx() {
     const prompt = V.needSignIn ? signInPrompt() : "";
-    if (!V.feed.length) { els.tx.replaceChildren(prompt, h("p.empty", "No transactions yet.")); renderAcctTabs(); return; }
+    if (!V.historyLoaded && !sessionId && !V.needSignIn) { els.tx.replaceChildren(h("p.empty", "Loading transactions...")); return; }
+    if (!V.feed.length) { els.tx.replaceChildren(prompt, V.needSignIn ? "" : h("p.empty", "No transactions yet.")); renderAcctTabs(); return; }
     const f = V.txFilter || "all";
     const rows = f === "all" ? V.feed : V.feed.filter((e) => e.kind === f);
     const chips = h("div.filters", { role: "group", "aria-label": "Show" }, TX_FILTERS.map(([k, l]) => h("button.fchip", {
@@ -610,7 +613,6 @@ function traderView(traderAddr, sessionId) {
     V.feed.unshift({ t: replayAt ?? Date.now(), ...e });
     if (V.feed.length > 300) V.feed.length = 300;
     throttle("tx", renderTx, 250);
-    if (replayAt == null) throttle("remember", remember, 2000);
   }
 
   // ----- chart -----
@@ -706,7 +708,6 @@ function traderView(traderAddr, sessionId) {
       if (!V.userPickedSymbol && V.trader.positions.length && !V.trader.positions.some((p) => p.symbol === V.symbol)) V.symbol = V.trader.positions[0].symbol;
       renderHead(); renderPositions(); renderOrders(); renderTabs(); renderTicket(); drawChart();
       loadHealth();
-      throttle("remember", remember, 500);
     } catch (e) {
       els.head.replaceChildren(errorBox(`Couldn't read trader ${traderAddr}: ${e.message}`, loadTrader));
       V.traderError = e.message; renderPositions();
@@ -726,16 +727,15 @@ function traderView(traderAddr, sessionId) {
     if (!traderAddr) return;
     try {
       const list = await api.orders(traderAddr);
-      const owner = sessionId ? true : await ownerNow();
-      // Signed out, the server lists nobody's orders: keep the owner's last view, never an empty list.
-      if (!owner && V.cachedAt) V.needSignIn = true;
-      else { V.orders = new Map(list.map((o) => [o.order_id, o])); V.needSignIn = false; }
-      V.refreshing = false;
-      renderOrders(); renderTabs(); renderStale(); renderTx();
-      if (owner) throttle("remember", remember, 500);
+      if (V.traderLoaded) await V.traderLoaded;
+      // The owner's wallet is connected but holds no live sign-in: the server lists it nothing, so ask.
+      V.needSignIn = !sessionId && (isOwner() || MOCK) && !(await ownerNow());
+      V.orders = new Map(list.map((o) => [o.order_id, o]));
+      V.ordersLoaded = true;
+      renderOrders(); renderTabs(); renderTx();
     } catch (e) {
-      V.refreshing = false;
-      if (V.cachedAt && /sign in|signed out|401/i.test(e.message)) { V.needSignIn = true; renderOrders(); renderStale(); renderTx(); return; }
+      V.ordersLoaded = true;
+      if (/sign in|signed out/i.test(e.message)) { V.needSignIn = true; renderOrders(); renderTx(); return; }
       els.orders.replaceChildren(errorBox(`Couldn't list orders: ${e.message}`, loadOrders));
     }
   }
@@ -745,14 +745,10 @@ function traderView(traderAddr, sessionId) {
     if (S.signedIn === undefined) S.signedIn = await api.signedIn().catch(() => null);
     return !!S.signedIn && S.signedIn.owner === V.trader.owner && S.signedIn.expires_ms > Date.now();
   }
-  async function remember() {
-    if (sessionId || V.needSignIn || !V.trader || !(await ownerNow())) return;
-    saveView(localStorage, traderAddr, { owner: V.trader.owner, account: V.trader, orders: [...V.orders.values()], feed: V.feed });
-  }
   function signInPrompt() {
     return h("div.note.signin", { role: "alert" },
       h("strong", "Your sign-in ended."),
-      ` Showing what you last saw here${V.cachedAt ? ` at ${fmt.time(V.cachedAt)}` : ""}. Sign in again to see this account's orders and transactions as they are now, and to change them. `,
+      " Sign in again to see this account's orders and transactions and to change them. ",
       h("button.plate.plate-sm.plate-primary", { type: "button", onclick: signInAgain }, "Sign in again"));
   }
   async function signInAgain(ev) {
@@ -760,15 +756,10 @@ function traderView(traderAddr, sessionId) {
     try {
       S.signedIn = null;
       await signInAsOwner(V.trader);
-      V.needSignIn = false;
+      S.signedIn = undefined;
       await loadOrders();
       await replayHistory();
     } catch (e) { toast(`Not signed in: ${e.message}`); } finally { b.disabled = false; }
-  }
-  function renderStale() {
-    els.stale.replaceChildren(V.refreshing && V.cachedAt && !V.needSignIn
-      ? h("p.note.small", { role: "status" }, `Showing what you last saw here at ${fmt.time(V.cachedAt)}, refreshing...`)
-      : "");
   }
 
   function onEvent(e) {
@@ -828,32 +819,24 @@ function traderView(traderAddr, sessionId) {
   function throttle(k, fn, ms) { if (timers[k]) return; timers[k] = setTimeout(() => { timers[k] = 0; fn(); }, ms); }
 
   els.head.replaceChildren(h("div.ident", h("h1", sessionId ? "Demo" : "Trader"), h("span.skel.w8")));
-  // The owner's last view, at once, marked as refreshing until the server's replaces it.
-  const cached = traderAddr && !sessionId ? loadView(localStorage, traderAddr) : null;
-  if (cached) {
-    V.trader = cached.account; V.orders = new Map(cached.orders.map((o) => [o.order_id, o])); V.feed = cached.feed;
-    V.cachedAt = cached.at; V.refreshing = true;
-    if (!V.symbol && V.trader.positions.length) V.symbol = V.trader.positions[0].symbol;
-    renderHead(); renderStale(); renderTabs(); drawChart();
-  }
   renderPositions(); renderOrders(); renderTx(); renderAcctTabs(); renderTicket();
-  loadTrader();
+  V.traderLoaded = loadTrader();
   const ordersLoaded = loadOrders();
   api.templates().then((ts) => { V.templates = Array.isArray(ts) ? ts : []; renderTicket(); }).catch(() => { V.templates = []; });
   let opened = false;
   let lastState = null;
-  // What already happened on this account (the server keeps the last 200 events). Signed out, the server hides
-  // which order each was: the cached rows stay instead.
+  // What already happened on this account, as the server keeps it (the last 200 events). Signed out, the server
+  // hides which order each was: the prompt shows instead.
   async function replayHistory() {
     if (V.needSignIn) return;
     try {
       const evs = await api.events(traderAddr);
       V.feed = [];
       for (const e of Array.isArray(evs) ? evs : []) { replayAt = e.at_ms || Date.now(); onEvent(e); }
-    } catch { /* the cached rows stay */ }
+    } catch { /* live rows still arrive */ }
     replayAt = null;
+    V.historyLoaded = true;
     renderTx();
-    throttle("remember", remember, 500);
   }
   const history = traderAddr && !sessionId ? ordersLoaded.then(replayHistory) : Promise.resolve();
   history.then(() => stream(sessionId ? { session: sessionId } : { trader: traderAddr }, onEvent, (st) => {
