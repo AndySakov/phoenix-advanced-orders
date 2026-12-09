@@ -380,38 +380,137 @@ pub fn sample_from(
     })
 }
 
-const SAMPLE_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+/// A list older than this is scanned again before it is served.
+const SAMPLE_TTL: std::time::Duration = std::time::Duration::from_secs(600);
+/// A served list's traders are read again once it is this old, and those whose position has
+/// closed are dropped.
+const SAMPLE_RECHECK: std::time::Duration = std::time::Duration::from_secs(30);
+/// Markets [`warm_samples`] keeps scanned, so their lists never wait on a scan.
+pub const WARM_MARKETS: [&str; 3] = ["SOL", "BTC", "ETH"];
+/// How often [`warm_samples`] scans them again; well inside [`SAMPLE_TTL`].
+pub const WARM_EVERY: std::time::Duration = std::time::Duration::from_secs(240);
 
-type SampleCache = BTreeMap<(String, usize), (std::time::Instant, Vec<SampleTrader>)>;
+struct SampleList {
+    scanned: std::time::Instant,
+    checked: std::time::Instant,
+    samples: Vec<SampleTrader>,
+}
 
-/// Up to `max` delegated traders holding a position in `symbol`, those with a live native stop
-/// first. Results are cached for 5 minutes per (symbol, max). The first call scans every
-/// Phoenix trader header (`getProgramAccounts`), which takes tens of seconds on public RPC;
-/// concurrent callers wait for that one scan instead of starting their own.
+/// Each market's sample traders, by (symbol, max).
+pub struct Samples {
+    lists: tokio::sync::Mutex<BTreeMap<(String, usize), SampleList>>,
+    ttl: std::time::Duration,
+    recheck: std::time::Duration,
+}
+
+impl Default for Samples {
+    fn default() -> Self {
+        Self::new(SAMPLE_TTL, SAMPLE_RECHECK)
+    }
+}
+
+impl Samples {
+    fn new(ttl: std::time::Duration, recheck: std::time::Duration) -> Self {
+        Self {
+            lists: Default::default(),
+            ttl,
+            recheck,
+        }
+    }
+
+    /// Up to `max` delegated traders holding a position in `symbol`, those with a live native
+    /// stop first. A list is scanned again once it is [`SAMPLE_TTL`] old, and its traders read
+    /// again once they were read [`SAMPLE_RECHECK`] ago: one whose position has closed is dropped. A scan reads
+    /// every Phoenix trader header (`getProgramAccounts`), tens of seconds on public RPC;
+    /// concurrent callers wait for that one scan instead of starting their own.
+    pub async fn get(
+        &self,
+        rpc: &SolanaRpc,
+        metadata: &PhoenixMetadata,
+        symbol: &str,
+        max: usize,
+    ) -> anyhow::Result<Vec<SampleTrader>> {
+        let key = (canonical(metadata, symbol)?, max);
+        let mut lists = self.lists.lock().await;
+        let now = std::time::Instant::now();
+        if let Some(l) = lists.get_mut(&key)
+            && now - l.scanned < self.ttl
+        {
+            if now - l.checked >= self.recheck {
+                let listed: Vec<Pubkey> = l.samples.iter().map(|s| s.trader).collect();
+                // On a failed read the list is served as it was and read again next time.
+                if let Ok(open) = holding(rpc, metadata, &key.0, &listed).await {
+                    l.samples = open;
+                    l.checked = now;
+                }
+            }
+            return Ok(l.samples.clone());
+        }
+        let samples = scan_samples(rpc, metadata, &key.0, max).await?;
+        lists.insert(key, SampleList::new(now, samples.clone()));
+        Ok(samples)
+    }
+
+    /// Scans `symbol` again and replaces its list, without holding up requests meanwhile.
+    pub async fn refresh(
+        &self,
+        rpc: &SolanaRpc,
+        metadata: &PhoenixMetadata,
+        symbol: &str,
+        max: usize,
+    ) -> anyhow::Result<()> {
+        let symbol = canonical(metadata, symbol)?;
+        let samples = scan_samples(rpc, metadata, &symbol, max).await?;
+        let now = std::time::Instant::now();
+        self.lists
+            .lock()
+            .await
+            .insert((symbol, max), SampleList::new(now, samples));
+        Ok(())
+    }
+}
+
+impl SampleList {
+    fn new(now: std::time::Instant, samples: Vec<SampleTrader>) -> Self {
+        Self {
+            scanned: now,
+            checked: now,
+            samples,
+        }
+    }
+}
+
+fn canonical(metadata: &PhoenixMetadata, symbol: &str) -> anyhow::Result<String> {
+    Ok(metadata
+        .get_market(symbol)
+        .ok_or_else(|| anyhow::anyhow!("unknown market {symbol}"))?
+        .symbol
+        .clone())
+}
+
+/// The app's sample lists.
+pub static SAMPLES: std::sync::LazyLock<Samples> = std::sync::LazyLock::new(Samples::default);
+
+/// [`Samples::get`] on [`SAMPLES`].
 pub async fn sample_traders(
     rpc: &SolanaRpc,
     metadata: &PhoenixMetadata,
     symbol: &str,
     max: usize,
 ) -> anyhow::Result<Vec<SampleTrader>> {
-    static CACHE: tokio::sync::Mutex<SampleCache> = tokio::sync::Mutex::const_new(BTreeMap::new());
-    let canonical = metadata
-        .get_market(symbol)
-        .ok_or_else(|| anyhow::anyhow!("unknown market {symbol}"))?
-        .symbol
-        .clone();
-    let mut cache = CACHE.lock().await;
-    if let Some((at, samples)) = cache.get(&(canonical.clone(), max))
-        && at.elapsed() < SAMPLE_TTL
-    {
-        return Ok(samples.clone());
+    SAMPLES.get(rpc, metadata, symbol, max).await
+}
+
+/// Scans [`WARM_MARKETS`] into [`SAMPLES`] now and every [`WARM_EVERY`], forever.
+pub async fn warm_samples(rpc: SolanaRpc, metadata: &PhoenixMetadata, max: usize) {
+    loop {
+        for symbol in WARM_MARKETS {
+            if let Err(e) = SAMPLES.refresh(&rpc, metadata, symbol, max).await {
+                println!("couldn't scan {symbol} sample traders: {e:#}");
+            }
+        }
+        tokio::time::sleep(WARM_EVERY).await;
     }
-    let samples = scan_samples(rpc, metadata, &canonical, max).await?;
-    cache.insert(
-        (canonical, max),
-        (std::time::Instant::now(), samples.clone()),
-    );
-    Ok(samples)
 }
 
 /// Reads delegated traders 100 at a time until it has 3 × `max` with a position in `symbol`,
@@ -450,39 +549,9 @@ async fn scan_samples(
             delegated.push(key);
         }
     }
-    let data = |v: &serde_json::Value| v["data"][0].as_str().and_then(|d| B64.decode(d).ok());
     let mut found = Vec::new();
     for chunk in delegated.chunks(100) {
-        let keys: Vec<String> = chunk.iter().map(Pubkey::to_string).collect();
-        let r = rpc
-            .call("getMultipleAccounts", json!([keys, {"encoding": "base64"}]))
-            .await?;
-        let values = r["value"].as_array().cloned().unwrap_or_default();
-        let mut holders = Vec::new();
-        for (t, v) in chunk.iter().zip(&values) {
-            if let Some(d) = data(v)
-                && sample_from(*t, &d, None, metadata, symbol).is_some()
-            {
-                holders.push((*t, d));
-            }
-        }
-        if holders.is_empty() {
-            continue;
-        }
-        let co_keys = holders
-            .iter()
-            .map(|(t, _)| Ok(get_conditional_orders_address(t)?.to_string()))
-            .collect::<anyhow::Result<Vec<_>>>()?;
-        let r = rpc
-            .call(
-                "getMultipleAccounts",
-                json!([co_keys, {"encoding": "base64"}]),
-            )
-            .await?;
-        let cos = r["value"].as_array().cloned().unwrap_or_default();
-        for ((t, d), co) in holders.iter().zip(&cos) {
-            found.extend(sample_from(*t, d, data(co).as_deref(), metadata, symbol));
-        }
+        found.extend(holding(rpc, metadata, symbol, chunk).await?);
         if found.len() >= 3 * max {
             break;
         }
@@ -490,6 +559,52 @@ async fn scan_samples(
     found.sort_by_key(|s| !s.has_stop);
     found.truncate(max);
     Ok(found)
+}
+
+/// Those of `traders` (at most 100) that are delegated and hold a position in `symbol` now,
+/// in the order given, with their stops read.
+async fn holding(
+    rpc: &SolanaRpc,
+    metadata: &PhoenixMetadata,
+    symbol: &str,
+    traders: &[Pubkey],
+) -> anyhow::Result<Vec<SampleTrader>> {
+    if traders.is_empty() {
+        return Ok(Vec::new());
+    }
+    let data = |v: &serde_json::Value| v["data"][0].as_str().and_then(|d| B64.decode(d).ok());
+    let keys: Vec<String> = traders.iter().map(Pubkey::to_string).collect();
+    let r = rpc
+        .call("getMultipleAccounts", json!([keys, {"encoding": "base64"}]))
+        .await?;
+    let values = r["value"].as_array().cloned().unwrap_or_default();
+    let mut holders = Vec::new();
+    for (t, v) in traders.iter().zip(&values) {
+        if let Some(d) = data(v)
+            && sample_from(*t, &d, None, metadata, symbol).is_some()
+        {
+            holders.push((*t, d));
+        }
+    }
+    if holders.is_empty() {
+        return Ok(Vec::new());
+    }
+    let co_keys = holders
+        .iter()
+        .map(|(t, _)| Ok(get_conditional_orders_address(t)?.to_string()))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let r = rpc
+        .call(
+            "getMultipleAccounts",
+            json!([co_keys, {"encoding": "base64"}]),
+        )
+        .await?;
+    let cos = r["value"].as_array().cloned().unwrap_or_default();
+    Ok(holders
+        .iter()
+        .zip(&cos)
+        .filter_map(|((t, d), co)| sample_from(*t, d, data(co).as_deref(), metadata, symbol))
+        .collect())
 }
 
 /// Phoenix's market metadata from `data/exchange/exchange.json`, read once.
@@ -866,6 +981,108 @@ mod tests {
             sample_from(trader, &data, Some(&co), &metadata(), "BTC"),
             None
         );
+    }
+
+    /// Accounts by address (`None`: no such account) and trader headers, as a JSON-RPC server.
+    #[derive(Default)]
+    struct FakeRpc {
+        accounts: BTreeMap<String, Option<Vec<u8>>>,
+        headers: Vec<(String, Vec<u8>)>,
+        scans: usize,
+    }
+
+    type Fake = std::sync::Arc<std::sync::Mutex<FakeRpc>>;
+
+    async fn fake_rpc(fake: Fake) -> SolanaRpc {
+        async fn call(
+            axum::extract::State(fake): axum::extract::State<Fake>,
+            axum::Json(req): axum::Json<serde_json::Value>,
+        ) -> axum::Json<serde_json::Value> {
+            let mut f = fake.lock().unwrap();
+            let p = &req["params"];
+            let enc = |d: &[u8]| json!({ "data": [B64.encode(d), "base64"] });
+            let result = match req["method"].as_str().unwrap() {
+                "getProgramAccounts" => {
+                    f.scans += 1;
+                    let off = p[1]["dataSlice"]["offset"].as_u64().unwrap() as usize;
+                    let len = p[1]["dataSlice"]["length"].as_u64().unwrap() as usize;
+                    json!(
+                        f.headers
+                            .iter()
+                            .map(
+                                |(k, d)| json!({ "pubkey": k, "account": enc(&d[off..off + len]) })
+                            )
+                            .collect::<Vec<_>>()
+                    )
+                }
+                "getMultipleAccounts" => json!({ "value": p[0].as_array().unwrap().iter().map(|k| {
+                    f.accounts.get(k.as_str().unwrap()).cloned().flatten().map_or(serde_json::Value::Null, |d| enc(&d))
+                }).collect::<Vec<_>>() }),
+                m => panic!("unexpected {m}"),
+            };
+            axum::Json(json!({ "jsonrpc": "2.0", "id": 1, "result": result }))
+        }
+        let app = axum::Router::new()
+            .route("/", axum::routing::post(call))
+            .with_state(fake);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        SolanaRpc::new(url)
+    }
+
+    const SAMPLE: &str = "4jFc9mvciEyVPYmtRMkvt9x935i7K75uj55GwngHvMAF";
+
+    /// The chain with 4jFc9m's header; its accounts only if `open`.
+    fn chain(open: bool) -> Fake {
+        let trader = fixture("trader-4jFc9m");
+        let co = get_conditional_orders_address(&key(SAMPLE))
+            .unwrap()
+            .to_string();
+        let mut f = FakeRpc {
+            headers: vec![(SAMPLE.into(), trader.clone())],
+            ..FakeRpc::default()
+        };
+        if open {
+            f.accounts.insert(SAMPLE.into(), Some(trader));
+            f.accounts.insert(co, Some(fixture("co-4jFc9m")));
+        }
+        std::sync::Arc::new(std::sync::Mutex::new(f))
+    }
+
+    fn listed(v: &[SampleTrader]) -> Vec<String> {
+        v.iter().map(|s| s.trader.to_string()).collect()
+    }
+
+    #[tokio::test]
+    async fn a_listed_trader_whose_position_closed_is_dropped_without_a_rescan() {
+        let fake = chain(true);
+        let rpc = fake_rpc(fake.clone()).await;
+        let samples = Samples::new(SAMPLE_TTL, std::time::Duration::ZERO);
+        let first = samples.get(&rpc, &metadata(), "SOL", 10).await.unwrap();
+        assert_eq!(listed(&first), [SAMPLE]);
+        assert!(first[0].has_stop);
+        fake.lock().unwrap().accounts.insert(SAMPLE.into(), None);
+        let then = samples.get(&rpc, &metadata(), "SOL", 10).await.unwrap();
+        assert_eq!(listed(&then), Vec::<String>::new());
+        assert_eq!(fake.lock().unwrap().scans, 1);
+    }
+
+    #[tokio::test]
+    async fn a_refresh_scans_again_and_requests_serve_its_list() {
+        let fake = chain(false);
+        let rpc = fake_rpc(fake.clone()).await;
+        let samples = Samples::new(SAMPLE_TTL, SAMPLE_TTL);
+        let none = samples.get(&rpc, &metadata(), "sol", 10).await.unwrap();
+        assert_eq!(listed(&none), Vec::<String>::new());
+        *fake.lock().unwrap() = std::mem::take(&mut *chain(true).lock().unwrap());
+        let cached = samples.get(&rpc, &metadata(), "SOL", 10).await.unwrap();
+        assert_eq!(listed(&cached), Vec::<String>::new());
+        assert_eq!(fake.lock().unwrap().scans, 0);
+        samples.refresh(&rpc, &metadata(), "SOL", 10).await.unwrap();
+        let fresh = samples.get(&rpc, &metadata(), "SOL", 10).await.unwrap();
+        assert_eq!(listed(&fresh), [SAMPLE]);
+        assert_eq!(fake.lock().unwrap().scans, 1);
     }
 
     #[test]
