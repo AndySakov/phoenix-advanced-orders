@@ -81,7 +81,7 @@ test("a trigger refused for the mark on chain says why in a trader's words", () 
     "The take-profit was at the mark price. A live take-profit must sit at least 0.10% below it, so a small move can't close the position early. Ratchet didn't send it.");
   assert.match(triggerRefusal("the mark on chain is 51 slots old (at most 50): too stale to check the order's triggers against"), /hadn't updated/);
   assert.match(triggerRefusal("no mark price on chain to check the order's triggers against"), /couldn't read Phoenix's mark price/);
-  assert.equal(triggerRefusal("rate limit: 30 sends in the last hour"), null);
+  assert.equal(triggerRefusal("a send is already in flight for this trader"), null);
 });
 
 import { splitOrders } from "./view.js";

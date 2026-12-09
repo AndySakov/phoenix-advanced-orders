@@ -505,41 +505,6 @@ impl Store {
         });
     }
 
-    /// Each trader's live sends at or after `since_ms` (Unix ms), oldest first.
-    pub fn live_sends(&self, since_ms: u64) -> BTreeMap<String, Vec<u64>> {
-        let db = self.db();
-        let rows = db
-            .prepare("SELECT trader, at_ms FROM live_sends WHERE at_ms >= ?1 ORDER BY at_ms, id")
-            .and_then(|mut s| {
-                s.query_map([since_ms as i64], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()
-            });
-        drop(db);
-        let mut out: BTreeMap<String, Vec<u64>> = BTreeMap::new();
-        for (t, at) in rows.unwrap_or_default() {
-            out.entry(t).or_default().push(at);
-        }
-        out
-    }
-
-    /// Counts a live send for the rate window; sends before `forget_before_ms` are dropped.
-    pub fn add_live_send(&self, trader: &str, at_ms: u64, forget_before_ms: u64) {
-        self.write("the rate window", |db| {
-            let tx = db.transaction()?;
-            tx.execute(
-                "INSERT INTO live_sends (trader, at_ms) VALUES (?1, ?2)",
-                params![trader, at_ms as i64],
-            )?;
-            tx.execute(
-                "DELETE FROM live_sends WHERE at_ms < ?1",
-                [forget_before_ms as i64],
-            )?;
-            tx.commit()
-        });
-    }
-
     /// Which client placed each order.
     pub fn order_clients(&self) -> BTreeMap<String, String> {
         let db = self.db();
