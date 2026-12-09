@@ -56,6 +56,50 @@ pub fn live_legs(
         .collect()
 }
 
+const PHOENIX: &str = "EtrnLzgbS7nMMy5fbD42kXiUzGg8XQzJ972Xtk1cjWih";
+
+/// Why a failed simulation failed, in words that blame Phoenix only when its program's log
+/// shows the failure; a transaction-level error (the fee payer, the blockhash) is Ratchet's
+/// side of the transaction.
+pub fn sim_error(sim: &Simulation) -> String {
+    let Some(err) = &sim.err else {
+        return String::new();
+    };
+    let failed = sim
+        .logs
+        .iter()
+        .rfind(|l| l.starts_with("Program ") && l.contains(" failed"));
+    match failed {
+        Some(l) if l.contains(PHOENIX) => {
+            let name = err["InstructionError"][1]["Custom"]
+                .as_u64()
+                .and_then(|c| {
+                    phoenix_rise::ix::diagnostics::decode_program_error(
+                        &PHOENIX.parse().ok()?,
+                        u32::try_from(c).ok()?,
+                    )
+                })
+                .map(|i| i.name.to_string());
+            let said = l.split(" failed: ").nth(1).unwrap_or("it failed");
+            format!("Phoenix rejected it: {}", name.as_deref().unwrap_or(said))
+        }
+        Some(l) => {
+            let program = l.split_whitespace().nth(1).unwrap_or("a program");
+            let said = l.split(" failed: ").nth(1).unwrap_or("it failed");
+            format!("program {program} failed it, not Phoenix: {said}")
+        }
+        None => match err.as_str() {
+            Some("AccountNotFound") => "Ratchet's fee payer account has no SOL on chain".into(),
+            Some("InsufficientFundsForFee") => {
+                "Ratchet's fee payer doesn't have enough SOL for the network fee".into()
+            }
+            Some("InvalidAccountForFee") => "Ratchet's fee payer can't pay network fees".into(),
+            Some("BlockhashNotFound") => "the network didn't recognise the recent blockhash".into(),
+            _ => format!("the network refused the transaction: {err}"),
+        },
+    }
+}
+
 /// Each of our trader's fills in `sim`, and the position the simulation left.
 pub fn fill_report(
     sim: &Simulation,
@@ -125,4 +169,59 @@ pub fn builder_fee(events: &[phoenix_rise::events::MarketEvent]) -> Option<Strin
         )),
         _ => None,
     })
+}
+
+#[cfg(test)]
+mod sim_error_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn sim(err: serde_json::Value, logs: &[&str]) -> Simulation {
+        Simulation {
+            slot: 0,
+            accounts: vec![],
+            lamports: vec![],
+            events: vec![],
+            err: Some(err),
+            units_consumed: None,
+            logs: logs.iter().map(|l| l.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn a_fee_payer_problem_is_not_blamed_on_phoenix() {
+        let s = sim(json!("AccountNotFound"), &[]);
+        assert_eq!(
+            sim_error(&s),
+            "Ratchet's fee payer account has no SOL on chain"
+        );
+        let s = sim(json!("InsufficientFundsForFee"), &[]);
+        assert_eq!(
+            sim_error(&s),
+            "Ratchet's fee payer doesn't have enough SOL for the network fee"
+        );
+    }
+
+    #[test]
+    fn phoenix_is_blamed_only_when_its_program_log_failed() {
+        let s = sim(
+            json!({"InstructionError": [1, {"Custom": 999_999}]}),
+            &[
+                "Program ComputeBudget111111111111111111111111111111 success",
+                &format!("Program {PHOENIX} failed: custom program error: 0xf423f"),
+            ],
+        );
+        assert_eq!(
+            sim_error(&s),
+            "Phoenix rejected it: custom program error: 0xf423f"
+        );
+        let s = sim(
+            json!({"InstructionError": [0, "InsufficientFunds"]}),
+            &["Program 11111111111111111111111111111111 failed: insufficient lamports"],
+        );
+        assert_eq!(
+            sim_error(&s),
+            "program 11111111111111111111111111111111 failed it, not Phoenix: insufficient lamports"
+        );
+    }
 }

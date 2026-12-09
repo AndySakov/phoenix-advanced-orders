@@ -272,6 +272,33 @@ pub(crate) fn spawn_runtime_with(fills: bool) -> (Runtime, std::sync::mpsc::Rece
     (rt, subscribed)
 }
 
+/// A runtime whose trader is live and whose every placement gets `placed`.
+pub(crate) fn spawn_live_runtime(
+    placed: crate::live::Outcome,
+) -> (Runtime, std::sync::mpsc::Receiver<Feed>) {
+    let (feeds, subscribed) = std::sync::mpsc::channel();
+    let demo = DemoConfig {
+        tape: std::sync::Arc::new(tape()),
+        trader: trader(),
+    };
+    let rt = Runtime::spawn(
+        move || {
+            Ok((
+                Fake {
+                    placed: Some(placed),
+                    live: true,
+                    ..Fake::new(true)
+                },
+                TestMarks(feeds),
+            ))
+        },
+        metadata(),
+        demo,
+    )
+    .unwrap();
+    (rt, subscribed)
+}
+
 /// A runtime on the fake shadow (closes fill) that resumes from and keeps to `store`.
 pub(crate) fn spawn_stored(
     store: std::sync::Arc<crate::persist::Store>,

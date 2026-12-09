@@ -35,6 +35,7 @@ const fmt = {
 // Server-written details (order and step text) carry runtime terms; say them the way a trader would.
 const PLAIN = [
   [/^not placed: ([\s\S]+)$/, (m, why) => `not placed. ${refusedText(why)}`],
+  [/^stopped: a later send wasn't placed: ([\s\S]+?)\. What it placed before stays on Phoenix$/, (m, why) => `stopped: a later send wasn't placed. ${refusedText(why)} What it placed before stays on Phoenix.`],
   [/(?:Live: )?not sent: ([\s\S]+)$/, (m, why) => `not sent. ${refusedText(why)}`],
   [/Phoenix's keeper fires the native stop/g, "Phoenix would fill the stop"],
   [/Phoenix's keeper fires it and retires/g, "Phoenix would fill it and retire"],
@@ -89,7 +90,10 @@ const REFUSED = [
   [/no \w+ position to reduce/, () => "There was no position left to close."],
   [/the order is for a \w+ position but the account holds/, () => "The position on the account no longer matches the order."],
   [/didn't return the position after/, () => "The test run didn't show the position afterwards, so Ratchet didn't send it."],
-  [/shadow simulation failed/, () => "Phoenix rejected it in the check, so Ratchet didn't send it."],
+  // The check before sending: Phoenix is named only when the server read its program log failing.
+  [/shadow simulation failed: Phoenix rejected it: ([\s\S]+)$/, (m) => `Phoenix rejected it in the check before sending (${m[1]}), so Ratchet didn't send it.`],
+  [/shadow simulation failed: ([\s\S]+)$/, (m) => `The check before sending failed: ${m[1]}${/[.!?]$/.test(m[1]) ? "" : "."} Ratchet didn't send it.`],
+  [/shadow simulation failed/, () => "The check before sending failed, so Ratchet didn't send it."],
   [/simulation failed/, () => "The test run failed, so Ratchet didn't send it."],
   [/exactly one signer|order packet|option tag|bad side|trailing bytes/, () => "Ratchet couldn't verify the transaction it built, so it didn't send it."],
   [/no Privy wallet/, () => "This account has no Ratchet signing wallet yet."],
@@ -390,8 +394,9 @@ function traderView(traderAddr, sessionId) {
     return p.entry_price != null && m != null ? (p.side === "long" ? 1 : -1) * (m - p.entry_price) * p.size : p.unrealized_pnl_usdc;
   };
   const armed = () => [...V.orders.values()].filter((o) => o.state === "armed");
-  // A live order whose stop never reached Phoenix stays listed, saying so, until it's dismissed.
-  const notPlaced = (o) => o.state === "error" && /^not placed/.test(o.detail || "");
+  // An order that was placed and later stopped on a send that failed stays listed, saying so, until it's dismissed.
+  // One whose first send failed (`not_placed`) or is still going out (`placing`) is never listed.
+  const notPlaced = (o) => o.state === "error" && /^stopped:/.test(o.detail || "");
   const DISMISSED_KEY = "ratchet.dismissed";
   const dismissed = new Set((() => { try { return JSON.parse(localStorage.getItem(DISMISSED_KEY)) || []; } catch { return []; } })());
   const dismiss = (id) => { dismissed.add(id); localStorage.setItem(DISMISSED_KEY, JSON.stringify([...dismissed].slice(-200))); renderOrders(); };
@@ -530,7 +535,7 @@ function traderView(traderAddr, sessionId) {
           td("Market", ".sym", o.symbol),
           td("Type", "", KIND_LABEL[o.kind] || o.kind, o.simulate ? h("span.sub", " simulated") : null),
           td("Trigger", ".trig", h("span", describeParams(o)), o.detail ? h("span.sub", ` ${plain(o.detail)}`) : null),
-          td("Status", "", notPlaced(o) ? h("span.chip.s-error", "not placed") : chip(o.state)),
+          td("Status", "", notPlaced(o) ? h("span.chip.s-error", "stopped") : chip(o.state)),
           td("Created", ".r.mono.muted", o.created_ms ? fmt.time(o.created_ms) : "–"),
           td("", ".r", notPlaced(o) ? h("button.textbtn.always", { type: "button", onclick: () => dismiss(o.order_id) }, "Dismiss") : h("button.textbtn.always", { type: "button", onclick: async (ev) => {
             const b = ev.currentTarget;
@@ -1301,16 +1306,21 @@ function ticket(V, { onArmed, isReplay }) {
     const b = build();
     if (b.error) return;
     submit.disabled = true;
-    submit.textContent = "Arming...";
+    // A live order's first send goes out now; the order opens only once it lands.
+    submit.textContent = isLive(t) && !(forced || simBox.checked) && !isReplay ? "Placing..." : "Arming...";
     try {
       // In the demo the order is the visitor's own, simulated in their session and seen by nobody else.
       const r = isReplay
         ? await api.demoArm(V.sessionId, b.symbol, V.kind, b.params)
         : await withOwner(t, () => api.arm(t.trader, b.symbol, V.kind, b.params, forced || simBox.checked));
-      toast(`Armed ${KIND_LABEL[V.kind].toLowerCase()} ${r.order_id}${r.simulate ? ", simulated" : ""}.`);
+      toast(r.placing
+        ? `${KIND_LABEL[V.kind]} ${r.order_id} is still being placed. It shows in Open orders once Phoenix confirms it.`
+        : `Armed ${KIND_LABEL[V.kind].toLowerCase()} ${r.order_id}${r.simulate ? ", simulated" : ""}.`);
       onArmed();
     } catch (e) {
-      err.textContent = `Not armed: ${e.message}`;
+      // Not accepted: it never joins Open orders; the inputs stay, the attempt is in Transactions.
+      const m = /^couldn't place it: ([\s\S]+)$/.exec(e.message);
+      err.textContent = m ? `Couldn't place it. ${refusedText(m[1])}` : `Not armed: ${e.message}`;
       err.hidden = false;
     } finally {
       submit.textContent = armLabel;

@@ -415,7 +415,7 @@ impl ChainShadow {
         Ok(SimResult {
             ok: sim.err.is_none(),
             units: sim.units_consumed,
-            error: sim.err.as_ref().map(|e| e.to_string()),
+            error: sim.err.as_ref().map(|_| crate::report::sim_error(&sim)),
             fill: None,
             stop_after,
             live: None,
@@ -459,7 +459,7 @@ impl ChainShadow {
         Ok(SimResult {
             ok: sim.err.is_none(),
             units: sim.units_consumed,
-            error: sim.err.as_ref().map(|e| e.to_string()),
+            error: sim.err.as_ref().map(|_| crate::report::sim_error(&sim)),
             fill: None,
             stop_after,
             live: None,
@@ -474,7 +474,7 @@ impl ChainShadow {
         Ok(SimResult {
             ok: sim.err.is_none(),
             units: sim.units_consumed,
-            error: sim.err.as_ref().map(|e| e.to_string()),
+            error: sim.err.as_ref().map(|_| crate::report::sim_error(&sim)),
             fill: None,
             stop_after: None,
             live: None,
@@ -876,9 +876,9 @@ pub async fn simulate_live(
 ) -> anyhow::Result<LiveSim> {
     let co = get_conditional_orders_address(&trader)?;
     let sim = simulate_exact(rpc, tx, &[trader, co]).await?;
-    if let Some(e) = &sim.err {
+    if sim.err.is_some() {
         return Ok(LiveSim {
-            error: Some(e.to_string()),
+            error: Some(crate::report::sim_error(&sim)),
             units: sim.units_consumed,
             logs: sim.logs,
             ..LiveSim::default()

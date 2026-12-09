@@ -167,18 +167,22 @@ pub struct NewOrder {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OrderState {
+    /// A live order whose first send hasn't come back yet: not open until it lands.
+    Placing,
     Armed,
     Fired,
     Done,
     Cancelled,
     Error,
+    /// Its first send was refused or failed: nothing was placed, and it never opened.
+    NotPlaced,
 }
 
 impl OrderState {
     pub fn is_terminal(self) -> bool {
         matches!(
             self,
-            OrderState::Done | OrderState::Cancelled | OrderState::Error
+            OrderState::Done | OrderState::Cancelled | OrderState::Error | OrderState::NotPlaced
         )
     }
 }

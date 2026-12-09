@@ -740,6 +740,10 @@ async fn create_order(
             format!("you have {MAX_LIVE_ORDERS_PER_CLIENT} live orders: cancel one to arm another"),
         ));
     }
+    // Subscribed before arming, so the first placement's result can't slip past.
+    let mut events = state
+        .runtime
+        .subscribe(crate::runtime::Filter::Trader(req.trader.clone()));
     // The runtime reads the trader account: a refusal (no such account, no position on the
     // symbol, a kind it doesn't run yet) is about this order, not the request's shape.
     let id = state
@@ -747,6 +751,30 @@ async fn create_order(
         .add_order(req)
         .await
         .map_err(|e| ApiError(StatusCode::UNPROCESSABLE_ENTITY, e))?;
+    // A live order opens only once its first send lands: wait for that, up to PLACE_WAIT.
+    let first = tokio::time::timeout(PLACE_WAIT, async {
+        while let Some(e) = events.recv().await {
+            if let Event::Order { order } = e
+                && order.order_id == id
+                && order.state != OrderState::Placing
+            {
+                return Some(order);
+            }
+        }
+        None
+    })
+    .await
+    .ok()
+    .flatten();
+    if let Some(o) = &first
+        && o.state == OrderState::NotPlaced
+    {
+        let why = o.detail.strip_prefix("not placed: ").unwrap_or(&o.detail);
+        return Err(ApiError(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!("couldn't place it: {why}"),
+        ));
+    }
     let known: std::collections::BTreeSet<String> = state
         .runtime
         .list_orders(None)
@@ -756,10 +784,17 @@ async fn create_order(
     let mut inner = state.inner.lock().expect("unpoisoned");
     inner.placed_by.retain(|id, _| known.contains(id));
     inner.placed_by.insert(id.clone(), client.0.clone());
-    Ok(Json(
-        json!({ "order_id": id, "live": sends, "simulate": !sends }),
-    ))
+    Ok(Json(json!({
+        "order_id": id,
+        "live": sends,
+        "simulate": !sends,
+        // Still placing after PLACE_WAIT: it opens when the send lands, or never.
+        "placing": first.is_none(),
+    })))
 }
+
+/// How long arming waits for a live order's first send to land or be refused.
+const PLACE_WAIT: std::time::Duration = std::time::Duration::from_secs(45);
 
 #[derive(Deserialize)]
 struct TraderQuery {
