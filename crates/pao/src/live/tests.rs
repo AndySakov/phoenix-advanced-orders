@@ -542,6 +542,14 @@ async fn execute_sends_nothing_when_the_simulation_fails_or_a_limit_refuses() {
 
 #[tokio::test]
 async fn a_landing_failure_is_reported_failed_not_landed() {
+    assert!(
+        !outcome(Err(LandError::Rejected {
+            signature: "a".into(),
+            message: "no".into()
+        }
+        .into()))
+        .retry
+    );
     let wire = FakeWire {
         land: Err(LandError::Expired {
             signatures: vec!["a".into(), "b".into()],
@@ -1229,4 +1237,18 @@ mod restart {
                 .is_ok()
         );
     }
+}
+
+/// Privy couldn't be reached to sign: nothing went out, so the order tries again. A refusal
+/// to sign is Privy's answer, not the network's.
+#[test]
+fn an_unreachable_signer_is_the_networks_fault() {
+    let unreachable = outcome(Err(anyhow::Error::new(crate::rpc::Unreachable(
+        "Privy sign: 503 overloaded".into(),
+    ))));
+    assert_eq!(
+        (unreachable.retry, unreachable.error.as_deref()),
+        (true, Some("Privy sign: 503 overloaded"))
+    );
+    assert!(!outcome(Err(anyhow::anyhow!("Privy refused to sign (400): policy"))).retry);
 }

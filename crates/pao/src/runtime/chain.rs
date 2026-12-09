@@ -220,6 +220,17 @@ impl ChainShadow {
         })
     }
 
+    /// Simulates `tx`, or says why it couldn't: an RPC that couldn't be reached is
+    /// [`crate::rpc::transient`].
+    async fn try_simulate(&self, who: &TraderInfo, tx: &Tx) -> anyhow::Result<SimResult> {
+        match tx {
+            Tx::PlaceStop { .. } => self.place(who, tx).await,
+            Tx::PlaceBracket { .. } => self.place_bracket(who, tx).await,
+            Tx::Close { .. } => self.close(who, tx).await,
+            Tx::PlaceTakeProfits { .. } => self.place_take_profits(who, tx).await,
+        }
+    }
+
     /// Sends `tx` for real after its shadow simulation passed; refuses if it didn't.
     /// For a live trader whose shadow simulation passed: checks and reserves the send here,
     /// then lands it in a task of its own, which reports on [`Shadow::landings`]. Returns the
@@ -243,6 +254,9 @@ impl ChainShadow {
         let (ticket, ixs, signer) = match self.prepare_live(live, who, tx, mark).await {
             Ok(Ok((ticket, ixs, signer))) => (ticket.for_order(order), ixs, signer),
             Ok(Err(o)) => return refused_sim(shadow, o),
+            Err(e) if crate::rpc::transient(&e) => {
+                return refused_sim(shadow, Outcome::unreached(format!("{e:#}")));
+            }
             Err(e) => return refused_sim(shadow, Outcome::refused(format!("{e:#}"))),
         };
         let (gate, wire, done) = (live.gate.clone(), live.wire.clone(), live.done.clone());
@@ -611,17 +625,9 @@ impl Shadow for ChainShadow {
     }
 
     async fn simulate(&self, who: &TraderInfo, tx: &Tx) -> SimResult {
-        let r = match tx {
-            Tx::PlaceStop { .. } => self.place(who, tx).await,
-            Tx::PlaceBracket { .. } => self.place_bracket(who, tx).await,
-            Tx::Close { .. } => self.close(who, tx).await,
-            Tx::PlaceTakeProfits { .. } => self.place_take_profits(who, tx).await,
-        };
-        r.unwrap_or_else(|e| SimResult {
-            ok: false,
-            error: Some(format!("couldn't simulate: {e}")),
-            ..SimResult::default()
-        })
+        self.try_simulate(who, tx)
+            .await
+            .unwrap_or_else(|e| couldnt_simulate(&e))
     }
 
     async fn execute(&self, who: &TraderInfo, tx: &Tx, mark: Option<u64>) -> SimResult {
@@ -652,7 +658,18 @@ impl Shadow for ChainShadow {
                     return refused_sim(SimResult::default(), Outcome::refused(why));
                 }
                 let tx = &cancel_only_live_stops(tx, &fresh);
-                let shadow = self.simulate(&fresh, tx).await;
+                let shadow = match self.try_simulate(&fresh, tx).await {
+                    Ok(shadow) => shadow,
+                    Err(e) if crate::rpc::transient(&e) => {
+                        return refused_sim(
+                            SimResult::default(),
+                            Outcome::unreached(format!(
+                                "the shadow simulation couldn't reach the RPC: {e:#}"
+                            )),
+                        );
+                    }
+                    Err(e) => couldnt_simulate(&e),
+                };
                 self.send_live(live, &fresh, tx, shadow, mark, order).await
             }
             _ => self.simulate(who, tx).await,
@@ -772,6 +789,14 @@ fn cancel_only_live_stops(tx: &Tx, who: &TraderInfo) -> Tx {
         *replace = None;
     }
     tx
+}
+
+fn couldnt_simulate(e: &anyhow::Error) -> SimResult {
+    SimResult {
+        ok: false,
+        error: Some(format!("couldn't simulate: {e}")),
+        ..SimResult::default()
+    }
 }
 
 fn refused_sim(shadow: SimResult, out: Outcome) -> SimResult {
@@ -1254,6 +1279,8 @@ mod tests {
         /// When set, a simulation whose fee payer isn't one of these fails with
         /// `InvalidAccountForFee`, as Solana's does for a payer with no lamports.
         funded: Option<Vec<String>>,
+        /// Simulations answer 503, as an overloaded RPC does.
+        simulations_down: bool,
     }
 
     /// The first account key of a wire transaction's message: its fee payer.
@@ -1283,11 +1310,15 @@ mod tests {
     async fn rpc_call(
         axum::extract::State(chain): axum::extract::State<Chain>,
         axum::Json(req): axum::Json<serde_json::Value>,
-    ) -> axum::Json<serde_json::Value> {
+    ) -> axum::response::Response {
+        use axum::response::IntoResponse as _;
         use base64::Engine as _;
         use serde_json::json;
         let b64 = base64::engine::general_purpose::STANDARD;
         let mut c = chain.lock().unwrap();
+        if c.simulations_down && req["method"] == "simulateTransaction" {
+            return (axum::http::StatusCode::SERVICE_UNAVAILABLE, "overloaded").into_response();
+        }
         let params = &req["params"];
         let value = match req["method"].as_str().unwrap() {
             "getAccountInfo" => json!(c.accounts.get(params[0].as_str().unwrap()).map(|d| json!({
@@ -1319,6 +1350,49 @@ mod tests {
         axum::Json(
             json!({"jsonrpc": "2.0", "id": 1, "result": {"context": {"slot": 1}, "value": value}}),
         )
+        .into_response()
+    }
+
+    /// The RPC answers 503 to the shadow simulation before a live send: nothing is sent, and
+    /// the outcome blames the network, so the order tries again instead of stopping.
+    #[tokio::test]
+    async fn a_shadow_simulation_the_rpc_failed_is_the_networks_fault() {
+        let trader: Pubkey = "27M9AcPRL32UngegXPuCDvW72m3dx43xRK42X4S9BpUh"
+            .parse()
+            .unwrap();
+        let chain: Chain = Arc::new(std::sync::Mutex::new(FakeChain {
+            accounts: [(trader.to_string(), recorded("trader-27M9Ac"))].into(),
+            co: get_conditional_orders_address(&trader).unwrap().to_string(),
+            simulations_down: true,
+            ..FakeChain::default()
+        }));
+        let privy = crate::privy::Privy::new(
+            crate::privy::Config::new("app".into(), "secret".into(), "http://127.0.0.1:9".into()),
+            &std::env::temp_dir().join("pao-no-privy-store"),
+        )
+        .unwrap();
+        let config = LiveConfig::from_vars(None, Some(&trader.to_string()), None)
+            .unwrap()
+            .unwrap();
+        let shadow = recorded_shadow()
+            .with_rpc(fake_chain(chain).await)
+            .with_live(Some((config, Arc::new(privy))), None);
+        let armed = shadow.trader(trader).await.unwrap();
+        let stop = Tx::PlaceStop {
+            symbol: "SOL".into(),
+            side: PositionSide::Short,
+            trigger: 7_800,
+            replace: None,
+        };
+        let out = shadow.execute(&armed, &stop, None).await.live.unwrap();
+        assert_eq!(
+            (out.refused.as_deref(), out.retry, out.signature),
+            (
+                Some("the shadow simulation couldn't reach the RPC: 503 from the RPC"),
+                true,
+                None
+            )
+        );
     }
 
     async fn fake_chain(chain: Chain) -> SolanaRpc {
