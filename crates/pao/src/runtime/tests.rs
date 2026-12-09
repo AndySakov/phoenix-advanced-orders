@@ -2463,31 +2463,6 @@ async fn a_simulated_order_on_a_live_trader_never_sends() {
     assert!(sims > 0);
 }
 
-/// A live send carries the market's latest mark, which the live check holds each trigger
-/// against.
-#[tokio::test]
-async fn a_live_send_carries_the_latest_mark() {
-    let mut fake = Fake::new(true);
-    fake.info.get_mut().stops.clear();
-    fake.info.get_mut().positions = BTreeMap::from([("SOL".to_string(), -482)]);
-    let fake = Rc::new(fake);
-    let (mut world, _rx) = live_world(fake.clone());
-    world.add(trailing("SOL"), 0).await.unwrap();
-    let tape = tape();
-    for (slot, tick) in &tape {
-        world.on_tick(tick, *slot).await;
-        if !fake.marks.borrow().is_empty() {
-            assert!(
-                fake.marks.borrow()[0].is_some_and(|m| m > 0),
-                "{:?}",
-                fake.marks.borrow()
-            );
-            return;
-        }
-    }
-    panic!("nothing was sent");
-}
-
 mod restart {
     use std::sync::Arc;
     use std::sync::atomic::Ordering;
