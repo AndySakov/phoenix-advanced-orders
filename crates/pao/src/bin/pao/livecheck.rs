@@ -8,11 +8,12 @@
 //! at most. Nothing is sent.
 //!
 //! ```text
-//! pao live check <trader_account> [--logs] [--sim-only]
+//! pao live check <trader_account> [--logs] [--sim-only] [--symbol ETH]
 //! ```
 //!
 //! `--logs` prints each simulation's program logs. `--sim-only` builds and simulates with the
-//! trader's position authority as signer and skips Privy.
+//! trader's position authority as signer and skips Privy. `--symbol` acts on that market's
+//! position instead of the first live market's.
 //!
 //! Needs `PRIVY_APP_ID` and `PRIVY_APP_SECRET`, except with `--sim-only`. Never creates a Privy wallet or policy: the
 //! trader must already be delegated to its wallet.
@@ -30,7 +31,8 @@ use serde_json::json;
 use solana_message::Hash;
 use solana_pubkey::Pubkey;
 
-const USAGE: &str = "usage: pao live check <trader_account> [--logs] [--sim-only]";
+const USAGE: &str =
+    "usage: pao live check <trader_account> [--logs] [--sim-only] [--symbol SYMBOL]";
 
 /// Stops and take-profits sit this far from the mark, so nothing built here could trigger.
 const DISTANCE: f64 = 0.3;
@@ -162,15 +164,18 @@ pub async fn ask(client: &privy::Client, wallet_id: &str, tx: &[u8]) -> anyhow::
     })
 }
 
-/// The trader's first SOL or BTC position, its live stop, and the mark. Without one: a 1-lot
-/// SOL long, so every transaction still builds.
+/// The trader's position on `only`, or else on the first live market it holds, its live stop,
+/// and the mark. Without one: a 1-lot long on that market (SOL by default), so every
+/// transaction still builds.
 fn plan(
     metadata: &PhoenixMetadata,
     who: &TraderInfo,
     marks: &std::collections::BTreeMap<String, f64>,
+    only: Option<&str>,
 ) -> anyhow::Result<Plan> {
     let (symbol, lots) = pao::live::LIVE_SYMBOLS
         .iter()
+        .filter(|s| only.is_none_or(|o| o == **s))
         .find_map(|s| {
             who.positions
                 .get(*s)
@@ -178,8 +183,9 @@ fn plan(
                 .map(|l| (s.to_string(), *l))
         })
         .unwrap_or_else(|| {
-            println!("no SOL or BTC position: building for a 1-lot SOL long");
-            ("SOL".into(), 1)
+            let s = only.unwrap_or("SOL");
+            println!("no {s} position: building for a 1-lot {s} long");
+            (s.into(), 1)
         });
     let mark = marks
         .get(&symbol)
@@ -213,6 +219,20 @@ pub async fn run(args: Vec<String>) -> anyhow::Result<()> {
         had
     };
     let (logs, sim_only) = (flag("--logs"), flag("--sim-only"));
+    let only = match args.iter().position(|a| *a == "--symbol") {
+        Some(i) if i + 1 < args.len() => {
+            let s = args.remove(i + 1).to_uppercase();
+            args.remove(i);
+            anyhow::ensure!(
+                pao::live::LIVE_SYMBOLS.contains(&s.as_str()),
+                "{s} is not a live market (only {})",
+                pao::live::LIVE_SYMBOLS.join(", ")
+            );
+            Some(s)
+        }
+        Some(_) => anyhow::bail!("{USAGE}"),
+        None => None,
+    };
     let ["check", trader] = args[..] else {
         anyhow::bail!("{USAGE}");
     };
@@ -274,7 +294,7 @@ pub async fn run(args: Vec<String>) -> anyhow::Result<()> {
     let marks = pao::runtime::LiveMarks::default()
         .latest(&pao::live::LIVE_SYMBOLS.map(String::from))
         .await;
-    let plan = plan(metadata, &who, &marks)?;
+    let plan = plan(metadata, &who, &marks, only.as_deref())?;
     println!(
         "acts on {} {:?} {} lots, mark {} ticks, {}, notional cap {:.2} USDC\n",
         plan.symbol,
@@ -350,6 +370,7 @@ pub async fn run(args: Vec<String>) -> anyhow::Result<()> {
                         mark: sim.mark,
                         conditional_orders: pao::live::conditional_orders(&bytes)
                             .unwrap_or_default(),
+                        cancels: pao::live::cancelled_orders(&bytes).unwrap_or_default(),
                         resting_after: sim.resting_after.clone(),
                         notional_bound_usdc: shadow.notional_bound(tx, before.unsigned_abs())?,
                         simulated_fill_usdc: sim.fill_usdc,
@@ -446,6 +467,7 @@ mod tests {
             stops: BTreeMap::new(),
             take_profits: BTreeMap::new(),
             entries: BTreeMap::new(),
+            sequences: BTreeMap::new(),
             conditional_orders: true,
         };
         let shadow = shadow();

@@ -396,6 +396,16 @@ impl ChainShadow {
                 entries.insert(symbol, (p.base_lots, vq));
             }
         }
+        let mut sequences = BTreeMap::new();
+        for (asset_id, p) in
+            phoenix_rise::accounts::trader::Trader::try_from_account_bytes(data)?.positions()
+        {
+            if let Some(symbol) = self.symbol_of(asset_id)
+                && positions.contains_key(&symbol)
+            {
+                sequences.insert(symbol, p.to_position().position_sequence_number);
+            }
+        }
         Ok(TraderInfo {
             trader,
             signer: t.position_authority,
@@ -405,6 +415,7 @@ impl ChainShadow {
             stops,
             take_profits,
             entries,
+            sequences,
             conditional_orders: co_data.is_some(),
         })
     }
@@ -696,6 +707,9 @@ impl Shadow for ChainShadow {
                     Ok(tx) => tx,
                     Err(why) => return refused_sim(SimResult::default(), Outcome::refused(why)),
                 };
+                if let Err(why) = clear_of_the_keeper(&tx, &fresh) {
+                    return refused_sim(SimResult::default(), Outcome::refused(why));
+                }
                 let tx = &cancel_only_live_stops(&tx, &fresh);
                 let shadow = match self.live_shadow(&fresh, tx).await {
                     Ok(shadow) => shadow,
@@ -797,6 +811,8 @@ fn sized(stop: NativeStop, who: &TraderInfo, symbol: &str) -> NativeStop {
 /// position since. A close of the whole position, like the backstop's, closes what is left
 /// of it, never more than it asked for. Any other close sized from a bigger position than the
 /// chain holds is refused: closing from the older read would close the reduced part twice.
+/// A position closed and opened again since (its sequence number moved on) is refused
+/// whatever its size: the close was for the old one.
 fn fit_close(tx: &Tx, cached: &TraderInfo, fresh: &TraderInfo) -> Result<Tx, String> {
     let Tx::Close {
         symbol,
@@ -807,6 +823,14 @@ fn fit_close(tx: &Tx, cached: &TraderInfo, fresh: &TraderInfo) -> Result<Tx, Str
     else {
         return Ok(tx.clone());
     };
+    if let (Some(was), Some(now)) = (cached.sequences.get(symbol), fresh.sequences.get(symbol))
+        && was != now
+    {
+        return Err(format!(
+            "the {symbol} position on chain isn't the one this close was sized from: it was \
+             closed and another opened since; not closing the new one"
+        ));
+    }
     let open = |w: &TraderInfo| {
         super::machine::open_lots(w.positions.get(symbol).copied().unwrap_or(0), *side)
     };
@@ -864,6 +888,58 @@ fn crossed_stops(tx: &Tx, who: &TraderInfo) -> Vec<u8> {
         })
         .map(|&(index, _)| index)
         .collect()
+}
+
+/// Refuses a partial close (cross, trim, guard, time exit, a scale-out chunk) while one of the
+/// position's stops or take-profit legs in `who` is crossed at its mark: Phoenix's keeper may
+/// be filling it right now, and the two landing together would close more than the close's
+/// share, which reduce-only doesn't bound. A close of the whole position goes: reduce-only
+/// bounds it, and it cancels the crossed stops ([`crossed_stops`]).
+fn clear_of_the_keeper(tx: &Tx, who: &TraderInfo) -> Result<(), String> {
+    let Tx::Close {
+        symbol,
+        side,
+        base_lots,
+        mark,
+        ..
+    } = tx
+    else {
+        return Ok(());
+    };
+    let open = super::machine::open_lots(who.positions.get(symbol).copied().unwrap_or(0), *side);
+    if open == 0 || *base_lots >= open {
+        return Ok(());
+    }
+    let stop = who
+        .stops
+        .get(symbol)
+        .into_iter()
+        .flatten()
+        .map(|&(_, trigger)| trigger)
+        .find(|&trigger| match side {
+            PositionSide::Long => *mark <= trigger,
+            PositionSide::Short => *mark >= trigger,
+        });
+    let leg = who
+        .take_profits
+        .get(symbol)
+        .into_iter()
+        .flatten()
+        .map(|&(_, trigger, _)| trigger)
+        .find(|&trigger| match side {
+            PositionSide::Long => *mark >= trigger,
+            PositionSide::Short => *mark <= trigger,
+        });
+    let (what, trigger) = match (stop, leg) {
+        (Some(t), _) => ("stop", t),
+        (None, Some(t)) => ("take-profit leg", t),
+        (None, None) => return Ok(()),
+    };
+    Err(format!(
+        "the {symbol} position's {what} at {trigger} ticks is crossed at the mark {mark}: \
+         Phoenix's keeper may be filling it now, and a partial close of {base_lots} of {open} \
+         lots alongside could close more than its share; not sent"
+    ))
 }
 
 /// `who` without the stops [`crossed_stops`] would cancel, when `sim` filled less than all of
@@ -1079,9 +1155,13 @@ pub async fn simulate_live(
         )),
         _ => Some(Vec::new()),
     };
-    let mark = mark
-        .transpose()
-        .map_err(|e| e.context(format!("couldn't read the {symbol} mark on chain")))?;
+    let mark = mark.transpose().map_err(|e| {
+        let e = e.context(format!("couldn't read the {symbol} mark on chain"));
+        match crate::rpc::transient(&e) {
+            true => e,
+            false => crate::live::MarkWait(format!("{e:#}")).into(),
+        }
+    })?;
     let fill = fill_from_events(&sim.events, trader, builder_account);
     let fill_usdc = metadata
         .get_market_calculator(symbol)
@@ -1460,6 +1540,7 @@ mod tests {
                     read_at: 1,
                 }),
                 conditional_orders: orders,
+                cancels: Vec::new(),
                 resting_after: Some(Vec::new()),
                 notional_bound_usdc: 1.0,
                 simulated_fill_usdc: 0.0,
@@ -1728,8 +1809,9 @@ mod tests {
     }
 
     /// A stop is simulated for live mode only with the mark read on chain. A read the RPC
-    /// couldn't serve is the network's (`rpc::transient`), so the order tries again, whether it
-    /// failed before arming or right before signing. A close doesn't read the mark.
+    /// couldn't serve is the network's (`rpc::transient`); one it served that has no mark is
+    /// the mark's (`live::waits_on_mark`). Either way the order tries again, whether it failed
+    /// before arming or right before signing. A close doesn't read the mark.
     #[tokio::test]
     async fn a_stop_needs_the_mark_on_chain_and_a_close_does_not() {
         let trader: Pubkey = "27M9AcPRL32UngegXPuCDvW72m3dx43xRK42X4S9BpUh"
@@ -1772,8 +1854,11 @@ mod tests {
         .unwrap_err();
         assert_eq!(
             format!("{e:#}"),
-            "couldn't read the SOL mark on chain: no perp asset map"
+            "held back by the mark on chain: couldn't read the SOL mark on chain: no perp asset map"
         );
+        // Not the network's, but the order still waits for a mark it can read.
+        assert!(!crate::rpc::transient(&e));
+        assert!(crate::live::outcome(Err(e)).retry);
         chain.lock().unwrap().marks_down = true;
         let e = simulate_live(
             &rpc,
@@ -1921,6 +2006,7 @@ mod tests {
             stops: BTreeMap::from([("SOL".to_string(), stops.to_vec())]),
             take_profits: BTreeMap::new(),
             entries: BTreeMap::new(),
+            sequences: BTreeMap::new(),
             conditional_orders: true,
         }
     }
@@ -2078,20 +2164,100 @@ mod tests {
         );
     }
 
+    /// 4jFc9m's half close at its stop's trigger, live: refused before anything is simulated,
+    /// since Phoenix's keeper may be filling the crossed stop.
+    #[tokio::test]
+    async fn a_live_partial_close_beside_a_crossed_stop_is_refused() {
+        let trader: Pubkey = "4jFc9mvciEyVPYmtRMkvt9x935i7K75uj55GwngHvMAF"
+            .parse()
+            .unwrap();
+        let co = get_conditional_orders_address(&trader).unwrap().to_string();
+        let chain: Chain = Arc::new(std::sync::Mutex::new(FakeChain {
+            accounts: [
+                (trader.to_string(), recorded("trader-4jFc9m")),
+                (co.clone(), recorded("co-4jFc9m")),
+            ]
+            .into(),
+            co,
+            ..FakeChain::default()
+        }));
+        let privy = crate::privy::Privy::new(
+            crate::privy::Config::new("app".into(), "secret".into(), "http://127.0.0.1:9".into()),
+            &std::env::temp_dir().join("pao-no-privy-store"),
+        )
+        .unwrap();
+        let config = LiveConfig::from_vars(None, Some(&trader.to_string()), None)
+            .unwrap()
+            .unwrap();
+        let shadow = recorded_shadow()
+            .with_rpc(fake_chain(chain.clone()).await)
+            .with_live(Some((config, Arc::new(privy))), None);
+        let cached = shadow.trader(trader).await.unwrap();
+        let lots = cached.positions["SOL"].unsigned_abs();
+        let side = if cached.positions["SOL"] > 0 {
+            PositionSide::Long
+        } else {
+            PositionSide::Short
+        };
+        let (_, trigger) = cached.stops["SOL"][0];
+        let half = Tx::Close {
+            symbol: "SOL".into(),
+            side,
+            base_lots: lots / 2,
+            mark: trigger,
+            client_order_id: 1,
+        };
+        let r = shadow.execute(&cached, &half).await;
+        let refused = r.live.and_then(|o| o.refused).unwrap_or_default();
+        assert!(
+            refused.starts_with(&format!(
+                "the SOL position's stop at {trigger} ticks is crossed at the mark {trigger}"
+            )),
+            "{refused}"
+        );
+        assert!(chain.lock().unwrap().simulated.is_empty());
+    }
+
+    /// The position sequence number comes from the trader account's bytes. 4jFc9m's SOL
+    /// position (recorded 8 Dec) is at 39: Phoenix keeps it across positions that went flat.
+    #[test]
+    fn a_traders_position_sequence_is_read_from_its_account() {
+        let shadow = recorded_shadow();
+        let trader: Pubkey = "4jFc9mvciEyVPYmtRMkvt9x935i7K75uj55GwngHvMAF"
+            .parse()
+            .unwrap();
+        let who = shadow
+            .trader_info(trader, &recorded("trader-4jFc9m"), None)
+            .unwrap();
+        assert_eq!(who.sequences, BTreeMap::from([("SOL".to_string(), 39)]));
+    }
+
     /// Phoenix as the keeper race sees it: a long, the trader's native stop on it (sized at the
     /// whole position), Phoenix's keeper firing that stop, and Ratchet's close transaction
     /// landing. Reduce-only as simulated on mainnet: a fill takes at most what is open, and a
     /// close on a flat position is refused (`OrderReduceOnlyIncreaseExposure`). A cancel of a
     /// stop that is gone does nothing, as simulated on mainnet
-    /// (`mainnet_a_backstop_close_cancels_its_crossed_stop_and_closes`).
+    /// (`mainnet_a_backstop_close_cancels_its_crossed_stop_and_closes`). A position that goes
+    /// through zero moves its sequence number on, as Phoenix's SDK mirrors it.
     struct Phoenix {
         lots: i64,
         stop: Option<(u8, u64)>,
+        sequence: u8,
     }
 
     impl Phoenix {
+        fn new(lots: i64, stop: Option<(u8, u64)>) -> Self {
+            Self {
+                lots,
+                stop,
+                sequence: 0,
+            }
+        }
+
         fn read(&self) -> TraderInfo {
-            holding(self.lots, &self.stop.into_iter().collect::<Vec<_>>())
+            let mut who = holding(self.lots, &self.stop.into_iter().collect::<Vec<_>>());
+            who.sequences.insert("SOL".into(), self.sequence);
+            who
         }
 
         /// The keeper fires the stop if it is still there, filling at most `liquidity`.
@@ -2099,9 +2265,22 @@ mod tests {
             if self.stop.take().is_none() {
                 return 0;
             }
+            self.fill(liquidity)
+        }
+
+        /// A reduce-only fill of at most `liquidity` lots of the long.
+        fn fill(&mut self, liquidity: u64) -> u64 {
             let fill = self.lots.max(0).unsigned_abs().min(liquidity);
             self.lots -= fill as i64;
+            if fill > 0 && self.lots == 0 {
+                self.sequence = self.sequence.wrapping_add(1);
+            }
             fill
+        }
+
+        /// The trader opens `lots` more of a long.
+        fn open(&mut self, lots: i64) {
+            self.lots += lots;
         }
 
         fn land(&mut self, cancels: &[u8], base_lots: u64) -> Result<u64, &'static str> {
@@ -2111,9 +2290,7 @@ mod tests {
             if self.stop.is_some_and(|(i, _)| cancels.contains(&i)) {
                 self.stop = None;
             }
-            let fill = base_lots.min(self.lots.unsigned_abs());
-            self.lots -= fill as i64;
-            Ok(fill)
+            Ok(self.fill(base_lots))
         }
     }
 
@@ -2124,6 +2301,8 @@ mod tests {
         BeforeTheRead,
         /// After that read, before the live send reads the chain again.
         BeforeTheFreshRead,
+        /// As `BeforeTheFreshRead`, and the trader opens a new 7-lot long right after.
+        BeforeTheFreshReadThenReopened,
         /// After the fresh read, before the close lands: its transaction is already built.
         BeforeTheClose,
         /// After the close landed, once the trader has opened a new long.
@@ -2136,10 +2315,7 @@ mod tests {
     fn race(when: KeeperLands, keeper_fills: u64) -> (u64, Option<u64>, i64) {
         use crate::trailing::{Backstop, Step};
         let (stop, mark) = (5_000, 4_990);
-        let mut chain = Phoenix {
-            lots: 20,
-            stop: Some((1, stop)),
-        };
+        let mut chain = Phoenix::new(20, Some((1, stop)));
         let mut keeper = 0;
         let mut backstop = Backstop::new(PositionSide::Long, 100, 20);
         if when == KeeperLands::BeforeTheRead {
@@ -2154,6 +2330,10 @@ mod tests {
         if when == KeeperLands::BeforeTheFreshRead {
             keeper += chain.keeper(keeper_fills);
         }
+        if when == KeeperLands::BeforeTheFreshReadThenReopened {
+            keeper += chain.keeper(keeper_fills);
+            chain.open(7);
+        }
         let fresh = chain.read();
         let Ok(tx) = fit_close(&close_of(base_lots, mark), &cached, &fresh) else {
             return (keeper, None, chain.lots);
@@ -2165,7 +2345,7 @@ mod tests {
         }
         let closed = chain.land(&cancels, lots_of(&tx)).ok();
         if when == KeeperLands::AfterTheClose {
-            chain.lots += 7;
+            chain.open(7);
             keeper += chain.keeper(keeper_fills);
         }
         (keeper, closed, chain.lots)
@@ -2174,7 +2354,8 @@ mod tests {
     /// Issues #131 and #112: wherever the keeper's fill lands against the backstop's close,
     /// full or partial, the two together close the 20 lots once, the position never flips,
     /// and once the close lands the keeper has nothing left to fire, even on a long the trader
-    /// opens after.
+    /// opens after. A long the trader opens after the keeper closed the old one, before the
+    /// send reads the chain again, isn't closed: it is another position.
     #[test]
     fn the_backstop_and_the_keeper_never_close_the_position_twice() {
         use KeeperLands::*;
@@ -2184,6 +2365,7 @@ mod tests {
             (BeforeTheRead, 8, (8, Some(12), 0)),
             (BeforeTheFreshRead, 20, (20, None, 0)),
             (BeforeTheFreshRead, 8, (8, Some(12), 0)),
+            (BeforeTheFreshReadThenReopened, 20, (20, None, 7)),
             (BeforeTheClose, 20, (20, None, 0)),
             (BeforeTheClose, 8, (8, Some(12), 0)),
             (AfterTheClose, 20, (0, Some(20), 7)),
@@ -2196,6 +2378,236 @@ mod tests {
                 "{when:?}, the keeper fills {fills}"
             );
         }
+    }
+
+    /// A partial close of half the position (a cross, a trim, a guard, a time exit) sized from
+    /// the runtime's read at `mark`, with the keeper filling `keeper_fills` of the stop at 5000
+    /// at `when`. Returns the lots the keeper and the close filled, and the position after.
+    fn partial_race(when: KeeperLands, keeper_fills: u64, mark: u64) -> (u64, Option<u64>, i64) {
+        use KeeperLands::*;
+        let mut chain = Phoenix::new(20, Some((1, 5_000)));
+        let mut keeper = 0;
+        if when == BeforeTheRead {
+            keeper += chain.keeper(keeper_fills);
+        }
+        let cached = chain.read();
+        let share = cached.positions["SOL"].unsigned_abs() / 2;
+        if when == BeforeTheFreshRead {
+            keeper += chain.keeper(keeper_fills);
+        }
+        let fresh = chain.read();
+        let sent = fit_close(&close_of(share, mark), &cached, &fresh)
+            .and_then(|tx| clear_of_the_keeper(&tx, &fresh).map(|()| tx));
+        if when == BeforeTheClose {
+            keeper += chain.keeper(keeper_fills);
+        }
+        let closed = sent
+            .ok()
+            .and_then(|tx| chain.land(&crossed_stops(&tx, &fresh), lots_of(&tx)).ok());
+        if when == AfterTheClose {
+            keeper += chain.keeper(keeper_fills);
+        }
+        (keeper, closed, chain.lots)
+    }
+
+    /// A partial close and the keeper never both take their share of the same position: while
+    /// the stop is crossed the close waits for the keeper (it is refused), and once the keeper
+    /// has filled, the close is sized from what is left. Unrefused, the keeper's 8 lots
+    /// landing between the send's read and its close would leave 2 lots, not 6 or 12.
+    #[test]
+    fn a_partial_close_and_the_keeper_never_both_take_their_share() {
+        use KeeperLands::*;
+        let crossed = 4_990;
+        let cases = [
+            (Never, 20, crossed, (0, None, 20)),
+            (BeforeTheRead, 20, crossed, (20, None, 0)),
+            (BeforeTheRead, 8, crossed, (8, Some(6), 6)),
+            (BeforeTheFreshRead, 8, crossed, (8, None, 12)),
+            (BeforeTheClose, 20, crossed, (20, None, 0)),
+            (BeforeTheClose, 8, crossed, (8, None, 12)),
+            (AfterTheClose, 8, crossed, (8, None, 12)),
+            // The mark hasn't reached the stop: the keeper has nothing to fire.
+            (Never, 20, 5_010, (0, Some(10), 10)),
+        ];
+        for (when, fills, mark, want) in cases {
+            assert_eq!(
+                partial_race(when, fills, mark),
+                want,
+                "{when:?}, the keeper fills {fills}, mark {mark}"
+            );
+        }
+    }
+
+    /// The backstop's whole close at the crossed stop: the shadow simulation finds `shadow`
+    /// lots of liquidity, the final simulation before signing (`SimulateFirst`, through
+    /// `check_limits`) and the landing `signing`. The keeper then fires whatever stop is left,
+    /// with all the liquidity it needs. Returns what the close and the keeper filled, and the
+    /// position after.
+    fn short_fill_race(shadow: u64, signing: u64) -> (Option<u64>, u64, i64) {
+        let mut chain = Phoenix::new(20, Some((1, 5_000)));
+        let fresh = chain.read();
+        let tx = close_of(20, 4_990);
+        let shadow_sim = SimResult {
+            ok: true,
+            fill: Some(FillLots {
+                base_lots: shadow.min(20),
+                ..FillLots::default()
+            }),
+            ..SimResult::default()
+        };
+        let who = keeping_stops_on_a_short_fill(&tx, &fresh, &shadow_sim).unwrap_or(fresh);
+        let cancels = crossed_stops(&tx, &who);
+        let config = LiveConfig::from_vars(None, Some(&who.trader.to_string()), None)
+            .unwrap()
+            .unwrap();
+        let at_signing = crate::live::Check {
+            trader: who.trader,
+            symbol: "SOL".into(),
+            side: PositionSide::Long,
+            before: 20,
+            after: Some(20 - signing.min(20) as i64),
+            close_lots: Some(20),
+            market_orders: vec![crate::live::MarketOrder {
+                side: Side::Ask,
+                base_lots: 20,
+                immediate_or_cancel: true,
+                reduce_only: true,
+            }],
+            asset_id: 2,
+            mark: None,
+            conditional_orders: Vec::new(),
+            cancels: cancels.clone(),
+            resting_after: None,
+            notional_bound_usdc: 1.0,
+            simulated_fill_usdc: 1.0,
+        };
+        let closed = crate::live::check_limits(&config, &at_signing)
+            .ok()
+            .and_then(|()| chain.land(&cancels, signing.min(20)).ok());
+        let keeper = chain.keeper(u64::MAX);
+        (closed, keeper, chain.lots)
+    }
+
+    /// A close that cancels the stop fills it all or isn't signed: the book thinning to 12
+    /// lots between the shadow simulation and signing would otherwise leave 8 lots open with
+    /// no stop (`(Some(12), 0, 8)`). Not signed, the stop stays and the keeper closes them.
+    #[test]
+    fn a_close_that_cancels_the_stop_never_leaves_lots_without_it() {
+        assert_eq!(short_fill_race(20, 20), (Some(20), 0, 0));
+        assert_eq!(short_fill_race(20, 12), (None, 20, 0));
+        assert_eq!(short_fill_race(12, 12), (Some(12), 8, 0));
+    }
+
+    /// A scale-out level's chunk of 5 lots, its leg on chain, at the backstop: the leg is
+    /// cancelled in a transaction of its own (`cancel_lands` decides whether that lands before
+    /// or after the keeper's fill), the position read after, and the chunk closed for what
+    /// the read says is still owed. Returns the lots the keeper and the close filled, and the
+    /// position after. The leg is the model's stop slot: it fires once, and a cancel of it
+    /// once gone does nothing.
+    fn scale_out_race(keeper_first: bool, keeper_fills: u64) -> (u64, Option<u64>, i64) {
+        let mut chain = Phoenix::new(20, Some((2, 6_200)));
+        let sized_from = 20;
+        let mut keeper = 0;
+        let mut cached = chain.read();
+        cached.stops.clear();
+        cached
+            .take_profits
+            .insert("SOL".into(), vec![(2, 6_200, Some(5))]);
+        // The chunk close beside its crossed leg is refused: the cancel goes first.
+        assert!(clear_of_the_keeper(&close_of(5, 6_210), &cached).is_err());
+        if keeper_first {
+            keeper += chain.keeper(keeper_fills);
+        }
+        chain.stop = chain.stop.filter(|&(i, _)| i != 2);
+        keeper += chain.keeper(keeper_fills);
+        let mut after = chain.read();
+        after.stops.clear();
+        let owed = 5 - (sized_from - after.positions["SOL"]).unsigned_abs().min(5);
+        if owed == 0 {
+            return (keeper, None, chain.lots);
+        }
+        let tx = close_of(owed, 6_210);
+        let closed = fit_close(&tx, &after, &after)
+            .and_then(|tx| clear_of_the_keeper(&tx, &after).map(|()| tx))
+            .ok()
+            .and_then(|tx| chain.land(&[], lots_of(&tx)).ok());
+        (keeper, closed, chain.lots)
+    }
+
+    /// The scale-out backstop and its own leg take the level's 5 lots once between them,
+    /// wherever the keeper's fill lands against the cancel.
+    #[test]
+    fn a_scale_out_backstop_and_its_leg_take_the_chunk_once() {
+        assert_eq!(scale_out_race(false, 5), (0, Some(5), 15));
+        assert_eq!(scale_out_race(true, 5), (5, None, 15));
+        assert_eq!(scale_out_race(true, 2), (2, Some(3), 15));
+    }
+
+    #[test]
+    fn a_close_for_a_position_since_closed_and_opened_again_is_refused() {
+        let mut cached = holding(20, &[]);
+        cached.sequences.insert("SOL".into(), 3);
+        let mut fresh = holding(7, &[]);
+        fresh.sequences.insert("SOL".into(), 4);
+        assert_eq!(
+            fit_close(&close_of(20, 6_000), &cached, &fresh),
+            Err(
+                "the SOL position on chain isn't the one this close was sized from: it was \
+                 closed and another opened since; not closing the new one"
+                    .into()
+            )
+        );
+        fresh.sequences.insert("SOL".into(), 3);
+        assert_eq!(
+            fit_close(&close_of(20, 6_000), &cached, &fresh),
+            Ok(close_of(7, 6_000))
+        );
+        // A read without sequence numbers can't tell: sized as before.
+        assert_eq!(
+            fit_close(&close_of(20, 6_000), &cached, &holding(7, &[])),
+            Ok(close_of(7, 6_000))
+        );
+    }
+
+    #[test]
+    fn a_partial_close_waits_while_a_stop_or_take_profit_leg_of_the_position_is_crossed() {
+        let mut who = holding(20, &[(1, 5_000)]);
+        who.take_profits
+            .insert("SOL".into(), vec![(4, 6_200, Some(5))]);
+        assert_eq!(
+            clear_of_the_keeper(&close_of(10, 5_000), &who),
+            Err(
+                "the SOL position's stop at 5000 ticks is crossed at the mark 5000: Phoenix's \
+                 keeper may be filling it now, and a partial close of 10 of 20 lots alongside \
+                 could close more than its share; not sent"
+                    .into()
+            )
+        );
+        assert!(
+            clear_of_the_keeper(&close_of(10, 6_200), &who)
+                .unwrap_err()
+                .starts_with("the SOL position's take-profit leg at 6200 ticks is crossed")
+        );
+        assert_eq!(clear_of_the_keeper(&close_of(10, 5_001), &who), Ok(()));
+        assert_eq!(clear_of_the_keeper(&close_of(10, 6_199), &who), Ok(()));
+        // A close of the whole position goes, and cancels the stop.
+        assert_eq!(clear_of_the_keeper(&close_of(20, 5_000), &who), Ok(()));
+        let short = Tx::Close {
+            symbol: "SOL".into(),
+            side: PositionSide::Short,
+            base_lots: 10,
+            mark: 7_000,
+            client_order_id: 1,
+        };
+        let mut who = holding(-20, &[(2, 7_000)]);
+        assert!(clear_of_the_keeper(&short, &who).is_err());
+        who.stops.clear();
+        who.take_profits
+            .insert("SOL".into(), vec![(3, 7_000, None)]);
+        assert!(clear_of_the_keeper(&short, &who).is_err());
+        who.take_profits
+            .insert("SOL".into(), vec![(3, 6_999, None)]);
+        assert_eq!(clear_of_the_keeper(&short, &who), Ok(()));
     }
 
     /// The live send builds the whole close from the fresh read: 27M9Ac holds 16 lots on chain

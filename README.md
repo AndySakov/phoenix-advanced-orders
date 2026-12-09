@@ -43,7 +43,9 @@ reduce-only IOC instead (`Breached`).
 `--backstop-slots`), re-reads the position and closes whatever the keeper left with a
 reduce-only IOC sized to that read. Live, the send reads the chain again and closes what is
 left then, and cancels the crossed native stop in the same transaction, so the keeper's fill
-and the close can't both land: whichever is first, the other finds nothing to close.
+and the close can't both land: whichever is first, the other finds nothing to close. The
+backstop is tied to the position its stop protected (Phoenix's position sequence number): a
+position opened after the stop filled is left alone.
 
 **Cross-market conditional** (`crates/pao/src/cross.rs`). One market's mark acts on a
 position in another: close a percentage with a Flight-wrapped reduce-only IOC, or place a
@@ -351,8 +353,12 @@ pao app [--port 8400] [--bind 127.0.0.1] [--web DIR] [--public-host NAME]...
 
 By default it answers only to `127.0.0.1:<port>` and `localhost:<port>`. Behind a
 Cloudflare Tunnel, pass the public name: `pao app --public-host ratchet-app.teminife.com`. Pages
-on `https://ratchet.teminife.com`, `https://andysakov.github.io`, each public host and localhost
-may call it from a browser; a state-changing request from any other site is refused. Public
+on `https://ratchet.teminife.com`, each public host and localhost may call it from a browser;
+a state-changing request from any other site is refused. The GitHub Pages build
+(`https://andysakov.github.io`) may only read: it is another site, so the sign-in cookie never
+reaches it, and the app UI served from there opens the app to sign in. With more than one
+`--public-host`, page loads on the others redirect to the first, so there is one origin and one
+sign-in; `/api/` answers on every name. Public
 clients (by `CF-Connecting-IP`) get 600 reads a minute and 60 changes, streams or chain
 reads a minute, one demo, 8 streams and 20 live orders each (4 demos and 200 streams in
 all); bodies are capped at 16 KiB.

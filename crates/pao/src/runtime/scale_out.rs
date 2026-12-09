@@ -1,7 +1,9 @@
 //! The runtime's glue for [`crate::orders::scale_out`]. On the first mark it places one native
 //! take-profit leg per level not yet reached, sized in base lots, in one transaction. When a
 //! level with a leg crosses, Phoenix's keeper fills it (not simulated); after the backstop
-//! delay the runtime's position is read and a reduce-only IOC closes only what the keeper left.
+//! delay the fired legs still on chain are cancelled first, in a transaction of their own, and
+//! once that lands the position is read and a reduce-only IOC closes only what the keeper
+//! left: the keeper can't fill a leg after the read the close is sized from.
 //! Levels already reached at the first mark, and every level if the legs can't be placed, are
 //! taken with IOCs at once.
 
@@ -56,6 +58,10 @@ pub(crate) struct ScaleOutMachine {
     engine: ScaleOut,
     native: Native,
     backstop_due: Option<u64>,
+    /// The legs (trigger, lots) that fired since the last backstop.
+    fired_legs: Vec<(u64, u64)>,
+    /// The fired legs' cancel is out: the backstop reads once it settles.
+    cancelling: bool,
     read_slot: u64,
     attempts: u32,
     state: OrderState,
@@ -121,6 +127,8 @@ pub(crate) fn build(
         engine,
         native: Native::Unplaced,
         backstop_due: None,
+        fired_legs: Vec::new(),
+        cancelling: false,
         read_slot: 0,
         attempts: 0,
         state: OrderState::Armed,
@@ -284,6 +292,28 @@ impl ScaleOutMachine {
         ]
     }
 
+    /// The indexes of the legs that fired, as the last read shows them still on chain. Each
+    /// is cancelled before the backstop closes: one the keeper filled meanwhile is already
+    /// gone, so the read after the cancel shows its fill, and one it hadn't can no longer
+    /// fill on top of the close.
+    fn fired_legs_on_chain(&mut self, ctx: &Ctx<'_>) -> Vec<u8> {
+        let on_chain = ctx
+            .take_profits
+            .get(&self.symbol)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let mut cancel = Vec::new();
+        for (trigger, lots) in std::mem::take(&mut self.fired_legs) {
+            if let Some(&(i, ..)) = on_chain
+                .iter()
+                .find(|&&(i, t, l)| t == trigger && l == Some(lots) && !cancel.contains(&i))
+            {
+                cancel.push(i);
+            }
+        }
+        cancel
+    }
+
     /// Legs for the levels not yet fired, nearest-first; a zero-lot chunk gets none.
     fn legs(&self) -> (Vec<usize>, Vec<(u64, u64)>) {
         self.engine
@@ -334,6 +364,7 @@ impl Machine for ScaleOutMachine {
                 self.engine
                     .keeper_fills(&self.id, ctx.open(&self.symbol, self.side), due);
                 self.backstop_due = Some(due);
+                self.fired_legs.push((self.triggers[level], chunk_lots));
                 out.push(Intent::Step {
                     step: "crossed",
                     detail: format!(
@@ -370,7 +401,7 @@ impl Machine for ScaleOutMachine {
                 }));
             }
         }
-        if self.backstop_due.is_none() && !self.state.is_terminal() {
+        if self.backstop_due.is_none() && !self.cancelling && !self.state.is_terminal() {
             out.extend(self.follow_position(ctx));
         }
         if let Some(due) = self.backstop_due
@@ -378,20 +409,58 @@ impl Machine for ScaleOutMachine {
         {
             self.backstop_due = None;
             self.read_slot = self.read_slot.max(tick.slot);
-            out.push(Intent::Step {
-                step: "backstop",
-                detail: format!(
-                    "{} slots after the crossing: closing what the keeper left, reduce-only",
-                    DEFAULT_BACKSTOP_SLOTS
-                ),
-            });
-            out.extend(self.read(ctx));
+            let cancel = self.fired_legs_on_chain(ctx);
+            if cancel.is_empty() {
+                out.push(Intent::Step {
+                    step: "backstop",
+                    detail: format!(
+                        "{} slots after the crossing: closing what the keeper left, reduce-only",
+                        DEFAULT_BACKSTOP_SLOTS
+                    ),
+                });
+                out.extend(self.read(ctx));
+            } else {
+                self.cancelling = true;
+                out.push(Intent::Step {
+                    step: "backstop",
+                    detail: format!(
+                        "{} slots after the crossing the keeper hasn't filled {} fired leg(s): \
+                         cancelling them first, then closing what is left, reduce-only",
+                        DEFAULT_BACKSTOP_SLOTS,
+                        cancel.len()
+                    ),
+                });
+                out.push(Intent::Tx(Tx::PlaceTakeProfits {
+                    symbol: self.symbol.clone(),
+                    side: self.side,
+                    legs: Vec::new(),
+                    cancel,
+                }));
+            }
         }
         out
     }
 
     fn on_sim(&mut self, ctx: &Ctx<'_>, tx: &Tx, sim: &SimResult) -> Vec<Intent> {
         match tx {
+            Tx::PlaceTakeProfits { legs, .. } if legs.is_empty() && self.cancelling => {
+                self.cancelling = false;
+                let mut out = vec![Intent::Step {
+                    step: if sim.ok {
+                        "legs_cancelled"
+                    } else {
+                        "cancel_failed"
+                    },
+                    detail: match &sim.error {
+                        None => "the fired legs are cancelled: closing what is left".into(),
+                        Some(e) => format!(
+                            "the fired legs couldn't be cancelled ({e}): closing what is left"
+                        ),
+                    },
+                }];
+                out.extend(self.read(ctx));
+                out
+            }
             Tx::PlaceTakeProfits { legs, .. } => {
                 let Native::Placing(levels) = std::mem::replace(&mut self.native, Native::Off)
                 else {

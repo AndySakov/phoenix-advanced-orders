@@ -378,7 +378,10 @@ async fn impossible_order_params_are_refused() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(body["error"], "trail_bps must be 1..=5000");
+    assert_eq!(
+        body["error"],
+        "trail_bps must be 10..=5000: a live stop must sit at least 0.1% from the mark"
+    );
     let (status, _) = call(
         &app,
         "POST",
@@ -483,6 +486,58 @@ async fn the_stream_needs_one_topic() {
     let (status, body) = call(&app(), "GET", "/api/stream", None).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(body["error"], "give one of trader= or session=");
+}
+
+#[tokio::test]
+async fn the_page_runs_only_this_origin_s_scripts_and_is_never_framed() {
+    let web = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("web");
+    let app = router(
+        AppState::new(
+            APP_KEY.parse().unwrap(),
+            Access::new([127, 0, 0, 1].into(), 8400, &[PUBLIC.into()]),
+            crate::runtime::testing::spawn_runtime().0,
+        )
+        .with_auth(test_auth()),
+        &web,
+    );
+    for uri in ["/", "/app.js"] {
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(uri)
+                    .header("host", "localhost:8400")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "{uri}");
+        let csp = res.headers()[header::CONTENT_SECURITY_POLICY]
+            .to_str()
+            .unwrap();
+        for directive in [
+            "default-src 'self'",
+            "script-src 'self';",
+            "style-src 'self';",
+            "frame-ancestors 'none'",
+            "object-src 'none'",
+            "base-uri 'none'",
+        ] {
+            assert!(csp.contains(directive), "{uri}: {directive} in {csp}");
+        }
+        assert_eq!(res.headers()[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+    }
+    // Nothing the policy would block: no inline script or style in the page.
+    let html = std::fs::read_to_string(web.join("index.html")).unwrap();
+    assert!(
+        !html.contains("<script>") && !html.contains("<style"),
+        "{html}"
+    );
+    assert!(
+        !html.contains(" style=") && !html.contains(" onclick="),
+        "{html}"
+    );
 }
 
 #[tokio::test]
@@ -781,7 +836,7 @@ async fn bad_protect_and_breakeven_params_are_refused() {
         (
             "auto_protect",
             json!({ "trail_bps": 6000 }),
-            "trail_bps must be 1..=5000",
+            "trail_bps must be 10..=5000: a live stop must sit at least 0.1% from the mark",
         ),
     ] {
         let (status, body) = call(
@@ -795,6 +850,70 @@ async fn bad_protect_and_breakeven_params_are_refused() {
         assert_eq!(body["error"], error);
     }
 }
+/// A trail puts its stop that far from the best mark: under 0.1%, nearer than a live stop may
+/// sit, so it isn't armed. 0.1% is.
+#[test]
+fn a_trail_under_a_tenth_of_a_percent_is_refused_at_arming() {
+    for (spec, ok) in [
+        (
+            OrderSpec::Trailing {
+                trail_bps: 9,
+                min_step_ticks: 5,
+                min_interval_slots: 25,
+                backstop_slots: 20,
+            },
+            false,
+        ),
+        (
+            OrderSpec::Trailing {
+                trail_bps: 10,
+                min_step_ticks: 5,
+                min_interval_slots: 25,
+                backstop_slots: 20,
+            },
+            true,
+        ),
+        (
+            OrderSpec::Bracket {
+                trail_bps: 9,
+                take_profit_price: 70.0,
+            },
+            false,
+        ),
+        (
+            OrderSpec::Bracket {
+                trail_bps: 10,
+                take_profit_price: 70.0,
+            },
+            true,
+        ),
+        (
+            OrderSpec::AutoProtect {
+                trail_bps: 9,
+                symbols: None,
+            },
+            false,
+        ),
+        (
+            OrderSpec::AutoProtect {
+                trail_bps: 10,
+                symbols: None,
+            },
+            true,
+        ),
+    ] {
+        let want = if ok {
+            Ok(())
+        } else {
+            Err(
+                "trail_bps must be 10..=5000: a live stop must sit at least 0.1% from the mark"
+                    .to_string(),
+            )
+        };
+        assert_eq!(super::types::validate(&spec), want, "{spec:?}");
+    }
+}
+
 fn fees_state() -> AppState {
     let state = AppState::new(
         APP_KEY.parse().unwrap(),
@@ -1275,6 +1394,99 @@ async fn cookies_cross_origin_only_from_the_app_and_landing_origins() {
     }
 }
 
+/// The GitHub Pages build is another site: the session cookie never reaches it, so it may read
+/// the API and nothing else.
+#[tokio::test]
+async fn the_github_pages_build_reads_and_changes_nothing() {
+    let allowed = |method: &str, path: &str, asks: Option<&str>| {
+        let mut r = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("host", "127.0.0.1:8400")
+            .header("origin", GH_PAGES_ORIGIN);
+        if let Some(m) = asks {
+            r = r.header("access-control-request-method", m);
+        }
+        let r = r.body(Body::empty()).unwrap();
+        async move {
+            let res = app().oneshot(r).await.unwrap();
+            (
+                res.status(),
+                res.headers()
+                    .get("access-control-allow-origin")
+                    .map(|v| v.to_str().unwrap().to_string()),
+            )
+        }
+    };
+    let ours = Some(GH_PAGES_ORIGIN.to_string());
+    assert_eq!(
+        allowed("GET", "/api/health", None).await,
+        (StatusCode::OK, ours.clone())
+    );
+    assert_eq!(
+        allowed("OPTIONS", "/api/sample-traders", Some("GET"))
+            .await
+            .1,
+        ours
+    );
+    assert_eq!(allowed("OPTIONS", "/api/demo", Some("POST")).await.1, None);
+    assert_eq!(
+        allowed("POST", "/api/demo", None).await,
+        (StatusCode::FORBIDDEN, None)
+    );
+}
+
+/// The app answers on two public names; a session is per name, so pages load on the first.
+#[tokio::test]
+async fn a_second_public_host_sends_page_loads_to_the_first() {
+    let app = router(
+        AppState::new(
+            APP_KEY.parse().unwrap(),
+            Access::new(
+                [0, 0, 0, 0].into(),
+                8080,
+                &[PUBLIC.into(), "ratchet-app.fly.dev".into()],
+            ),
+            crate::runtime::testing::spawn_runtime().0,
+        )
+        .with_auth(test_auth()),
+        std::path::Path::new("/nonexistent"),
+    );
+    let get = |host: &'static str, uri: &'static str| {
+        let app = app.clone();
+        async move {
+            let res = app
+                .oneshot(
+                    Request::builder()
+                        .uri(uri)
+                        .header("host", host)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            (
+                res.status(),
+                res.headers()
+                    .get("location")
+                    .map(|v| v.to_str().unwrap().to_string()),
+            )
+        }
+    };
+    assert_eq!(
+        get("ratchet-app.fly.dev", "/?api=x").await,
+        (
+            StatusCode::PERMANENT_REDIRECT,
+            Some("https://ratchet-app.teminife.com/?api=x".into())
+        )
+    );
+    assert_eq!(
+        get("ratchet-app.fly.dev", "/api/health").await,
+        (StatusCode::OK, None)
+    );
+    assert_eq!(get(PUBLIC, "/").await, (StatusCode::OK, None));
+}
+
 /// (3) A challenge is stateless: an HMAC over the message. A forged or edited one, a used
 /// nonce, or a message for another host is refused; nothing caps how often the owner signs.
 #[tokio::test]
@@ -1476,16 +1688,18 @@ async fn a_signed_in_wallet_cant_make_the_server_look_up_other_addresses() {
     assert_eq!(lookups.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 
-/// (2) The owner is read again (at most 30 s old) on every request: a new owner on chain
-/// ends the old one's access.
+/// (2) The owner is read from chain again for every change, and at most 30 s ago for a
+/// read: a new owner on chain ends the old one's write access at once, its reads within 30 s.
 #[tokio::test]
-async fn an_owner_change_on_chain_ends_access_within_30_s() {
+async fn an_owner_change_on_chain_ends_writes_at_once_and_reads_within_30_s() {
     let (app, clock, owner_now) = signed_app();
     let token = signed_in(&app).await;
     assert_eq!(arm_as(&app, &with_cookie(&token)).await.0, StatusCode::OK);
     let buyer = solana_keypair::Keypair::new_from_array([11; 32]).pubkey();
     *owner_now.lock().unwrap() = buyer;
-    clock.fetch_add(auth::OWNER_TTL_MS, std::sync::atomic::Ordering::SeqCst);
+    clock.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    // A read trusts the owner read at the arm.
+    assert_eq!(orders_as(&app, &token).await, StatusCode::OK);
     let (status, body) = call_with(
         &app,
         "DELETE",
@@ -1502,6 +1716,27 @@ async fn an_owner_change_on_chain_ends_access_within_30_s() {
             owner().pubkey()
         )
     );
+    // That change read the new owner: reads end too.
+    assert_eq!(orders_as(&app, &token).await, StatusCode::FORBIDDEN);
+}
+
+async fn orders_as(app: &Router, token: &str) -> StatusCode {
+    let uri = format!("/api/orders?trader={TRADER}");
+    call_with(app, "GET", &uri, None, &[("cookie", &with_cookie(token))])
+        .await
+        .0
+}
+
+/// A read's owner, cached, is read again after 30 s.
+#[tokio::test]
+async fn a_read_sees_an_owner_change_within_30_s() {
+    let (app, clock, owner_now) = signed_app();
+    let token = signed_in(&app).await;
+    assert_eq!(orders_as(&app, &token).await, StatusCode::OK);
+    *owner_now.lock().unwrap() = solana_keypair::Keypair::new_from_array([11; 32]).pubkey();
+    assert_eq!(orders_as(&app, &token).await, StatusCode::OK);
+    clock.fetch_add(auth::OWNER_TTL_MS, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(orders_as(&app, &token).await, StatusCode::FORBIDDEN);
 }
 
 /// (4) A session works only from the page origin that signed in.
@@ -1692,8 +1927,8 @@ async fn stream_text(app: &Router, uri: &str, cookie: &str, ms: u64) -> String {
     text
 }
 
-/// (5) Non-owners see a trader's marks and bare transactions: no order ids, orders or
-/// trigger prices, on the stream, in the history or in the order list.
+/// (5) Non-owners see a trader's marks only: no orders, order ids, trigger prices or
+/// transactions, on the stream, in the history or in the order list.
 #[tokio::test]
 async fn non_owners_see_no_order_ids_or_trigger_prices() {
     let (app, _, _) = signed_app();
@@ -1716,6 +1951,7 @@ async fn non_owners_see_no_order_ids_or_trigger_prices() {
     );
     assert!(!public_view.contains("ord-1"), "{public_view}");
     assert!(!public_view.contains("\"type\":\"order\""), "{public_view}");
+    assert!(!public_view.contains("\"type\":\"sim\""), "{public_view}");
 
     let events = format!("/api/events?trader={TRADER}");
     let (_, mine) = call_with(&app, "GET", &events, None, &[("cookie", &cookie)]).await;
@@ -1771,14 +2007,9 @@ async fn an_open_stream_shows_orders_only_while_signed_in() {
 }
 
 #[test]
-fn the_public_view_of_a_transaction_has_no_order_id_trigger_or_error() {
+fn the_public_view_is_marks_only() {
     let sim = json!({ "type": "sim", "order_id": "ord-1", "ok": false, "units": 5, "error": "stop at 150.5", "fill": null, "stop_after": 150.5, "signature": "5ig" });
-    assert_eq!(
-        public_view(sim),
-        Some(
-            json!({ "type": "sim", "order_id": "", "ok": false, "units": 5, "error": null, "fill": null, "stop_after": null, "signature": "5ig" })
-        )
-    );
+    assert_eq!(public_view(sim), None);
     let mark = json!({ "type": "mark", "symbol": "SOL", "price": 150.0, "slot": 1, "ts": 2 });
     assert_eq!(public_view(mark.clone()), Some(mark));
     assert_eq!(public_view(json!({ "type": "order", "order": {} })), None);

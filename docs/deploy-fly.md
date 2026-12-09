@@ -41,9 +41,9 @@ What that means for live mode:
 Setup (once):
 
 1. In Cloudflare, create an R2 bucket (e.g. `ratchet-db`) and an R2 API token with Object Read & Write on that bucket only.
-2. Set the secrets: `fly secrets set LITESTREAM_REPLICA_URL=s3://ratchet-db.<account-id>.r2.cloudflarestorage.com/ratchet LITESTREAM_ACCESS_KEY_ID=... LITESTREAM_SECRET_ACCESS_KEY=...`
+2. Set the secrets: `LITESTREAM_BUCKET` (e.g. `ratchet-db`), `LITESTREAM_ENDPOINT` (`https://<account-id>.r2.cloudflarestorage.com`), `LITESTREAM_ACCESS_KEY_ID` and `LITESTREAM_SECRET_ACCESS_KEY`. `LITESTREAM_PATH` is optional (default `ratchet`). Set them through a pipe inside `2password run`, as above.
 
-Without all three, start.sh logs `... not set: ratchet.db is not replicated` and runs pao alone.
+Without all four, start.sh logs `... not set: ratchet.db is not replicated` and runs pao alone.
 
 On a volume without `ratchet.db` (new, replaced or wiped), start.sh first runs `litestream restore -if-replica-exists`. If that brought a database back, it leaves `ratchet.db.restored`, and pao then sends nothing live for 3 minutes (the restored database can miss sends made after its last sync) and lists the restore in `/api/health` `persist_problems`.
 

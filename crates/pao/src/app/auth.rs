@@ -14,9 +14,10 @@
 //!    The wallet's trader accounts are read from chain at this point: a wallet that owns none
 //!    gets no session, and the session covers only those traders.
 //! 4. A request that needs the owner carries the cookie from that same Origin, the trader
-//!    must be one of the session's, and its on-chain owner (read at most [`OWNER_TTL_MS`]
-//!    ago) must still be the session's wallet, so an owner change ends access within that
-//!    time. Nothing else is looked up for a signed-in wallet.
+//!    must be one of the session's, and its on-chain owner must still be the session's
+//!    wallet: read from chain for every change, and at most [`OWNER_TTL_MS`] ago for a read,
+//!    so an owner change ends write access at once and read access within that time. Nothing
+//!    else is looked up for a signed-in wallet.
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
@@ -43,7 +44,7 @@ pub const SESSION_TTL_MS: u64 = 7 * 24 * 60 * 60_000;
 pub const REFRESH_AFTER_MS: u64 = 60 * 60_000;
 /// However much it slides, a session ends this long after its sign-in.
 pub const MAX_SESSION_MS: u64 = 30 * 24 * 60 * 60_000;
-/// How long a trader's on-chain owner, once read, is trusted.
+/// How long a trader's on-chain owner, once read, is trusted for a read.
 pub const OWNER_TTL_MS: u64 = 30_000;
 
 /// Reads a trader account's owner wallet from chain; `None`: no such trader.
@@ -267,11 +268,30 @@ impl Auth {
         Ok(())
     }
 
-    /// The session in `headers`, if its wallet owns `trader` on chain now.
+    /// The session in `headers`, if its wallet owns `trader` on chain now, read afresh: for
+    /// a request that changes something.
     pub(super) async fn require(
         &self,
         headers: &HeaderMap,
         trader: &str,
+    ) -> Result<Session, ApiError> {
+        self.require_within(headers, trader, 0).await
+    }
+
+    /// [`Auth::require`] with an owner read up to [`OWNER_TTL_MS`] ago: for a read.
+    pub(super) async fn require_cached(
+        &self,
+        headers: &HeaderMap,
+        trader: &str,
+    ) -> Result<Session, ApiError> {
+        self.require_within(headers, trader, OWNER_TTL_MS).await
+    }
+
+    async fn require_within(
+        &self,
+        headers: &HeaderMap,
+        trader: &str,
+        max_age_ms: u64,
     ) -> Result<Session, ApiError> {
         let s = self.session_of(headers)?;
         let trader = pubkey(trader, "trader")?;
@@ -285,7 +305,7 @@ impl Auth {
                 ),
             ));
         }
-        match self.owner_now(trader).await {
+        match self.owner_within(trader, max_age_ms).await {
             Ok(Some(o)) if o == s.owner => Ok(s),
             Ok(Some(o)) => Err(ApiError(
                 StatusCode::FORBIDDEN,
@@ -305,7 +325,6 @@ impl Auth {
         }
     }
 
-    /// Whether `headers` carry the session of `trader`'s owner.
     /// Whether `headers` carry a live sign-in that covers `trader`, whether or not the owner
     /// check on chain then passes.
     pub(super) fn claims(&self, headers: &HeaderMap, trader: &str) -> bool {
@@ -316,14 +335,25 @@ impl Auth {
             .is_ok_and(|s| s.traders.contains(&trader))
     }
 
+    /// Whether `headers` carry the session of `trader`'s owner, by an owner read up to
+    /// [`OWNER_TTL_MS`] ago.
     pub(super) async fn is_owner(&self, headers: &HeaderMap, trader: &str) -> bool {
-        self.require(headers, trader).await.is_ok()
+        self.require_cached(headers, trader).await.is_ok()
     }
 
     pub(super) async fn owner_now(&self, trader: Pubkey) -> anyhow::Result<Option<Pubkey>> {
+        self.owner_within(trader, OWNER_TTL_MS).await
+    }
+
+    /// `trader`'s owner, as read from chain at most `max_age_ms` ago.
+    async fn owner_within(
+        &self,
+        trader: Pubkey,
+        max_age_ms: u64,
+    ) -> anyhow::Result<Option<Pubkey>> {
         let now = (self.clock)();
         if let Some((o, at)) = self.owners.lock().expect("unpoisoned").get(&trader)
-            && now.saturating_sub(*at) < OWNER_TTL_MS
+            && now.saturating_sub(*at) < max_age_ms
         {
             return Ok(*o);
         }

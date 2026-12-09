@@ -36,12 +36,17 @@ use types::*;
 
 pub const DEFAULT_PORT: u16 = 8400;
 pub const LANDING_ORIGIN: &str = "https://ratchet.teminife.com";
+/// The GitHub Pages build of the site. It is another site, so the session cookie never reaches
+/// it: it may read, and signing in and every change happen on the app itself.
+pub const GH_PAGES_ORIGIN: &str = "https://andysakov.github.io";
 const MAX_BODY: usize = 16 * 1024;
 const MAX_DEMOS: usize = 4;
 const MAX_DEMOS_PER_CLIENT: usize = 1;
 const MAX_STREAMS: usize = 200;
 const MAX_STREAMS_PER_CLIENT: usize = 8;
 const MAX_LIVE_ORDERS_PER_CLIENT: usize = 20;
+/// Sample traders listed per market.
+const SAMPLES_SHOWN: usize = 10;
 
 pub struct Config {
     pub bind: std::net::IpAddr,
@@ -175,6 +180,7 @@ impl Prefs {
 pub struct Access {
     hosts: Vec<String>,
     origins: Vec<String>,
+    public: Vec<String>,
 }
 
 impl Access {
@@ -189,11 +195,22 @@ impl Access {
             hosts.push(h.clone());
             origins.push(format!("https://{h}"));
         }
-        Self { hosts, origins }
+        Self {
+            hosts,
+            origins,
+            public: public_hosts.to_vec(),
+        }
     }
 
     pub fn host_ok(&self, host: &str) -> bool {
         self.hosts.iter().any(|h| h == host)
+    }
+
+    /// Where a page load on `host` belongs instead: the first public host, when `host` is
+    /// another public name of this server. Sessions are per host, so one name means one sign-in.
+    fn canonical(&self, host: &str) -> Option<&str> {
+        let (first, others) = self.public.split_first()?;
+        others.iter().any(|h| h == host).then_some(first.as_str())
     }
 
     /// The listed sites, and pages served from this machine.
@@ -429,7 +446,12 @@ async fn guard(
         .extensions()
         .get::<axum::extract::ConnectInfo<SocketAddr>>()
         .map(|c| c.0);
-    match check(&state, req.method(), req.uri().path(), req.headers(), peer) {
+    let uri = req
+        .uri()
+        .path_and_query()
+        .map_or("/", |p| p.as_str())
+        .to_string();
+    match check(&state, req.method(), &uri, req.headers(), peer) {
         Ok(client) => {
             req.extensions_mut().insert(client);
             next.run(req).await
@@ -441,7 +463,7 @@ async fn guard(
 fn check(
     state: &AppState,
     method: &Method,
-    path: &str,
+    uri: &str,
     headers: &axum::http::HeaderMap,
     peer: Option<SocketAddr>,
 ) -> Result<limit::Client, Response> {
@@ -451,13 +473,22 @@ fn check(
         (Some(h), None) => h.to_str().ok(),
         _ => None,
     };
-    if !one_host.is_some_and(|h| state.access.host_ok(h)) {
+    let Some(host) = one_host.filter(|h| state.access.host_ok(h)) else {
         return Err(ApiError(
             StatusCode::FORBIDDEN,
             format!("forbidden host: open http://{}", state.access.hosts[0]),
         )
         .into_response());
+    };
+    if [Method::GET, Method::HEAD].contains(method)
+        && !uri.starts_with("/api/")
+        && let Some(to) = state.access.canonical(host)
+    {
+        return Err(
+            axum::response::Redirect::permanent(&format!("https://{to}{uri}")).into_response(),
+        );
     }
+    let path = uri.split('?').next().unwrap_or(uri);
     let changes = ![Method::GET, Method::HEAD, Method::OPTIONS].contains(method);
     if changes && header(header::ORIGIN).is_some_and(|o| !state.access.origin_ok(o)) {
         return Err(ApiError(StatusCode::FORBIDDEN, "forbidden origin".into()).into_response());
@@ -485,9 +516,24 @@ fn check(
 
 fn cors(access: Arc<Access>) -> CorsLayer {
     CorsLayer::new()
-        .allow_origin(AllowOrigin::predicate(move |origin: &HeaderValue, _| {
-            origin.to_str().is_ok_and(|o| access.origin_ok(o))
-        }))
+        .allow_origin(AllowOrigin::predicate(
+            move |origin: &HeaderValue, parts| {
+                let reads = || {
+                    let m = if parts.method == Method::OPTIONS {
+                        parts
+                            .headers
+                            .get(header::ACCESS_CONTROL_REQUEST_METHOD)
+                            .and_then(|m| Method::from_bytes(m.as_bytes()).ok())
+                    } else {
+                        Some(parts.method.clone())
+                    };
+                    m.is_some_and(|m| m == Method::GET || m == Method::HEAD)
+                };
+                origin
+                    .to_str()
+                    .is_ok_and(|o| access.origin_ok(o) || (o == GH_PAGES_ORIGIN && reads()))
+            },
+        ))
         .allow_methods([Method::GET, Method::POST, Method::DELETE])
         .allow_headers([
             header::CONTENT_TYPE,
@@ -576,14 +622,15 @@ pub async fn serve(config: Config) -> anyhow::Result<()> {
         ))
         .with_prefs_dir(store.dir().to_path_buf())
         .with_store(store);
-    // The first sample scan takes about 30 s on public RPC: start it now so it's cached by the
-    // time someone opens the read-only demo.
-    tokio::spawn(async {
-        if let Ok(metadata) = crate::account::exchange_metadata() {
-            let rpc = crate::rpc::SolanaRpc::from_env();
-            let _ = crate::account::sample_traders(&rpc, metadata, "SOL", 10).await;
-        }
-    });
+    // A sample scan takes 10-45 s on public RPC: keep the common markets scanned so their lists
+    // never wait on one.
+    if let Ok(metadata) = crate::account::exchange_metadata() {
+        tokio::spawn(crate::account::warm_samples(
+            crate::rpc::SolanaRpc::from_env(),
+            metadata,
+            SAMPLES_SHOWN,
+        ));
+    }
     let app = router(state, &config.web_dir);
     let addr = SocketAddr::new(config.bind, config.port);
     let listener = tokio::net::TcpListener::bind(addr).await?;
@@ -593,14 +640,15 @@ pub async fn serve(config: Config) -> anyhow::Result<()> {
     }
     match &live {
         Some(l) => println!(
-            "LIVE MODE for {} (cap {:.2} USDC a fill, SOL and BTC only, reduce-only); every other \
+            "LIVE MODE for {} (cap {:.2} USDC a fill, {} only, reduce-only); every other \
              trader is simulated only.",
             l.traders
                 .iter()
                 .map(Pubkey::to_string)
                 .collect::<Vec<_>>()
                 .join(", "),
-            l.max_usdc
+            l.max_usdc,
+            crate::live::LIVE_SYMBOLS.join(", ")
         ),
         None => {
             println!("Every transaction is simulated against mainnet; nothing is sent from here.")
@@ -632,9 +680,23 @@ fn pubkey(s: &str, what: &str) -> Result<Pubkey, ApiError> {
 }
 
 // No build step means no hashed file names, so a CDN must revalidate each file or it serves a mix of versions.
+/// Scripts, styles, fonts and requests from this origin only; images also from `data:` (wallet
+/// icons); never framed.
+pub const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; \
+     img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; \
+     base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
+
 async fn revalidate(mut res: Response) -> Response {
-    res.headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    let h = res.headers_mut();
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    h.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(CSP),
+    );
+    h.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
     res
 }
 
@@ -749,7 +811,7 @@ async fn get_prefs(
     headers: HeaderMap,
     Path(trader): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    state.auth.require(&headers, &trader).await?;
+    state.auth.require_cached(&headers, &trader).await?;
     Ok(Json(state.prefs.get(&pubkey(&trader, "trader")?)))
 }
 
@@ -791,7 +853,7 @@ async fn sample_traders(Query(q): Query<SymbolQuery>) -> Result<Json<Vec<SampleT
         return Err(bad(format!("unknown market {symbol}")));
     }
     let rpc = crate::rpc::SolanaRpc::from_env();
-    let samples = crate::account::sample_traders(&rpc, metadata, symbol, 10)
+    let samples = crate::account::sample_traders(&rpc, metadata, symbol, SAMPLES_SHOWN)
         .await
         .map_err(upstream)?;
     Ok(Json(samples.into_iter().map(Into::into).collect()))
@@ -1044,28 +1106,17 @@ async fn list_orders(
     .to_string();
     // Anyone else sees no orders. The owner's own sign-in that fails the check (owner changed,
     // chain unreadable) gets the reason, not an empty list that looks like no orders.
-    match state.auth.require(&headers, &t).await {
+    match state.auth.require_cached(&headers, &t).await {
         Ok(_) => Ok(Json(state.runtime.list_orders(Some(&t)))),
         Err(e) if state.auth.claims(&headers, &t) => Err(e),
         Err(_) => Ok(Json(vec![])),
     }
 }
 
-/// What someone who isn't the trader's owner sees of one of its events: marks, and each
-/// transaction's outcome without its order id, trigger price or error text. Orders and their
-/// steps carry trigger prices, so they aren't shown at all.
-fn public_view(mut e: serde_json::Value) -> Option<serde_json::Value> {
-    match e.get("type").and_then(|t| t.as_str()) {
-        Some("mark") => Some(e),
-        Some("sim") => {
-            let o = e.as_object_mut()?;
-            o.insert("order_id".into(), json!(""));
-            o.insert("stop_after".into(), serde_json::Value::Null);
-            o.insert("error".into(), serde_json::Value::Null);
-            Some(e)
-        }
-        _ => None,
-    }
+/// What someone who isn't the trader's owner sees of one of its events: marks only. Orders,
+/// their steps and transaction outcomes are the owner's.
+fn public_view(e: serde_json::Value) -> Option<serde_json::Value> {
+    (e.get("type").and_then(|t| t.as_str()) == Some("mark")).then_some(e)
 }
 
 async fn cancel_order(

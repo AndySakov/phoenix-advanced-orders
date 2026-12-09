@@ -16,6 +16,10 @@ function apiBase(raw) {
 const asked = apiBase(params.get("api"));
 export const API_REFUSED = asked === null ? params.get("api") : null;
 export const BASE = asked || "";
+// The sign-in is a SameSite cookie on the server's host, so it only reaches pages on the same site (the last two labels
+// of the name; github.io pages are each their own site). A page on another site hands signing in to the app itself.
+const site = (host) => host.split(".").slice(-2).join(".");
+export const SIGN_IN_AT = BASE && site(new URL(BASE).hostname) !== site(location.hostname) ? BASE : null;
 
 let mock = null;
 function mockServer() {
