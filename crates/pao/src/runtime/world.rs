@@ -336,14 +336,18 @@ impl<S: Shadow> World<S> {
                     }
                     continue;
                 }
-                Ok(()) => match machine::build(
-                    &e.view.spec,
-                    &e.view.symbol,
-                    &self.traders[&trader],
-                    self.metadata,
-                    &e.view.order_id,
-                    self.backstop_tries,
-                ) {
+                Ok(()) => match self
+                    .one_stop_driver(&trader, &e.view.spec, &e.view.symbol, false)
+                    .and_then(|()| {
+                        machine::build(
+                            &e.view.spec,
+                            &e.view.symbol,
+                            &self.traders[&trader],
+                            self.metadata,
+                            &e.view.order_id,
+                            self.backstop_tries,
+                        )
+                    }) {
                     Ok(m) => {
                         let (state, detail) = m.state();
                         (state, detail, Some(m))
@@ -503,7 +507,7 @@ impl<S: Shadow> World<S> {
             .trader
             .parse()
             .map_err(|_| format!("not a trader account address: {}", order.trader))?;
-        self.one_stop_driver(&trader, &order.spec, &order.symbol)?;
+        self.one_stop_driver(&trader, &order.spec, &order.symbol, true)?;
         self.refresh(trader).await?;
         if self.orders.len() >= MAX_ORDERS {
             let oldest = self
@@ -558,12 +562,13 @@ impl<S: Shadow> World<S> {
         trader: &Pubkey,
         spec: &OrderSpec,
         symbol: &str,
+        count_waiting: bool,
     ) -> Result<(), String> {
         let Some(new) = moves_stop(spec, symbol) else {
             return Ok(());
         };
         for e in &self.orders {
-            if &e.trader != trader || e.view.state.is_terminal() {
+            if &e.trader != trader || e.view.state.is_terminal() || (e.waiting && !count_waiting) {
                 continue;
             }
             let Some(old) = moves_stop(&e.view.spec, &e.view.symbol) else {
@@ -746,7 +751,8 @@ impl<S: Shadow> World<S> {
                     // Only the live world sends, and never for a simulated order; a demo
                     // session simulates, whoever its trader.
                     let sim = if self.out.session.is_none() && !self.orders[i].view.simulate {
-                        self.shadow.execute(&info, &tx).await
+                        let mark = self.marks.get(tx.symbol()).copied();
+                        self.shadow.execute(&info, &tx, mark).await
                     } else {
                         self.shadow.simulate(&info, &tx).await
                     };

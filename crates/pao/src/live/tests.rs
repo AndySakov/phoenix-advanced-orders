@@ -37,6 +37,7 @@ fn close_check() -> Check {
             reduce_only: true,
         }],
         asset_id: 0,
+        mark_ticks: Some(6_100),
         conditional_orders: Vec::new(),
         resting_after: Some(Vec::new()),
         notional_bound_usdc: 10.0,
@@ -470,6 +471,7 @@ async fn execute_simulates_checks_and_lands_once_recording_the_signature() {
             ixs: close_attempt_ixs(100).await,
             before: 482,
             asset_id: 0,
+            mark_ticks: Some(6_100),
             notional_bound_usdc: 10.0,
         },
     )
@@ -521,6 +523,7 @@ async fn execute_sends_nothing_when_the_simulation_fails_or_a_limit_refuses() {
                 ixs: close_attempt_ixs(100).await,
                 before,
                 asset_id: 0,
+                mark_ticks: Some(6_100),
                 notional_bound_usdc: bound,
             },
         )
@@ -555,6 +558,7 @@ async fn a_landing_failure_is_reported_failed_not_landed() {
             ixs: close_attempt_ixs(100).await,
             before: 482,
             asset_id: 0,
+            mark_ticks: Some(6_100),
             notional_bound_usdc: 10.0,
         },
     )
@@ -591,6 +595,7 @@ async fn a_send_that_may_still_land_blocks_the_trader_until_the_chain_settles_it
             ixs: close_attempt_ixs(100).await,
             before: 482,
             asset_id: 0,
+            mark_ticks: Some(6_100),
             notional_bound_usdc: 10.0,
         },
     )
@@ -983,6 +988,93 @@ fn the_legs_firing_the_same_way_add_up_to_the_position_at_most() {
             }
         ]),
         Err("reduce-only: a resting conditional order would grow the position".into())
+    );
+}
+
+#[test]
+fn every_trigger_sits_on_its_side_of_the_mark() {
+    let check = |o: ConditionalOrder, side: PositionSide, before: i64, mark: Option<u64>| {
+        check_limits(
+            &config(),
+            &Check {
+                side,
+                before,
+                after: Some(before),
+                mark_ticks: mark,
+                resting_after: Some(Vec::new()),
+                ..stop_check(o, Vec::new())
+            },
+        )
+    };
+    let long_stop = stop_order(482);
+    assert_eq!(
+        check(long_stop, PositionSide::Long, 482, Some(6_001)),
+        Ok(())
+    );
+    assert_eq!(
+        check(long_stop, PositionSide::Long, 482, Some(6_000)),
+        Err(
+            "a long's stop must sit below the mark: its trigger is 6000 ticks, the mark 6000"
+                .into()
+        )
+    );
+    let long_tp = ConditionalOrder {
+        greater: Some(TriggerLeg {
+            greater_than: true,
+            side: Side::Ask,
+            trigger: 6_500,
+            execution: 6_370,
+        }),
+        less: None,
+        ..stop_order(482)
+    };
+    assert_eq!(check(long_tp, PositionSide::Long, 482, Some(6_400)), Ok(()));
+    assert_eq!(
+        check(long_tp, PositionSide::Long, 482, Some(6_600)),
+        Err("a long's take-profit must sit above the mark: its trigger is 6500 ticks, the mark 6600".into())
+    );
+    let short_stop = ConditionalOrder {
+        greater: Some(TriggerLeg {
+            greater_than: true,
+            side: Side::Bid,
+            trigger: 6_500,
+            execution: 6_630,
+        }),
+        less: None,
+        ..stop_order(482)
+    };
+    assert_eq!(
+        check(short_stop, PositionSide::Short, -482, Some(6_400)),
+        Ok(())
+    );
+    assert_eq!(
+        check(short_stop, PositionSide::Short, -482, Some(6_500)),
+        Err(
+            "a short's stop must sit above the mark: its trigger is 6500 ticks, the mark 6500"
+                .into()
+        )
+    );
+    let short_tp = ConditionalOrder {
+        greater: None,
+        less: Some(TriggerLeg {
+            greater_than: false,
+            side: Side::Bid,
+            trigger: 5_500,
+            execution: 5_610,
+        }),
+        ..stop_order(482)
+    };
+    assert_eq!(
+        check(short_tp, PositionSide::Short, -482, Some(5_600)),
+        Ok(())
+    );
+    assert_eq!(
+        check(short_tp, PositionSide::Short, -482, Some(5_400)),
+        Err("a short's take-profit must sit below the mark: its trigger is 5500 ticks, the mark 5400".into())
+    );
+    assert_eq!(
+        check(long_stop, PositionSide::Long, 482, None),
+        Err("no mark price yet to check the order's triggers against".into())
     );
 }
 
