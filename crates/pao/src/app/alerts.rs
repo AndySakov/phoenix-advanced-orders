@@ -255,6 +255,8 @@ pub struct RegistrationView {
 
 struct Registration {
     token: String,
+    /// The wallet that owned the trader when it registered; `None` for a demo session.
+    owner: Option<String>,
     webhook_url: Option<reqwest::Url>,
     telegram_chat_id: Option<String>,
     queue: mpsc::Sender<Alert>,
@@ -343,20 +345,34 @@ async fn dispatch(alerts: Alerts, mut rx: broadcast::Receiver<Published>) {
 
 impl Alerts {
     /// A trader's alerts are its owner's alone; a demo session's are its visitor's (the id is
-    /// theirs alone).
-    async fn owner_only(&self, headers: &HeaderMap, topic: &Topic) -> Result<(), ApiError> {
+    /// theirs alone). Returns the trader's owner wallet.
+    async fn owner_only(
+        &self,
+        headers: &HeaderMap,
+        topic: &Topic,
+    ) -> Result<Option<String>, ApiError> {
         match topic {
-            Topic::Trader(t) => self.auth.require(headers, t).await.map(|_| ()),
-            Topic::Session(_) => Ok(()),
+            Topic::Trader(t) => self
+                .auth
+                .require(headers, t)
+                .await
+                .map(|s| Some(s.owner.to_string())),
+            Topic::Session(_) => Ok(None),
         }
     }
 
-    /// Registers again every trader registration the store kept. One whose webhook no longer
-    /// passes the checks is dropped and reported.
+    /// Registers again every trader registration the store kept. One saved before owner auth
+    /// (no owner recorded: anyone could have made it) is dropped, and the file rewritten
+    /// without it, so this happens once. One whose webhook no longer passes the checks is
+    /// dropped and reported.
     fn restore(&self) {
         let Some(store) = &self.store else { return };
         let mut regs = self.regs.lock().expect("unpoisoned");
-        for saved in store.alerts().into_iter().take(MAX_REGISTRATIONS) {
+        let saved = store.alerts();
+        let before = saved.len();
+        let owned: Vec<_> = saved.into_iter().filter(|s| s.owner.is_some()).collect();
+        let unowned = before - owned.len();
+        for saved in owned.into_iter().take(MAX_REGISTRATIONS) {
             let Ok(topic) = topic(Some(&saved.trader), None) else {
                 continue;
             };
@@ -392,6 +408,7 @@ impl Alerts {
                 topic,
                 Registration {
                     token: saved.token,
+                    owner: saved.owner,
                     webhook_url,
                     telegram_chat_id: saved.telegram_chat_id,
                     queue: tx,
@@ -399,6 +416,12 @@ impl Alerts {
                     last_test_ms: 0,
                 },
             );
+        }
+        if unowned > 0 {
+            eprintln!(
+                "pao persist: dropped {unowned} alert registration(s) saved before owner auth (no owner recorded)"
+            );
+            self.save(&regs);
         }
     }
 
@@ -412,6 +435,7 @@ impl Alerts {
                     token: r.token.clone(),
                     webhook_url: r.webhook_url.as_ref().map(|u| u.to_string()),
                     telegram_chat_id: r.telegram_chat_id.clone(),
+                    owner: r.owner.clone(),
                 }),
                 Topic::Session(_) => None,
             })
@@ -719,7 +743,7 @@ async fn register(
     Json(req): Json<RegisterRequest>,
 ) -> Result<Json<RegistrationView>, ApiError> {
     let topic = topic(req.trader.as_deref(), req.session.as_deref())?;
-    alerts.owner_only(&headers, &topic).await?;
+    let owner = alerts.owner_only(&headers, &topic).await?;
     let webhook_url = req
         .webhook_url
         .as_deref()
@@ -770,6 +794,7 @@ async fn register(
             topic.clone(),
             Registration {
                 token: token.clone(),
+                owner,
                 webhook_url,
                 telegram_chat_id,
                 queue: tx,

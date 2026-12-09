@@ -61,7 +61,8 @@ pub(crate) struct Fake {
 /// What a test sees of sends an earlier run left pending.
 #[derive(Clone, Default)]
 pub(crate) struct Restart {
-    pub holds: std::sync::Arc<std::sync::Mutex<Vec<(Pubkey, String, u64)>>>,
+    /// Traders whose send the gate holds, as a live gate would from the store.
+    pub holds: std::sync::Arc<std::sync::Mutex<Vec<Pubkey>>>,
     pub settled: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -103,22 +104,8 @@ impl Shadow for Fake {
         self.resolved.borrow_mut().take()
     }
 
-    async fn hold(&self, trader: Pubkey, pending: &crate::persist::PendingSend) {
-        self.restart.holds.lock().unwrap().push((
-            trader,
-            pending.signature.clone(),
-            pending.last_valid_block_height,
-        ));
-    }
-
     async fn release(&self, trader: Pubkey) -> bool {
-        let held = self
-            .restart
-            .holds
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|(t, ..)| *t == trader);
+        let held = self.restart.holds.lock().unwrap().contains(&trader);
         !held
             || self
                 .restart

@@ -195,9 +195,10 @@ fn owner_session() -> Arc<super::super::auth::Auth> {
     let owner: solana_pubkey::Pubkey = TRADER.parse().unwrap();
     let auth = super::super::auth::Auth::new(
         Arc::new(move |_| Box::pin(async move { Ok(Some(owner)) })),
+        Arc::new(move |_| Box::pin(async move { Ok(vec![owner]) })),
         Arc::new(|| 0),
     );
-    auth.insert_session(SESSION, owner, ORIGIN);
+    auth.insert_session(SESSION, owner, ORIGIN, &[TRADER]);
     Arc::new(auth)
 }
 
@@ -570,4 +571,37 @@ async fn a_restart_keeps_a_traders_webhook_and_its_token() {
     let app: Router = router_stored(events.subscribe(), local_policy(), owner_session(), store());
     let (_, body) = call(&app, "GET", &mine, None).await;
     assert_eq!(body, Value::Null);
+}
+
+#[tokio::test]
+async fn registrations_saved_before_owner_auth_are_dropped_once_on_restart() {
+    const SQUATTED: &str = "4jFc9mvciEyVPYmtRMkvt9x935i7K75uj55GwngHvMAF";
+    let dir = crate::persist::test_dir("alerts-unowned");
+    let store = || Some(Arc::new(crate::persist::Store::open(&dir).unwrap()));
+    let saved = |trader: &str, owner: Option<&str>| crate::persist::SavedAlert {
+        trader: trader.into(),
+        token: format!("token-{trader}"),
+        webhook_url: Some("http://127.0.0.1:9/hook".into()),
+        telegram_chat_id: None,
+        owner: owner.map(str::to_string),
+    };
+    store()
+        .unwrap()
+        .save_alerts(&[saved(SQUATTED, None), saved(TRADER, Some(TRADER))]);
+
+    let (events, _) = broadcast::channel::<Published>(64);
+    let app: Router = router_stored(events.subscribe(), local_policy(), owner_session(), store());
+    let token = format!("token-{TRADER}");
+    let (_, body) = call_with(
+        &app,
+        "GET",
+        &format!("/api/alerts?trader={TRADER}"),
+        None,
+        Some(&token),
+    )
+    .await;
+    assert_eq!(body["trader"], TRADER);
+    let (_, body) = call(&app, "GET", &format!("/api/alerts?trader={SQUATTED}"), None).await;
+    assert_eq!(body, Value::Null);
+    assert_eq!(store().unwrap().alerts(), vec![saved(TRADER, Some(TRADER))]);
 }

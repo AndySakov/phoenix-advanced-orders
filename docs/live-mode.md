@@ -84,7 +84,8 @@ Arming, cancelling and alert changes, a trader's alert stream, and its orders an
 - `POST /api/auth/challenge { owner }` returns a Sign In With Solana style message and an HMAC over it (server key, drawn at start). Nothing is stored.
 - The wallet signs the message. `POST /api/auth/session { message, mac, signature }` checks the HMAC, the host, the 5-minute expiry, that the nonce is unused, and the ed25519 signature. Then it records the nonce as used and sets `ratchet_session`: an `HttpOnly; Secure; SameSite=Strict` cookie, good for 30 minutes, bound to the wallet and to the Origin that signed in.
 - `GET /api/auth/session` says who is signed in; `DELETE` signs out.
-- Each request checks the cookie, that it comes from the same Origin, and that the trader's on-chain owner (read at most 30 s earlier) is the signed-in wallet. One sign-in covers every trader the wallet owns, and an owner change ends access within 30 s.
+- At sign-in the wallet's trader accounts are read from chain: a wallet that owns none gets no session (403), and the session covers only those traders.
+- Each request checks the cookie, that it comes from the same Origin, that the trader is one of the session's (no chain read otherwise), and that the trader's on-chain owner (read at most 30 s earlier) is still the signed-in wallet. One sign-in covers every trader the wallet owned at sign-in, and an owner change ends access within 30 s.
 - CORS sends credentials only for the app's own host, `https://ratchet.teminife.com`, and pages on this machine.
 - Non-owners still get a trader's marks and its transactions' outcomes on `/api/stream` and `/api/events`, without order ids, orders, steps, trigger prices or error text. `/api/orders?trader=` is empty for them.
 - A demo session has an unguessable id. Its visitor arms their own simulated orders with `POST /api/demo/{session}/orders { symbol, kind, params }`, and only that session's stream shows them.
@@ -150,24 +151,25 @@ If landing fails after the gate passed, the transaction shows `Live: <error>`. T
 
 ## Restarts
 
-Every deploy restarts the server, and Fly can restart the machine on its own. What the server knows is kept in `keys/state/` on the Fly volume (`/app/keys/state`), each file written whole to a temporary file, synced and renamed, on every change:
+Every deploy restarts the server, and Fly can restart the machine on its own. What the server knows is kept in `keys/state/` on the Fly volume (`/app/keys/state`). JSON files are written whole on every change: a temporary file, fsync, rename, then an fsync of the directory. Event files are append-only.
 
 | File | What |
 |---|---|
-| `runtime.json` | Every order (armed and finished), and each live send that may still land |
-| `events/<trader>.json` | The trader's last 200 events (`GET /api/events`) |
-| `alerts.json` | Each trader's alert registration (webhook, Telegram chat, token). Demo sessions' aren't kept |
+| `pending.json` | Each live send that may still land: its signature and its blockhash's last valid block height. Written only around a send |
+| `runtime.json` | Every order, armed and finished |
+| `events/<trader>.jsonl` | The trader's events (`GET /api/events`), one a line, appended and fsynced; compacted to the last 200 once the file reaches 400 lines |
+| `alerts.json` | Each trader's alert registration (webhook, Telegram chat, token, and the owner wallet that registered it). Demo sessions' aren't kept. On startup, a registration saved before owner auth (no owner recorded) is dropped and the file rewritten without it, once; the log says how many (`dropped N alert registration(s) saved before owner auth`) |
 
-Before a live transaction goes to the RPC, its signature and its blockhash's last valid block height go to `runtime.json`; if that write fails, nothing is sent. The entry goes when landing ends with a known result, and stays while the send may still land.
+Before a live transaction goes to the RPC, the gate's ticket records its signature in `pending.json`; if that write fails, nothing is sent. The live gate clears the record when landing ends with a known result, or when the chain later settles a send that may still land. Nothing else removes it: a restart in shadow mode (kill switch on) keeps it for the next live run.
 
 On startup:
 
-1. Each send that may still land holds its trader: nothing is sent for it until the chain shows the signature or its blockhash expires (checked every 2 s). That send is never sent again.
+1. The live gate reads `pending.json`. Each send that may still land holds its trader: nothing is sent for it until the chain shows the signature or its blockhash expires (checked every 2 s, and before any send). That send is never sent again. If `pending.json` exists but can't be read (or, from a version before it existed, `runtime.json` can't), the gate sends nothing at all for 3 minutes after startup (`the record of live sends that may still land couldn't be read at startup; …`): longer than a blockhash stays valid, so whatever it held has landed or expired by then.
 2. Each armed order waits (`resuming after a restart: …`) until its trader has no send pending, then is armed again from a fresh read of the trader from chain, as if just placed, with its order id and creation time. A `resumed` step marks it. A trailing stop keeps Phoenix's stop if it is tighter than the trail. An order that can't be armed again (the position is gone) ends in error, `couldn't resume after a restart: …`. Orders resume oldest first under the one-order-per-stop rule: if an older order already moves the same Phoenix stop (two saved before the rule existed), the newer one ends in error naming it, `couldn't resume after a restart: This SOL position already has a trailing stop (ord-1). Cancel it first: …`.
 3. An order that had already fired when the server stopped isn't armed again: it could act twice (a 50% time exit would close half of what is left). It ends in error with that reason.
 4. A scale-out isn't armed again: its take-profits may already be on Phoenix, and placing them again could double them. It ends in error with that reason: check Phoenix and arm it again.
 
-A file that doesn't parse is moved aside as `<file>.corrupt-<unix ms>`, printed, and listed in `/api/health` under `persist_problems`; the server starts without it (a corrupt `runtime.json`: nothing armed).
+A file that doesn't parse is moved aside as `<file>.corrupt-<unix ms>`, printed, and listed in `/api/health` under `persist_problems`; the server starts without it (a corrupt `runtime.json`: nothing armed; the pending sends in `pending.json` still hold their traders). A line of an event file cut short by a crash is skipped and reported the same way.
 
 ## What to watch
 

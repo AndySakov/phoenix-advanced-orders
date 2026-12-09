@@ -8,6 +8,7 @@
 //! exact bytes once more before Privy signs.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::Arc;
 
 use phoenix_rise::ix::types::Side;
 use solana_instruction::Instruction;
@@ -428,11 +429,29 @@ pub struct LiveSim {
 pub struct Ticket {
     check: Check,
     config: LiveConfig,
+    store: Option<Arc<crate::persist::Store>>,
 }
 
 impl Ticket {
     pub fn trader(&self) -> Pubkey {
         self.check.trader
+    }
+
+    /// Records the signed transaction's signature before it is sent, so a restart knows it
+    /// may still land. `Err`: it isn't on disk, so it must not be sent.
+    pub fn record(&self, signature: &str, last_valid_block_height: u64) -> anyhow::Result<()> {
+        match &self.store {
+            Some(store) => store
+                .put_pending(
+                    &self.trader().to_string(),
+                    crate::persist::PendingSend {
+                        signature: signature.to_string(),
+                        last_valid_block_height,
+                    },
+                )
+                .map_err(|e| anyhow::anyhow!("couldn't record the send before sending: {e:#}")),
+            None => Ok(()),
+        }
     }
 }
 
@@ -526,13 +545,23 @@ pub struct Gate {
     config: LiveConfig,
     sent: BTreeMap<Pubkey, VecDeque<u64>>,
     in_flight: BTreeSet<Pubkey>,
-    /// Sends landing couldn't settle: they may still land, so the trader gets nothing else
-    /// until the chain shows a final status (or the server restarts).
+    /// Sends landing couldn't settle, this run's and earlier runs': they may still land, so
+    /// the trader gets nothing else until the chain shows a final status.
     unresolved: BTreeMap<Pubkey, Unresolved>,
+    /// Where sends that may still land are recorded across restarts.
+    store: Option<Arc<crate::persist::Store>>,
+    /// Nothing is sent before this time (Unix ms): the record of sends that may still land
+    /// couldn't be read at startup.
+    blind_until_ms: u64,
     /// How each settled unresolved send ended (`true`: it landed), until [`Gate::resolved`]
     /// takes it.
     resolved: BTreeMap<Pubkey, (String, bool)>,
 }
+
+/// How long live mode sends nothing after starting with an unreadable record of sends that
+/// may still land: longer than a blockhash stays valid (150 blocks, about a minute), so any
+/// send it held has landed or expired by then.
+pub const BLIND_MS: u64 = 180_000;
 
 impl Gate {
     pub fn new(config: LiveConfig) -> Self {
@@ -541,8 +570,26 @@ impl Gate {
             sent: BTreeMap::new(),
             in_flight: BTreeSet::new(),
             unresolved: BTreeMap::new(),
+            store: None,
+            blind_until_ms: 0,
             resolved: BTreeMap::new(),
         }
+    }
+
+    /// Records every send in `store` before it goes out, and holds each trader with a send
+    /// an earlier run recorded until the chain settles it. If the record couldn't be read,
+    /// sends nothing for [`BLIND_MS`] from `now_ms`.
+    pub fn with_store(mut self, store: Arc<crate::persist::Store>, now_ms: u64) -> Self {
+        for (trader, p) in store.pending() {
+            if let Ok(trader) = trader.parse() {
+                self.hold(trader, p.signature, p.last_valid_block_height);
+            }
+        }
+        if store.pending_unreadable() {
+            self.blind_until_ms = now_ms + BLIND_MS;
+        }
+        self.store = Some(store);
+        self
     }
 
     pub fn config(&self) -> &LiveConfig {
@@ -560,6 +607,13 @@ impl Gate {
         now_ms: u64,
     ) -> Result<Ticket, String> {
         check_limits(&self.config, check)?;
+        if now_ms < self.blind_until_ms {
+            return Err(format!(
+                "the record of live sends that may still land couldn't be read at startup; \
+                 nothing is sent for {} more seconds, until any such send has expired",
+                (self.blind_until_ms - now_ms).div_ceil(1_000)
+            ));
+        }
         let trader = check.trader;
         if self.in_flight.contains(&trader) {
             return Err("a send is already in flight for this trader".into());
@@ -590,6 +644,7 @@ impl Gate {
         Ok(Ticket {
             check: check.clone(),
             config: self.config.clone(),
+            store: self.store.clone(),
         })
     }
 
@@ -619,6 +674,9 @@ impl Gate {
         };
         let signature = u.signature.clone();
         self.unresolved.remove(&trader);
+        if let Some(store) = &self.store {
+            store.remove_pending_if(&trader.to_string(), &signature);
+        }
         self.resolved.insert(trader, (signature, landed));
         true
     }
@@ -642,8 +700,14 @@ impl Gate {
         }
     }
 
-    /// Releases `trader` after landing; a send that may still land keeps it blocked.
+    /// Releases `trader` after landing; a send that may still land keeps it blocked, and its
+    /// record. Any other result clears the record.
     pub fn settle(&mut self, trader: Pubkey, landed: &anyhow::Result<Landed>) {
+        if !may_still_land(landed)
+            && let Some(store) = &self.store
+        {
+            store.remove_pending(&trader.to_string());
+        }
         if let Err(e) = landed
             && let Some(LandError::Unknown {
                 signature,
@@ -957,6 +1021,11 @@ impl Outcome {
     pub fn landed(&self) -> bool {
         matches!(self.status.as_deref(), Some("confirmed" | "finalized"))
     }
+}
+
+/// Now, in Unix milliseconds.
+pub fn unix_ms() -> u64 {
+    now_ms()
 }
 
 fn now_ms() -> u64 {
