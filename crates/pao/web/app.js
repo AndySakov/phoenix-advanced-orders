@@ -1530,6 +1530,11 @@ function reviewPanel(r, which, trader, { onRebuild, onClose, onSent }) {
 // ---------- boot ----------
 loadHealth();
 W.onWallets((list) => { S.walletList = list; renderWallet(); if (!location.hash || location.hash === "#/") route(); });
+// A reload keeps the sign-in (an httpOnly cookie) but not the wallet: reconnect the owner's wallet without a prompt.
+W.restore(() => api.signedIn(), W.onWallets, (session) => {
+  if (S.session) return;
+  S.session = session; renderWallet(); route();
+}).then((s) => { if (s && S.signedIn === undefined) S.signedIn = s; });
 window.addEventListener("hashchange", route);
 renderWallet();
 route();

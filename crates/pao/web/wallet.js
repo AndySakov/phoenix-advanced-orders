@@ -29,6 +29,32 @@ export async function connect(w) {
   return { wallet: w, account };
 }
 
+// After a reload, while the browser still holds a sign-in: asks each wallet, once, as it registers, to connect
+// silently (no prompt; it succeeds only if the wallet already trusts this site). The first account that is the
+// signed-in owner becomes the session. Signed out, no wallet is asked. Returns the sign-in, or null.
+export async function restore(signedIn, subscribe, onSession) {
+  const s = await signedIn().catch(() => null);
+  if (!s || !s.owner || !(s.expires_ms > Date.now())) return null;
+  const tried = new Set();
+  let done = false;
+  subscribe((ws) => {
+    for (const w of ws) {
+      if (done || tried.has(w)) continue;
+      tried.add(w);
+      silent(w, s.owner).then((session) => {
+        if (session && !done) { done = true; onSession(session); }
+      }, () => { /* not trusted yet: stay disconnected */ });
+    }
+  });
+  return s;
+}
+
+async function silent(w, owner) {
+  const { accounts } = await w.features["standard:connect"].connect({ silent: true });
+  const account = (accounts || []).find((a) => a.address === owner && (a.chains || [CHAIN]).includes(CHAIN));
+  return account ? { wallet: w, account } : null;
+}
+
 export async function disconnect(session) {
   const f = session && session.wallet.features["standard:disconnect"];
   if (f) { try { await f.disconnect(); } catch { /* the wallet may already be gone */ } }
