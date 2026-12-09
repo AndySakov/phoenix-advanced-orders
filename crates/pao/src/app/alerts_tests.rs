@@ -189,10 +189,15 @@ async fn receiver(script: Vec<u16>) -> (String, Arc<Mutex<Vec<Value>>>) {
 const SESSION: &str = "owner-session";
 
 /// Auth with a live owner session for [`TRADER`] under [`SESSION`], which every call sends.
+const ORIGIN: &str = "http://127.0.0.1:8400";
+
 fn owner_session() -> Arc<super::super::auth::Auth> {
-    let auth =
-        super::super::auth::Auth::new(Arc::new(|_| Box::pin(async { Ok(None) })), Arc::new(|| 0));
-    auth.insert_session(SESSION, TRADER.parse().unwrap(), TRADER.parse().unwrap());
+    let owner: solana_pubkey::Pubkey = TRADER.parse().unwrap();
+    let auth = super::super::auth::Auth::new(
+        Arc::new(move |_| Box::pin(async move { Ok(Some(owner)) })),
+        Arc::new(|| 0),
+    );
+    auth.insert_session(SESSION, owner, ORIGIN);
     Arc::new(auth)
 }
 
@@ -218,7 +223,11 @@ async fn call_with(
     let mut req = Request::builder()
         .method(method)
         .uri(uri)
-        .header(super::super::auth::SESSION_HEADER, SESSION);
+        .header(
+            "cookie",
+            format!("{}={SESSION}", super::super::auth::COOKIE),
+        )
+        .header("origin", ORIGIN);
     if let Some(t) = token {
         req = req.header(TOKEN_HEADER, t);
     }

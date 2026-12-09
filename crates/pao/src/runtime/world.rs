@@ -1179,13 +1179,21 @@ pub(crate) fn demo_orders(trader: &str, btc_level: f64) -> Vec<NewOrder> {
 /// Replays `tape` through `world`, paced `speed` times faster than recorded, after
 /// [`DEMO_LEAD_MS`].
 /// `note` says where the marks come from; it goes out first, as a `source` step.
+/// An order a demo's visitor arms in their own session, and where its id goes.
+pub(crate) type DemoAdd = (
+    NewOrder,
+    tokio::sync::oneshot::Sender<Result<String, String>>,
+);
+
 pub(crate) async fn replay<S: Shadow>(
     mut world: World<S>,
     tape: &[(u64, MarkTick)],
     speed: f64,
     note: String,
+    mut adds: mpsc::UnboundedReceiver<DemoAdd>,
 ) {
-    tokio::time::sleep(Duration::from_millis(DEMO_LEAD_MS)).await;
+    let lead = tokio::time::Instant::now() + Duration::from_millis(DEMO_LEAD_MS);
+    wait_adding(&mut world, &mut adds, lead).await;
     world.source(tape.first().map_or(0, |(_, t)| t.slot), note);
     world.announce();
     let speed = if speed.is_finite() {
@@ -1197,11 +1205,27 @@ pub(crate) async fn replay<S: Shadow>(
     let first = tape.first().map_or(0, |(t, _)| *t);
     for (arrived, tick) in tape {
         let elapsed = arrived.saturating_sub(first);
-        tokio::time::sleep_until(start + Duration::from_millis((elapsed as f64 / speed) as u64))
-            .await;
+        let at = start + Duration::from_millis((elapsed as f64 / speed) as u64);
+        wait_adding(&mut world, &mut adds, at).await;
         world.on_tick(tick, *arrived).await;
     }
     world.finish();
+}
+
+/// Waits until `until`, arming the visitor's orders as they come.
+async fn wait_adding<S: Shadow>(
+    world: &mut World<S>,
+    adds: &mut mpsc::UnboundedReceiver<DemoAdd>,
+    until: tokio::time::Instant,
+) {
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep_until(until) => return,
+            Some((order, reply)) = adds.recv() => {
+                let _ = reply.send(world.add(order, now_ms()).await);
+            }
+        }
+    }
 }
 
 /// How often auto-protect re-reads its traders' accounts for positions opened since arming.
@@ -1272,7 +1296,9 @@ pub(crate) async fn drive<S: Shadow + 'static, M: MarkSource>(
     }
     let mut resume = tokio::time::interval(RESUME_EVERY);
     resume.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut sessions = 0u64;
+    // Each running demo's trader, and where its visitor's orders go.
+    let mut demo_inputs: BTreeMap<String, (String, mpsc::UnboundedSender<DemoAdd>)> =
+        BTreeMap::new();
     let mut poll = tokio::time::interval(std::time::Duration::from_secs(PROTECT_POLL_SECS));
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -1327,9 +1353,30 @@ pub(crate) async fn drive<S: Shadow + 'static, M: MarkSource>(
                     }
                     Err(e) => eprintln!("pao runtime: {e}"),
                 },
+                Some(Cmd::DemoAdd(session, mut order, reply)) => {
+                    demo_inputs.retain(|_, (_, tx)| !tx.is_closed());
+                    match demo_inputs.get(&session) {
+                        Some((trader, tx)) => {
+                            order.trader = trader.clone();
+                            order.simulate = true;
+                            if let Err(e) = tx.send((order, reply)) {
+                                let _ = e.0.1.send(Err("this demo has ended: play it again".into()));
+                            }
+                        }
+                        None => {
+                            let _ = reply.send(Err("no such demo running: play it again".into()));
+                        }
+                    }
+                }
                 Some(Cmd::Demo(trader, speed, reply)) => {
-                    sessions += 1;
-                    let session = format!("demo-{sessions}");
+                    // Unguessable: the id is the visitor's alone, and with it their orders.
+                    let session = format!(
+                        "demo-{}",
+                        solana_keypair::Keypair::new().secret_bytes()[..16]
+                            .iter()
+                            .map(|b| format!("{b:02x}"))
+                            .collect::<String>()
+                    );
                     let trader = trader.unwrap_or_else(|| demo.trader.to_string());
                     let today = marks.latest(&["SOL".to_string(), "BTC".to_string()]).await;
                     let (tape, factors) = rebase(&demo.tape, &today, metadata);
@@ -1352,8 +1399,11 @@ pub(crate) async fn drive<S: Shadow + 'static, M: MarkSource>(
                     match armed {
                         Ok(()) => {
                             let (done, ended) = tokio::sync::oneshot::channel();
+                            let (add_tx, adds) = mpsc::unbounded_channel();
+                            demo_inputs.retain(|_, (_, tx)| !tx.is_closed());
+                            demo_inputs.insert(session.clone(), (trader.clone(), add_tx));
                             tokio::task::spawn_local(async move {
-                                replay(world, &tape, speed, note).await;
+                                replay(world, &tape, speed, note, adds).await;
                                 let _ = done.send(());
                             });
                             let _ = reply.send(Ok(super::DemoStarted { session_id: session, ended }));
