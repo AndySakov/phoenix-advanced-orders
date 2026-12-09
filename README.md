@@ -43,7 +43,9 @@ reduce-only IOC instead (`Breached`).
 `--backstop-slots`), re-reads the position and closes whatever the keeper left with a
 reduce-only IOC sized to that read. Live, the send reads the chain again and closes what is
 left then, and cancels the crossed native stop in the same transaction, so the keeper's fill
-and the close can't both land: whichever is first, the other finds nothing to close.
+and the close can't both land: whichever is first, the other finds nothing to close. The
+backstop is tied to the position its stop protected (Phoenix's position sequence number): a
+position opened after the stop filled is left alone.
 
 **Cross-market conditional** (`crates/pao/src/cross.rs`). One market's mark acts on a
 position in another: close a percentage with a Flight-wrapped reduce-only IOC, or place a

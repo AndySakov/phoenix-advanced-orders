@@ -197,6 +197,8 @@ pub struct Check {
     pub mark: Option<ChainMark>,
     /// Every conditional order the transaction places, decoded from its bytes.
     pub conditional_orders: Vec<ConditionalOrder>,
+    /// The index of every conditional order the transaction cancels, decoded from its bytes.
+    pub cancels: Vec<u8>,
     /// The legs on `symbol` resting after the simulation; `None`: not read.
     pub resting_after: Option<Vec<RestingLeg>>,
     /// The most the transaction's fills could be worth, in USDC.
@@ -325,6 +327,13 @@ fn fixed_limits(config: &LiveConfig, c: &Check) -> Result<(), String> {
         return Err(format!(
             "reduce-only: the position would grow from {} to {after} lots",
             c.before
+        ));
+    }
+    if !c.cancels.is_empty() && !c.market_orders.is_empty() && after != 0 {
+        return Err(format!(
+            "the close cancels the position's stop but would leave {} of {held} lots open \
+             without it: its IOC fills short",
+            after.unsigned_abs()
         ));
     }
     if !c.conditional_orders.is_empty() {
@@ -596,6 +605,8 @@ impl<S: LiveSigner> LiveSigner for SimulateFirst<'_, S> {
                 market_orders(&bytes).map_err(|e| anyhow::anyhow!("refused to sign: {e}"))?;
             let conditional_orders =
                 conditional_orders(&bytes).map_err(|e| anyhow::anyhow!("refused to sign: {e}"))?;
+            let cancels =
+                cancelled_orders(&bytes).map_err(|e| anyhow::anyhow!("refused to sign: {e}"))?;
             let sim = self
                 .sim
                 .simulate_exact(&bytes, check.trader, &check.symbol)
@@ -607,6 +618,7 @@ impl<S: LiveSigner> LiveSigner for SimulateFirst<'_, S> {
                 after: sim.position_after,
                 market_orders,
                 conditional_orders,
+                cancels,
                 resting_after: sim.resting_after,
                 simulated_fill_usdc: sim.fill_usdc,
                 mark: sim.mark,
@@ -922,6 +934,22 @@ pub fn conditional_orders(tx: &[u8]) -> Result<Vec<ConditionalOrder>, String> {
     Ok(out)
 }
 
+/// The index of every Phoenix `CancelConditionalOrder` in `tx`. Refuses anything
+/// [`crate::privy::check`] refuses.
+pub fn cancelled_orders(tx: &[u8]) -> Result<Vec<u8>, String> {
+    crate::privy::check(tx)?;
+    let d = crate::register::decode(tx).map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    for (program, data) in &d.instructions {
+        if *program == crate::register::PHOENIX
+            && data.get(..8) == Some(&crate::privy::CANCEL_CONDITIONAL_ORDER[..])
+        {
+            out.push(*data.get(8).ok_or("a cancel without its index")?);
+        }
+    }
+    Ok(out)
+}
+
 /// A borsh `PlacePositionConditionalOrderData`.
 fn decode_conditional_order(data: &[u8]) -> Result<ConditionalOrder, String> {
     let mut r = Reader(data);
@@ -1193,6 +1221,7 @@ pub async fn prepare<W: Wire>(
     let unsigned = crate::landing::wire(&live_transaction(&a.ixs, a.signer, blockhash));
     let market_orders = market_orders(&unsigned).map_err(Outcome::refused)?;
     let conditional_orders = conditional_orders(&unsigned).map_err(Outcome::refused)?;
+    let cancels = cancelled_orders(&unsigned).map_err(Outcome::refused)?;
     let sim = wire
         .simulate(&unsigned, a.trader, &symbol)
         .await
@@ -1216,6 +1245,7 @@ pub async fn prepare<W: Wire>(
         asset_id: a.asset_id,
         mark: sim.mark,
         conditional_orders,
+        cancels,
         resting_after: sim.resting_after,
         notional_bound_usdc: a.notional_bound_usdc,
         simulated_fill_usdc: sim.fill_usdc,
