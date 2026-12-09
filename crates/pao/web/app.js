@@ -17,6 +17,7 @@ function h(spec, attrs, ...kids) {
     if (v == null || v === false) continue;
     if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
     else if (k === "hidden" || k === "disabled" || k === "checked" || k === "selected") e[k] = !!v;
+    else if (k === "style") e.style.cssText = v;
     else e.setAttribute(k, v === true ? "" : v);
   }
   for (const k of kids.flat(Infinity)) if (k != null && k !== false) e.append(k instanceof Node ? k : String(k));

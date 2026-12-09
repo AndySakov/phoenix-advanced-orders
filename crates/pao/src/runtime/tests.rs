@@ -2544,6 +2544,39 @@ mod restart {
     }
 
     #[tokio::test]
+    async fn a_restart_arms_auto_protect_again() {
+        let dir = crate::persist::test_dir("restart-protect");
+        let protect = NewOrder {
+            simulate: false,
+            trader: DEMO_TRADER.into(),
+            symbol: "SOL".into(),
+            spec: OrderSpec::AutoProtect {
+                trail_bps: 150,
+                symbols: None,
+            },
+        };
+        let (rt, _feeds) = spawn_stored(Arc::new(Store::open(&dir).unwrap()), Restart::default());
+        let id = rt.add_order(protect.clone()).await.unwrap();
+        stop(rt).await;
+
+        let (rt, _feeds) = spawn_stored(Arc::new(Store::open(&dir).unwrap()), Restart::default());
+        let after = resumed(&rt).await;
+        assert_eq!(
+            after
+                .iter()
+                .map(|o| (o.order_id.as_str(), o.state, &o.spec))
+                .collect::<Vec<_>>(),
+            vec![(id.as_str(), OrderState::Armed, &protect.spec)]
+        );
+        assert_eq!(
+            rt.add_order(protect).await.unwrap_err(),
+            format!(
+                "This account already has a trailing stop from Auto-protect ({id}). Cancel it first: two orders moving one stop on Phoenix would undo each other."
+            )
+        );
+    }
+
+    #[tokio::test]
     async fn a_send_left_pending_is_settled_before_its_traders_orders_resume() {
         let dir = crate::persist::test_dir("pending");
         {

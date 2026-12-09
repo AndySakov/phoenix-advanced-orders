@@ -48,7 +48,9 @@ fn now_ms() -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
+/// Traders' registrations; demo sessions' have their own cap, so they can't fill this one.
 const MAX_REGISTRATIONS: usize = 200;
+const MAX_SESSION_REGISTRATIONS: usize = 50;
 const MAX_URL: usize = 512;
 const QUEUE: usize = 64;
 const ATTEMPTS: u32 = 3;
@@ -864,7 +866,18 @@ async fn register(
         {
             return Err(not_yours());
         }
-        if !regs.contains_key(&topic) && regs.len() >= MAX_REGISTRATIONS {
+        let is_session = |t: &Topic| matches!(t, Topic::Session(_));
+        let (cap, held) = (
+            if is_session(&topic) {
+                MAX_SESSION_REGISTRATIONS
+            } else {
+                MAX_REGISTRATIONS
+            },
+            regs.keys()
+                .filter(|t| is_session(t) == is_session(&topic))
+                .count(),
+        );
+        if !regs.contains_key(&topic) && held >= cap {
             return Err(ApiError(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "too many alert registrations on this server".into(),
@@ -1025,7 +1038,9 @@ async fn stream(
     Query(q): Query<TopicQuery>,
 ) -> Result<Sse<impl Stream<Item = Result<SseEvent, Infallible>>>, ApiError> {
     let topic = topic(q.trader.as_deref(), q.session.as_deref())?;
-    alerts.owner_only(&headers, &topic).await?;
+    if let Topic::Trader(t) = &topic {
+        alerts.auth.require_cached(&headers, t).await?;
+    }
     let rx = alerts.out.subscribe();
     let s = futures::stream::unfold((rx, topic), |(mut rx, topic)| async move {
         loop {

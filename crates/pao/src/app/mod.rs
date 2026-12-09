@@ -632,9 +632,23 @@ fn pubkey(s: &str, what: &str) -> Result<Pubkey, ApiError> {
 }
 
 // No build step means no hashed file names, so a CDN must revalidate each file or it serves a mix of versions.
+/// Scripts, styles, fonts and requests from this origin only; images also from `data:` (wallet
+/// icons); never framed.
+pub const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; \
+     img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; \
+     base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
+
 async fn revalidate(mut res: Response) -> Response {
-    res.headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    let h = res.headers_mut();
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    h.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(CSP),
+    );
+    h.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
     res
 }
 
@@ -749,7 +763,7 @@ async fn get_prefs(
     headers: HeaderMap,
     Path(trader): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    state.auth.require(&headers, &trader).await?;
+    state.auth.require_cached(&headers, &trader).await?;
     Ok(Json(state.prefs.get(&pubkey(&trader, "trader")?)))
 }
 
@@ -1044,28 +1058,17 @@ async fn list_orders(
     .to_string();
     // Anyone else sees no orders. The owner's own sign-in that fails the check (owner changed,
     // chain unreadable) gets the reason, not an empty list that looks like no orders.
-    match state.auth.require(&headers, &t).await {
+    match state.auth.require_cached(&headers, &t).await {
         Ok(_) => Ok(Json(state.runtime.list_orders(Some(&t)))),
         Err(e) if state.auth.claims(&headers, &t) => Err(e),
         Err(_) => Ok(Json(vec![])),
     }
 }
 
-/// What someone who isn't the trader's owner sees of one of its events: marks, and each
-/// transaction's outcome without its order id, trigger price or error text. Orders and their
-/// steps carry trigger prices, so they aren't shown at all.
-fn public_view(mut e: serde_json::Value) -> Option<serde_json::Value> {
-    match e.get("type").and_then(|t| t.as_str()) {
-        Some("mark") => Some(e),
-        Some("sim") => {
-            let o = e.as_object_mut()?;
-            o.insert("order_id".into(), json!(""));
-            o.insert("stop_after".into(), serde_json::Value::Null);
-            o.insert("error".into(), serde_json::Value::Null);
-            Some(e)
-        }
-        _ => None,
-    }
+/// What someone who isn't the trader's owner sees of one of its events: marks only. Orders,
+/// their steps and transaction outcomes are the owner's.
+fn public_view(e: serde_json::Value) -> Option<serde_json::Value> {
+    (e.get("type").and_then(|t| t.as_str()) == Some("mark")).then_some(e)
 }
 
 async fn cancel_order(

@@ -486,6 +486,58 @@ async fn the_stream_needs_one_topic() {
 }
 
 #[tokio::test]
+async fn the_page_runs_only_this_origin_s_scripts_and_is_never_framed() {
+    let web = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("web");
+    let app = router(
+        AppState::new(
+            APP_KEY.parse().unwrap(),
+            Access::new([127, 0, 0, 1].into(), 8400, &[PUBLIC.into()]),
+            crate::runtime::testing::spawn_runtime().0,
+        )
+        .with_auth(test_auth()),
+        &web,
+    );
+    for uri in ["/", "/app.js"] {
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(uri)
+                    .header("host", "localhost:8400")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "{uri}");
+        let csp = res.headers()[header::CONTENT_SECURITY_POLICY]
+            .to_str()
+            .unwrap();
+        for directive in [
+            "default-src 'self'",
+            "script-src 'self';",
+            "style-src 'self';",
+            "frame-ancestors 'none'",
+            "object-src 'none'",
+            "base-uri 'none'",
+        ] {
+            assert!(csp.contains(directive), "{uri}: {directive} in {csp}");
+        }
+        assert_eq!(res.headers()[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+    }
+    // Nothing the policy would block: no inline script or style in the page.
+    let html = std::fs::read_to_string(web.join("index.html")).unwrap();
+    assert!(
+        !html.contains("<script>") && !html.contains("<style"),
+        "{html}"
+    );
+    assert!(
+        !html.contains(" style=") && !html.contains(" onclick="),
+        "{html}"
+    );
+}
+
+#[tokio::test]
 async fn the_root_explains_when_the_ui_is_missing() {
     let res = app()
         .oneshot(
@@ -1476,16 +1528,18 @@ async fn a_signed_in_wallet_cant_make_the_server_look_up_other_addresses() {
     assert_eq!(lookups.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 
-/// (2) The owner is read again (at most 30 s old) on every request: a new owner on chain
-/// ends the old one's access.
+/// (2) The owner is read from chain again for every change, and at most 30 s ago for a
+/// read: a new owner on chain ends the old one's write access at once, its reads within 30 s.
 #[tokio::test]
-async fn an_owner_change_on_chain_ends_access_within_30_s() {
+async fn an_owner_change_on_chain_ends_writes_at_once_and_reads_within_30_s() {
     let (app, clock, owner_now) = signed_app();
     let token = signed_in(&app).await;
     assert_eq!(arm_as(&app, &with_cookie(&token)).await.0, StatusCode::OK);
     let buyer = solana_keypair::Keypair::new_from_array([11; 32]).pubkey();
     *owner_now.lock().unwrap() = buyer;
-    clock.fetch_add(auth::OWNER_TTL_MS, std::sync::atomic::Ordering::SeqCst);
+    clock.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    // A read trusts the owner read at the arm.
+    assert_eq!(orders_as(&app, &token).await, StatusCode::OK);
     let (status, body) = call_with(
         &app,
         "DELETE",
@@ -1502,6 +1556,27 @@ async fn an_owner_change_on_chain_ends_access_within_30_s() {
             owner().pubkey()
         )
     );
+    // That change read the new owner: reads end too.
+    assert_eq!(orders_as(&app, &token).await, StatusCode::FORBIDDEN);
+}
+
+async fn orders_as(app: &Router, token: &str) -> StatusCode {
+    let uri = format!("/api/orders?trader={TRADER}");
+    call_with(app, "GET", &uri, None, &[("cookie", &with_cookie(token))])
+        .await
+        .0
+}
+
+/// A read's owner, cached, is read again after 30 s.
+#[tokio::test]
+async fn a_read_sees_an_owner_change_within_30_s() {
+    let (app, clock, owner_now) = signed_app();
+    let token = signed_in(&app).await;
+    assert_eq!(orders_as(&app, &token).await, StatusCode::OK);
+    *owner_now.lock().unwrap() = solana_keypair::Keypair::new_from_array([11; 32]).pubkey();
+    assert_eq!(orders_as(&app, &token).await, StatusCode::OK);
+    clock.fetch_add(auth::OWNER_TTL_MS, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(orders_as(&app, &token).await, StatusCode::FORBIDDEN);
 }
 
 /// (4) A session works only from the page origin that signed in.
@@ -1692,8 +1767,8 @@ async fn stream_text(app: &Router, uri: &str, cookie: &str, ms: u64) -> String {
     text
 }
 
-/// (5) Non-owners see a trader's marks and bare transactions: no order ids, orders or
-/// trigger prices, on the stream, in the history or in the order list.
+/// (5) Non-owners see a trader's marks only: no orders, order ids, trigger prices or
+/// transactions, on the stream, in the history or in the order list.
 #[tokio::test]
 async fn non_owners_see_no_order_ids_or_trigger_prices() {
     let (app, _, _) = signed_app();
@@ -1716,6 +1791,7 @@ async fn non_owners_see_no_order_ids_or_trigger_prices() {
     );
     assert!(!public_view.contains("ord-1"), "{public_view}");
     assert!(!public_view.contains("\"type\":\"order\""), "{public_view}");
+    assert!(!public_view.contains("\"type\":\"sim\""), "{public_view}");
 
     let events = format!("/api/events?trader={TRADER}");
     let (_, mine) = call_with(&app, "GET", &events, None, &[("cookie", &cookie)]).await;
@@ -1771,14 +1847,9 @@ async fn an_open_stream_shows_orders_only_while_signed_in() {
 }
 
 #[test]
-fn the_public_view_of_a_transaction_has_no_order_id_trigger_or_error() {
+fn the_public_view_is_marks_only() {
     let sim = json!({ "type": "sim", "order_id": "ord-1", "ok": false, "units": 5, "error": "stop at 150.5", "fill": null, "stop_after": 150.5, "signature": "5ig" });
-    assert_eq!(
-        public_view(sim),
-        Some(
-            json!({ "type": "sim", "order_id": "", "ok": false, "units": 5, "error": null, "fill": null, "stop_after": null, "signature": "5ig" })
-        )
-    );
+    assert_eq!(public_view(sim), None);
     let mark = json!({ "type": "mark", "symbol": "SOL", "price": 150.0, "slot": 1, "ts": 2 });
     assert_eq!(public_view(mark.clone()), Some(mark));
     assert_eq!(public_view(json!({ "type": "order", "order": {} })), None);

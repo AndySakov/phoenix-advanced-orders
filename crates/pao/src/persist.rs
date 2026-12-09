@@ -199,6 +199,7 @@ impl Store {
         if json {
             store.rename_json();
         }
+        store.scrub_alert_tokens();
         let restored = store.dir.join(RESTORED);
         if restored.exists() {
             store.report(format!(
@@ -677,6 +678,35 @@ impl Store {
                 && let Err(e) = std::fs::rename(&path, self.dir.join(format!("{f}.migrated")))
             {
                 self.report(format!("couldn't rename {f} after importing it: {e}"));
+            }
+        }
+    }
+
+    /// Rewrites `alerts.json` and `alerts.json.migrated` with hashes in place of any token
+    /// kept in plain text: their registrations are in the database, so those tokens still
+    /// work.
+    fn scrub_alert_tokens(&self) {
+        for f in [ALERTS.to_string(), format!("{ALERTS}.migrated")] {
+            let path = self.dir.join(&f);
+            let Ok(bytes) = std::fs::read(&path) else {
+                continue;
+            };
+            let Ok(mut alerts) = serde_json::from_slice::<Vec<SavedAlert>>(&bytes) else {
+                continue;
+            };
+            if alerts.iter().all(|a| a.token.is_none()) {
+                continue;
+            }
+            for a in &mut alerts {
+                if let Some(t) = a.token.take()
+                    && a.token_sha256.is_empty()
+                {
+                    a.token_sha256 = sha256_hex(&t);
+                }
+            }
+            let text = serde_json::to_string(&alerts).expect("serializes");
+            if let Err(e) = crate::app::auth::write_private(&path, &text) {
+                self.report(format!("couldn't remove the plain-text tokens in {f}: {e}"));
             }
         }
     }

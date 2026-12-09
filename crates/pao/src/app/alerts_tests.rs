@@ -511,6 +511,35 @@ async fn a_test_alert_without_a_webhook_still_reaches_the_browser_stream() {
 }
 
 #[tokio::test]
+async fn demo_sessions_cant_fill_the_traders_registrations() {
+    let (events, _) = broadcast::channel(16);
+    let app: Router = router(events.subscribe(), local_policy(), owner_session());
+    for n in 0..MAX_SESSION_REGISTRATIONS {
+        let body = json!({ "session": format!("demo-{n}") });
+        assert_eq!(
+            call(&app, "POST", "/api/alerts", Some(body)).await.0,
+            StatusCode::OK
+        );
+    }
+    let (status, body) = call(
+        &app,
+        "POST",
+        "/api/alerts",
+        Some(json!({ "session": "demo-one-more" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    let (status, body) = call(
+        &app,
+        "POST",
+        "/api/alerts",
+        Some(json!({ "trader": TRADER })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
 async fn a_traders_alerts_change_only_with_its_owners_session() {
     let (events, _) = broadcast::channel(16);
     let app: Router = router(events.subscribe(), local_policy(), owner_session());

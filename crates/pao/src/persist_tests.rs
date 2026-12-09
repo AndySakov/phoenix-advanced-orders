@@ -364,6 +364,47 @@ fn the_json_state_files_are_imported_once_and_renamed() {
 }
 
 #[test]
+fn no_alert_token_stays_in_plain_text_on_the_volume() {
+    let dir = test_dir("scrub-import");
+    write_json_state(&dir);
+    drop(Store::open(&dir).unwrap());
+    let migrated = std::fs::read_to_string(dir.join("alerts.json.migrated")).unwrap();
+    assert!(!migrated.contains("plain"), "{migrated}");
+    assert!(migrated.contains(&sha256_hex("plain")), "{migrated}");
+
+    // A volume that imported its JSON files before this, keeping the token in the renamed file.
+    let dir = test_dir("scrub-migrated");
+    write_json_state(&dir);
+    drop(Store::open(&dir).unwrap());
+    let plain = format!(
+        r#"[{{"trader":"{TRADER}","token":"plain","webhook_url":null,"telegram_chat_id":"42","owner":"8yRmfWJwdK9PgrqRh1T7TTHKHGpJdFsV9GUASokHxcBW"}}]"#
+    );
+    std::fs::write(dir.join("alerts.json.migrated"), &plain).unwrap();
+    let s = Store::open(&dir).unwrap();
+    let migrated = std::fs::read_to_string(dir.join("alerts.json.migrated")).unwrap();
+    let saved: Vec<SavedAlert> = serde_json::from_str(&migrated).unwrap();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].token_sha256, sha256_hex("plain"));
+    assert!(!migrated.contains("\"plain\""), "{migrated}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(dir.join("alerts.json.migrated"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    assert_eq!(s.problems(), Vec::<String>::new());
+    drop(s);
+    drop(Store::open(&dir).unwrap());
+    assert_eq!(
+        std::fs::read_to_string(dir.join("alerts.json.migrated")).unwrap(),
+        migrated
+    );
+}
+
+#[test]
 fn a_corrupt_pending_file_leaves_pending_sends_unknown_after_import() {
     let dir = test_dir("migrate-corrupt");
     std::fs::create_dir_all(&dir).unwrap();
