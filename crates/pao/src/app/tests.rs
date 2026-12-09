@@ -2289,3 +2289,38 @@ fn an_unreadable_sign_out_list_fails_closed() {
     .unwrap();
     assert!(auth.keep_in(&dir).is_err());
 }
+
+/// The owner's page settings live on the server, owner-only, and outlive a restart.
+#[tokio::test]
+async fn page_settings_are_the_owners_and_kept_on_the_server() {
+    let dir = state_dir("prefs");
+    let app_in = |dir: &std::path::Path| {
+        router(
+            AppState::new(
+                APP_KEY.parse().unwrap(),
+                Access::new([127, 0, 0, 1].into(), 8400, &[PUBLIC.into()]),
+                crate::runtime::testing::spawn_runtime().0,
+            )
+            .with_auth(test_auth())
+            .with_prefs_dir(dir.to_path_buf()),
+            std::path::Path::new("/nonexistent"),
+        )
+    };
+    let app = app_in(&dir);
+    let uri = format!("/api/trader/{TRADER}/prefs");
+    let (status, body) = call(&app, "GET", &uri, None).await;
+    assert_eq!((status, body), (StatusCode::OK, json!({})));
+    let prefs = json!({ "dismissed": ["ord-1"], "price_alerts": [{ "symbol": "SOL", "op": "above", "price": 61.0 }], "notify": "1", "alert_token": "t0k" });
+    let (status, _) = call(&app, "PUT", &uri, Some(prefs.clone())).await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, body) = call(&app_in(&dir), "GET", &uri, None).await;
+    assert_eq!(body, prefs);
+    let (status, _) = call_with(&app, "GET", &uri, None, &[NO_SESSION]).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _) = call_with(&app, "PUT", &uri, Some(json!({})), &[NO_SESSION]).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _) = call(&app, "PUT", &uri, Some(json!({ "x": "y".repeat(13_000) }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = call(&app, "PUT", &uri, Some(json!([1]))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}

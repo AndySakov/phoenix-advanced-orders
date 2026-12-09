@@ -244,13 +244,12 @@ function route() {
 
 // ---------- start: your accounts, public traders, replay ----------
 const MARKETS = ["SOL", "BTC", "ETH", "SUI", "BNB", "ZEC", "LINK"];
-const MARKET_KEY = "ratchet.market";
 const sampleCache = new Map();
 function startView() {
   const mine = h("div.stack");
   const samples = h("div.stack");
   const markets = new Set(MARKETS);
-  let market = sessionStorage.getItem(MARKET_KEY) || "SOL";
+  let market = "SOL";
   const chips = h("div.filters.market-chips", { role: "group", "aria-label": "Market" });
   function renderChips() {
     chips.replaceChildren(...[...markets].map((m) => h("button.fchip", {
@@ -258,7 +257,7 @@ function startView() {
     }, m)));
   }
   function loadSamples(sym) {
-    market = sym; sessionStorage.setItem(MARKET_KEY, sym); markets.add(sym); renderChips();
+    market = sym; markets.add(sym); renderChips();
     if (!sampleCache.has(sym)) samples.replaceChildren(h("p.muted.loading", `Looking for traders with an open ${sym} position. This can take a minute.`));
     const req = sampleCache.get(sym) || api.samples(sym);
     sampleCache.set(sym, req);
@@ -398,10 +397,12 @@ function traderView(traderAddr, sessionId) {
   // An order that was placed and later stopped on a send that failed stays listed, saying so, until it's dismissed.
   // One whose first send failed (`not_placed`) or is still going out (`placing`) is never listed.
   const notPlaced = (o) => o.state === "error" && /^stopped:/.test(o.detail || "");
-  const DISMISSED_KEY = "ratchet.dismissed";
-  const dismissed = new Set((() => { try { return JSON.parse(localStorage.getItem(DISMISSED_KEY)) || []; } catch { return []; } })());
-  const dismiss = (id) => { dismissed.add(id); localStorage.setItem(DISMISSED_KEY, JSON.stringify([...dismissed].slice(-200))); renderOrders(); };
-  const listed = () => [...V.orders.values()].filter((o) => o.state === "armed" || (notPlaced(o) && !dismissed.has(o.order_id)));
+  // Dismissed orders are the owner's settings on the server, not this browser's.
+  const prefs = prefsOf(sessionId ? null : traderAddr);
+  const dismissed = () => new Set(prefs.doc.dismissed || []);
+  const dismiss = (id) => { prefs.doc.dismissed = [...dismissed(), id].slice(-200); prefs.save(); renderOrders(); };
+  prefs.ready.then(() => renderOrders());
+  const listed = () => [...V.orders.values()].filter((o) => o.state === "armed" || (notPlaced(o) && !dismissed().has(o.order_id)));
   const sign = (n) => (n > 0 ? "pos" : n < 0 ? "neg" : "");
 
   function renderHead() {
@@ -849,20 +850,33 @@ function traderView(traderAddr, sessionId) {
 }
 
 // ---------- alerts ----------
+// A trader owner's page settings, kept on the server and readable only by the owner; held here
+// in memory, never in browser storage. Without a trader (the demo) they live only in this page.
+const PREFS = new Map();
+function prefsOf(trader) {
+  const local = () => ({ doc: {}, ready: Promise.resolve(), save() {} });
+  if (!trader || MOCK) return trader ? (PREFS.get(trader) || PREFS.set(trader, local()).get(trader)) : local();
+  let p = PREFS.get(trader);
+  if (!p) {
+    p = { doc: {}, timer: 0 };
+    p.ready = api.prefs(trader).then((d) => { p.doc = { ...d, ...p.doc }; }).catch(() => {});
+    p.save = () => { clearTimeout(p.timer); p.timer = setTimeout(() => api.savePrefs(trader, p.doc).catch(() => {}), 400); };
+    PREFS.set(trader, p);
+  }
+  return p;
+}
 const NOTIFY_KEY = "ratchet.notify";
 const RATCHET_KEY = "ratchet.notify.ratchets";
 function alertsPanel(where, live = {}) {
-  const scope = where.trader ? `t:${where.trader}` : `s:${where.session}`;
-  const tokenKey = `ratchet.alerts.${scope}`;
-  const priceKey = `ratchet.palerts.${scope}`;
-  const lastKey = `ratchet.alerts.last.${scope}`;
-  const topic = () => { const token = localStorage.getItem(tokenKey); return token ? { ...where, token } : { ...where }; };
-  const readJSON = (k, d) => { try { return JSON.parse(localStorage.getItem(k)) ?? d; } catch { return d; } };
+  // The owner's alert settings live on the server (owner-only); a demo's only in this page.
+  const store = prefsOf(where.trader || null);
+  const topic = () => { const token = store.doc.alert_token; return token ? { ...where, token } : { ...where }; };
   const supported = "Notification" in window;
   // NOTIFY_KEY / RATCHET_KEY: "1" on, "0" created but off, absent not created.
-  const flag = (k) => localStorage.getItem(k);
-  let prices = readJSON(priceKey, []);
-  const last = readJSON(lastKey, {});
+  const flag = (k) => store.doc.flags?.[k] ?? null;
+  const setFlag = (k, v) => { const f = { ...store.doc.flags }; if (v == null) delete f[k]; else f[k] = v; store.doc.flags = f; store.save(); };
+  let prices = [];
+  const last = {};
   let hook = null, hookNote = null;
   const seen = {};
   const root = h("div.alerts");
@@ -870,8 +884,9 @@ function alertsPanel(where, live = {}) {
   const sheet = h("div.sheet", { hidden: true });
   const err = h("p.bad.small", { hidden: true });
   const fail = (e) => { err.textContent = e.message || String(e); err.hidden = false; };
-  const savePrices = () => localStorage.setItem(priceKey, JSON.stringify(prices));
-  const fired = (k) => { last[k] = Date.now(); localStorage.setItem(lastKey, JSON.stringify(last)); };
+  const savePrices = () => { store.doc.price_alerts = prices; store.save(); };
+  const fired = (k) => { last[k] = Date.now(); store.doc.alert_fired = { ...last }; store.save(); };
+  store.ready.then(() => { prices = store.doc.price_alerts || []; Object.assign(last, store.doc.alert_fired || {}); renderList(); });
   const when = (ms) => (ms ? h("span.mono", fmt.time(ms)) : h("span.muted", "never"));
 
   async function permit() {
@@ -895,9 +910,9 @@ function alertsPanel(where, live = {}) {
       h("td", { "data-label": "Notify" }, "This browser"), h("td", { "data-label": "Last fired" }, when(lastAt)),
       h("td.r", { "data-label": "" }, toggle(flag(key) === "1", label, async () => {
         if (flag(key) !== "1" && !(await permit())) return blocked();
-        localStorage.setItem(key, flag(key) === "1" ? "0" : "1"); renderList();
+        setFlag(key, flag(key) === "1" ? "0" : "1"); renderList();
       })),
-      h("td.r.acts", { "data-label": "" }, h("button.textbtn", { type: "button", onclick: () => { localStorage.removeItem(key); renderList(); } }, "Delete")));
+      h("td.r.acts", { "data-label": "" }, h("button.textbtn", { type: "button", onclick: () => { setFlag(key, null); renderList(); } }, "Delete")));
   }
 
   function renderList() {
@@ -917,7 +932,7 @@ function alertsPanel(where, live = {}) {
         h("td.r.acts", { "data-label": "" },
           h("button.textbtn", { type: "button", onclick: sendTest }, "Test"),
           h("button.textbtn", { type: "button", onclick: async () => {
-            try { await asOwner?.(); await api.alertRemove(topic()); localStorage.removeItem(tokenKey); hook = null; renderList(); } catch (e) { fail(e); }
+            try { await asOwner?.(); await api.alertRemove(topic()); delete store.doc.alert_token; store.save(); hook = null; renderList(); } catch (e) { fail(e); }
           } }, "Delete"))));
     } else if (hookNote) rows.push(h("tr", h("td.what.muted", { "data-label": "", colspan: "5" }, hookNote)));
     for (const p of prices) rows.push(h("tr",
@@ -975,11 +990,11 @@ function alertsPanel(where, live = {}) {
           const v = url.value.trim();
           if (!/^https:\/\//.test(v)) throw new Error("The webhook must be an https:// address.");
           await asOwner?.(); const r = await api.alertRegister(topic(), v);
-          if (r.token) localStorage.setItem(tokenKey, r.token);
+          if (r.token) { store.doc.alert_token = r.token; store.save(); }
           hook = r;
         } else {
           if (!(await permit())) throw new Error("Notifications are blocked for this site in the browser's settings.");
-          localStorage.setItem(cond.value === "moves" ? RATCHET_KEY : NOTIFY_KEY, "1");
+          setFlag(cond.value === "moves" ? RATCHET_KEY : NOTIFY_KEY, "1");
         }
         sheet.hidden = true; renderList();
       } catch (e) { fail(e); } finally { create.disabled = false; }

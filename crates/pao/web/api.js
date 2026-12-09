@@ -53,6 +53,9 @@ export const api = {
   traders: (owner) => request("GET", `/api/wallet/${enc(owner)}/traders`),
   trader: (trader) => request("GET", `/api/trader/${enc(trader)}`),
   traderHealth: (trader) => request("GET", `/api/trader/${enc(trader)}/health`),
+  // The owner's page settings, kept on the server (owner-only).
+  prefs: (trader) => request("GET", `/api/trader/${enc(trader)}/prefs`),
+  savePrefs: (trader, prefs) => request("PUT", `/api/trader/${enc(trader)}/prefs`, prefs),
   samples: (symbol) => request("GET", `/api/sample-traders${symbol ? `?symbol=${enc(symbol)}` : ""}`),
   delegate: (owner, trader) => request("POST", "/api/delegate", { owner, trader }),
   revoke: (owner, trader) => request("POST", "/api/revoke", { owner, trader }),

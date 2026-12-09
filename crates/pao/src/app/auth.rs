@@ -465,7 +465,7 @@ fn load_key(path: &std::path::Path) -> anyhow::Result<[u8; 32]> {
 }
 
 /// Writes `text` to `path`, readable by this user only, by way of a temporary file.
-fn write_private(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+pub(crate) fn write_private(path: &std::path::Path, text: &str) -> std::io::Result<()> {
     use std::io::Write as _;
     let tmp = path.with_extension("tmp");
     {
