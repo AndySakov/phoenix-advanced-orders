@@ -16,7 +16,7 @@ Or on the Fly machine, where the secret is already set (not tried yet; if it say
 
     flyctl ssh console --app ratchet-app -C "pao live check 27M9AcPRL32UngegXPuCDvW72m3dx43xRK42X4S9BpUh"
 
-It never creates a Privy wallet or policy. It reads the trader, finds its Privy wallet by external id, and stops unless that wallet is the trader's position authority. Then it uses the trader's SOL or BTC position and builds six transactions with live mode's own functions:
+It never creates a Privy wallet or policy. It reads the trader, finds its Privy wallet by external id, and stops unless that wallet is the trader's position authority. Then it uses the trader's position on the first live market it holds (or on `--symbol SUI`, say) and builds six transactions with live mode's own functions:
 
 | Transaction | Sent for |
 |---|---|
@@ -48,9 +48,11 @@ How to read the results:
 - **simulation FAILED `InvalidAccountData`** on a stop, bracket or take-profit, with `ConditionalOrderHeader. Size: 0` in the logs: the trader's conditional-orders account doesn't exist and nothing created it. Ratchet creates it in the same transaction when the trader read says it is missing.
 - **close simulation FAILED `Custom 263`** (`AccountDuplicate`, "Trader accounts cannot be the same"): the trader account is the builder's own trader account, and the builder fee would be a transfer from the account to itself. Ratchet sends that account's orders with Flight's zero fee override, the only override `privy::check` allows.
 
-Add `--logs` to print each simulation's program logs. `--sim-only` builds and simulates with the trader's position authority as signer and skips Privy, so it needs no Privy secret.
+Add `--logs` to print each simulation's program logs. `--sim-only` builds and simulates with the trader's position authority as signer and skips Privy, so it needs no Privy secret. `--symbol ETH` acts on that market's position.
+
+Adding a live market: every live check reads the market's asset id, ticks and lots from Phoenix's metadata, so the code needs only `live::LIVE_SYMBOLS`. Before adding one, run `pao live check <trader> --sim-only --symbol <MARKET>` on a delegated trader that holds a position there and whose position authority holds SOL for fees. Every kind should simulate, and the limits should refuse only for that trader's own reasons: an existing stop on the same side, or the cap. ETH and SUI were added this way on 9 Dec. BNB, ZEC and LINK weren't: no sampled holder's delegate could pay fees.
 - **limits REFUSE `notional cap: …`**: the position is too big for the cap, and live mode would refuse that kind.
-- **no SOL or BTC position**: it builds for a 1-lot SOL long. Privy's answers still count, but live mode would refuse every send (`no SOL position to reduce`).
+- **no position on a live market** (or on `--symbol`'s): it builds for a 1-lot long there (SOL by default). Privy's answers still count, but live mode would refuse every send (`no SOL position to reduce`).
 
 ## Turning it on
 
@@ -137,7 +139,7 @@ A refusal is logged (`live: not sent: …` in the Fly logs) and shows on the tra
 | Simulation of the exact transaction | `the simulation failed: …`, `couldn't simulate: …`, `couldn't read a blockhash: …` |
 | Privy allowlist and one signer | `instruction N calls …, which no rule allows`, `instruction N is not one of …`, `a live transaction has exactly one signer` |
 | Allowlist | `… is not a live trader` |
-| Markets: SOL and BTC | `… is not a live market (only SOL and BTC)` |
+| Markets: SOL, BTC, ETH and SUI | `… is not a live market (only SOL, BTC, ETH, SUI)` |
 | A position must exist, on the order's side | `no SOL position to reduce`, `the order is for a Long position but the account holds … lots` |
 | Reduce-only, from the bytes | `reduce-only: a market order without the ReduceOnly flag`, `… that isn't immediate-or-cancel`, `reduce-only: a Bid order would grow a long position`, `reduce-only: a market order for N lots, the position M`, `reduce-only: the close is N lots, the position M` |
 | Reduce-only, from the simulation | `the simulation didn't return the position after`, `reduce-only: the position would flip from … to … lots`, `reduce-only: the position would grow from … to … lots` |

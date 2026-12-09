@@ -24,8 +24,10 @@ use crate::privy::{Privy, Signed};
 use crate::runtime::Tx;
 use crate::trailing::PositionSide;
 
-/// The markets live mode may trade.
-pub const LIVE_SYMBOLS: [&str; 2] = ["SOL", "BTC"];
+/// The markets live mode may trade: each was simulated end to end on a real position with
+/// `pao live check --sim-only --symbol`. Every check below reads the market's asset id, ticks
+/// and lots from Phoenix's metadata, so adding one is this list.
+pub const LIVE_SYMBOLS: [&str; 4] = ["SOL", "BTC", "ETH", "SUI"];
 /// Default for `RATCHET_LIVE_MAX_USDC`: the most a live fill may be worth.
 pub const DEFAULT_MAX_USDC: f64 = 15.0;
 
@@ -214,7 +216,7 @@ pub fn check_limits(config: &LiveConfig, c: &Check) -> Result<(), String> {
         return Err(format!(
             "{} is not a live market (only {})",
             c.symbol,
-            LIVE_SYMBOLS.join(" and ")
+            LIVE_SYMBOLS.join(", ")
         ));
     }
     if c.before == 0 {

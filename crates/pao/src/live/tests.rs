@@ -107,8 +107,20 @@ fn only_listed_traders_pass() {
 }
 
 #[test]
-fn only_sol_and_btc_pass() {
-    for (symbol, ok) in [("SOL", true), ("BTC", true), ("ETH", false), ("sol", false)] {
+fn only_the_live_markets_pass() {
+    for (symbol, ok) in [
+        ("SOL", true),
+        ("BTC", true),
+        ("ETH", true),
+        ("SUI", true),
+        ("BNB", false),
+        ("ZEC", false),
+        ("LINK", false),
+        ("sol", false),
+        ("AAPL", false),
+        ("GOLD", false),
+        ("kBONK", false),
+    ] {
         let c = Check {
             symbol: symbol.into(),
             ..close_check()
@@ -344,7 +356,7 @@ async fn the_gate_never_lands_what_a_limit_refuses() {
             ..close_check()
         },
         Check {
-            symbol: "ETH".into(),
+            symbol: "BNB".into(),
             ..close_check()
         },
         Check {
