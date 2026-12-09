@@ -951,27 +951,41 @@ async fn stream(
         ),
     })?;
     // A demo session's events are its visitor's (its id is theirs alone); a trader's orders are
-    // its owner's, and everyone else sees marks and bare transactions.
-    let public = match &filter {
+    // its owner's, checked again at each event that isn't a mark (the owner read is cached), so
+    // signing out or an owner change takes effect on an open stream too. Everyone else sees
+    // marks and bare transactions.
+    let trader = match &filter {
         crate::runtime::Filter::Trader(t) => {
             state
                 .runtime
                 .watch_trader(t.parse().expect("checked above"));
-            !state.auth.is_owner(&headers, t).await
+            Some(t.clone())
         }
-        crate::runtime::Filter::Session(_) => false,
+        crate::runtime::Filter::Session(_) => None,
     };
     let sub = state.runtime.subscribe(filter);
-    let s = futures::stream::unfold((sub, slot), move |(mut sub, slot)| async move {
-        loop {
-            let e = serde_json::to_value(sub.recv().await?).expect("json");
-            let Some(e) = (if public { public_view(e) } else { Some(e) }) else {
-                continue;
-            };
-            let sse = SseEvent::default().data(e.to_string());
-            return Some((Ok(sse), (sub, slot)));
-        }
-    });
+    let watcher = (state.auth.clone(), headers, trader);
+    let s = futures::stream::unfold(
+        (sub, slot, watcher),
+        |(mut sub, slot, watcher)| async move {
+            loop {
+                let e = serde_json::to_value(sub.recv().await?).expect("json");
+                let (auth, headers, trader) = &watcher;
+                let e = match trader {
+                    Some(t)
+                        if e.get("type").and_then(|t| t.as_str()) != Some("mark")
+                            && !auth.is_owner(headers, t).await =>
+                    {
+                        public_view(e)
+                    }
+                    _ => Some(e),
+                };
+                let Some(e) = e else { continue };
+                let sse = SseEvent::default().data(e.to_string());
+                return Some((Ok(sse), (sub, slot, watcher)));
+            }
+        },
+    );
     Ok(Sse::new(s).keep_alive(KeepAlive::default()))
 }
 

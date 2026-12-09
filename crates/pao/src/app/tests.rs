@@ -1640,6 +1640,45 @@ async fn non_owners_see_no_order_ids_or_trigger_prices() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }
 
+/// (5) An open stream stops showing orders once its viewer signs out.
+#[tokio::test]
+async fn an_open_stream_shows_orders_only_while_signed_in() {
+    let (app, _, _) = signed_app();
+    let viewer = with_cookie(&signed_in(&app).await);
+    let other = with_cookie(&signed_in(&app).await);
+    let uri = format!("/api/stream?trader={TRADER}");
+    let seen = tokio::spawn({
+        let (app, uri, viewer) = (app.clone(), uri.clone(), viewer.clone());
+        async move { stream_text(&app, &uri, &viewer, 800).await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(arm_as(&app, &other).await.0, StatusCode::OK);
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    call_with(
+        &app,
+        "DELETE",
+        "/api/auth/session",
+        None,
+        &[("cookie", &viewer)],
+    )
+    .await;
+    assert_eq!(
+        call_with(
+            &app,
+            "DELETE",
+            "/api/orders/ord-1",
+            None,
+            &[("cookie", &other)]
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let seen = seen.await.unwrap();
+    assert!(seen.contains("\"state\":\"armed\""), "{seen}");
+    assert!(!seen.contains("\"state\":\"cancelled\""), "{seen}");
+}
+
 #[test]
 fn the_public_view_of_a_transaction_has_no_order_id_trigger_or_error() {
     let sim = json!({ "type": "sim", "order_id": "ord-1", "ok": false, "units": 5, "error": "stop at 150.5", "fill": null, "stop_after": 150.5, "signature": "5ig" });
