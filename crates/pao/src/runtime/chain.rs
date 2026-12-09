@@ -1295,6 +1295,59 @@ mod tests {
         }
     }
 
+    /// Phoenix's conditional-order index is the order's slot in the account, and slot 0 is
+    /// never used (`can_fit_raw_index`): 4jFc9m's stop (recorded 8 Dec) is slot 1 and Ratchet
+    /// reads it as index 1.
+    #[test]
+    fn a_stop_index_is_its_slot_and_slot_zero_is_never_an_order() {
+        let data = recorded("co-4jFc9m");
+        let orders = ConditionalOrders::try_from_account_bytes(&data).unwrap();
+        assert!(!orders.header().can_fit_raw_index(0));
+        let active: Vec<usize> = orders
+            .iter()
+            .enumerate()
+            .filter(|(_, o)| o.as_ref().unwrap().is_active())
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(active, vec![1]);
+        let shadow = recorded_shadow();
+        let trader: Pubkey = "4jFc9mvciEyVPYmtRMkvt9x935i7K75uj55GwngHvMAF".parse().unwrap();
+        let who = shadow
+            .trader_info(trader, &recorded("trader-4jFc9m"), Some(&data))
+            .unwrap();
+        assert_eq!(who.stops["SOL"].iter().map(|(i, _)| *i).collect::<Vec<_>>(), vec![1]);
+    }
+
+    /// The index Ratchet reads is the one Phoenix cancels: simulating a cancel of the stop at
+    /// the index `trader` reports leaves that slot inactive. Simulation only.
+    #[tokio::test]
+    #[ignore = "network: simulates against mainnet"]
+    async fn mainnet_cancelling_the_index_ratchet_reads_removes_that_stop() {
+        crate::init_tls();
+        let shadow = recorded_shadow();
+        let trader: Pubkey = std::env::var("PAO_STOP_TRADER")
+            .unwrap_or_else(|_| "4jFc9mvciEyVPYmtRMkvt9x935i7K75uj55GwngHvMAF".into())
+            .parse()
+            .unwrap();
+        let who = shadow.trader(trader).await.unwrap();
+        let (symbol, stops) = who.stops.iter().next().expect("the trader has a stop");
+        let index = stops[0].0;
+        let cancel = shadow
+            .executor
+            .cancel_stop(delegation(&who), shadow.metadata, symbol, index)
+            .unwrap();
+        let co = get_conditional_orders_address(&trader).unwrap();
+        let sim = simulate_reading(&shadow.rpc, &unsigned_transaction(&[cancel], who.fee_payer), &[co])
+            .await
+            .unwrap();
+        assert_eq!(sim.err, None, "{:?}", sim.logs);
+        let after = sim.accounts[0].clone().unwrap();
+        let orders = ConditionalOrders::try_from_account_bytes(&after).unwrap();
+        let slot = orders.iter().nth(usize::from(index)).unwrap().unwrap();
+        println!("{trader} {symbol}: cancelled index {index}, slot {index} active after: {}", slot.is_active());
+        assert!(!slot.is_active());
+    }
+
     #[test]
     fn only_a_transfer_from_the_trader_to_our_builder_is_a_builder_fee() {
         let (trader, builder, other) = (
