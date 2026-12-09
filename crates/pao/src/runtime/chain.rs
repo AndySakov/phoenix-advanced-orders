@@ -594,7 +594,18 @@ impl Shadow for ChainShadow {
             .ok_or_else(|| anyhow::anyhow!("no account {trader}"))?;
         let co = get_conditional_orders_address(&trader)?;
         let co_data = crate::chain::account_data(&self.rpc, co).await?;
-        self.trader_info(trader, &data, co_data.as_deref())
+        let mut info = self.trader_info(trader, &data, co_data.as_deref())?;
+        // A live send pays from the Privy wallet (the position authority); every simulation
+        // for a live trader pays from it too, so it simulates what will be sent. The account's
+        // owner may hold no SOL at all.
+        if self
+            .live
+            .as_ref()
+            .is_some_and(|l| l.config.is_live(&trader))
+        {
+            info.fee_payer = info.signer;
+        }
+        Ok(info)
     }
 
     async fn simulate(&self, who: &TraderInfo, tx: &Tx) -> SimResult {
@@ -1226,6 +1237,31 @@ mod tests {
         accounts: std::collections::HashMap<String, Vec<u8>>,
         co: String,
         simulated: Vec<Vec<u8>>,
+        /// When set, a simulation whose fee payer isn't one of these fails with
+        /// `InvalidAccountForFee`, as Solana's does for a payer with no lamports.
+        funded: Option<Vec<String>>,
+    }
+
+    /// The first account key of a wire transaction's message: its fee payer.
+    fn fee_payer_of(tx: &[u8]) -> String {
+        let compact = |b: &[u8]| -> (usize, usize) {
+            let (mut n, mut i) = (0usize, 0usize);
+            loop {
+                n |= usize::from(b[i] & 0x7f) << (7 * i);
+                i += 1;
+                if b[i - 1] & 0x80 == 0 {
+                    return (n, i);
+                }
+            }
+        };
+        let (sigs, len) = compact(tx);
+        let mut m = &tx[len + 64 * sigs..];
+        if m[0] & 0x80 != 0 {
+            m = &m[1..];
+        }
+        let (_, len) = compact(&m[3..]);
+        let key: [u8; 32] = m[3 + len..3 + len + 32].try_into().unwrap();
+        Pubkey::new_from_array(key).to_string()
     }
 
     type Chain = Arc<std::sync::Mutex<FakeChain>>;
@@ -1254,8 +1290,13 @@ mod tests {
                         *program == crate::register::PHOENIX
                             && data[..8] == crate::privy::CREATE_CONDITIONAL_ORDERS_ACCOUNT
                     });
-                let err = (creates && c.accounts.contains_key(&c.co))
-                    .then(|| json!({"InstructionError": [1, "AccountAlreadyInitialized"]}));
+                let payer = fee_payer_of(&tx);
+                let err = if c.funded.as_ref().is_some_and(|f| !f.contains(&payer)) {
+                    Some(json!("InvalidAccountForFee"))
+                } else {
+                    (creates && c.accounts.contains_key(&c.co))
+                        .then(|| json!({"InstructionError": [1, "AccountAlreadyInitialized"]}))
+                };
                 c.simulated.push(tx);
                 json!({"err": err, "logs": [], "accounts": null, "unitsConsumed": 1000})
             }
@@ -1332,6 +1373,62 @@ mod tests {
             2,
             "compute limit and the Flight placement, no create"
         );
+    }
+
+    /// The trader account's owner holds no SOL (on Fly, Temi's is the app key, not on chain):
+    /// a live trader's simulations pay from its Privy wallet, as the live send does, so the
+    /// shadow simulation doesn't fail with InvalidAccountForFee before live mode can send.
+    #[tokio::test]
+    async fn a_live_traders_simulations_pay_from_its_privy_wallet() {
+        let trader: Pubkey = "27M9AcPRL32UngegXPuCDvW72m3dx43xRK42X4S9BpUh"
+            .parse()
+            .unwrap();
+        let co = get_conditional_orders_address(&trader).unwrap().to_string();
+        let signer = recorded_shadow()
+            .trader_info(trader, &recorded("trader-27M9Ac"), None)
+            .unwrap()
+            .signer;
+        let chain: Chain = Arc::new(std::sync::Mutex::new(FakeChain {
+            accounts: [(trader.to_string(), recorded("trader-27M9Ac"))].into(),
+            co,
+            funded: Some(vec![signer.to_string()]),
+            ..FakeChain::default()
+        }));
+        let privy = crate::privy::Privy::new(
+            crate::privy::Config::new("app".into(), "secret".into(), "http://127.0.0.1:9".into()),
+            &std::env::temp_dir().join("pao-no-privy-store"),
+        )
+        .unwrap();
+        let config = LiveConfig::from_vars(None, Some(&trader.to_string()), None)
+            .unwrap()
+            .unwrap();
+        let shadow = recorded_shadow()
+            .with_rpc(fake_chain(chain.clone()).await)
+            .with_live(Some((config, Arc::new(privy))), None);
+
+        let armed = shadow.trader(trader).await.unwrap();
+        assert_eq!(armed.fee_payer, signer);
+        let stop = Tx::PlaceStop {
+            symbol: "SOL".into(),
+            side: PositionSide::Short,
+            trigger: 7_800,
+            replace: None,
+        };
+        let r = shadow.execute(&armed, &stop, Some(6_000)).await;
+        // Past the shadow simulation, refused only for want of a Privy wallet in this test.
+        assert_eq!(
+            r.live.and_then(|o| o.refused).as_deref(),
+            Some("no Privy wallet for 27M9AcPRL32UngegXPuCDvW72m3dx43xRK42X4S9BpUh")
+        );
+        let simulated = chain.lock().unwrap().simulated.clone();
+        assert_eq!(simulated.len(), 1);
+        assert_eq!(fee_payer_of(&simulated[0]), signer.to_string());
+        // Shadow mode is unchanged: another trader still pays from its owner.
+        let shadow_only = recorded_shadow();
+        let other = shadow_only
+            .trader_info(trader, &recorded("trader-27M9Ac"), None)
+            .unwrap();
+        assert_ne!(other.fee_payer, signer);
     }
 
     /// The index a ratchet would cancel isn't one of the position's stops on chain now (here
