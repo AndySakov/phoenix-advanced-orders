@@ -199,6 +199,87 @@ impl ScaleOutMachine {
         out
     }
 
+    /// Between firings, keeps the legs on Phoenix in step with the position. Closed or
+    /// flipped: the ladder stops. Shrunk below what the legs add up to: once every leg is seen
+    /// on chain, they are cancelled and placed again, scaled down to the position, so the
+    /// first to fire can't take more than its share. Grown: the legs stay as they are.
+    fn follow_position(&mut self, ctx: &Ctx<'_>) -> Vec<Intent> {
+        if !matches!(self.native, Native::Placed(_)) {
+            return Vec::new();
+        }
+        let position = ctx.positions.get(&self.symbol).copied().unwrap_or(0);
+        let open = ctx.open(&self.symbol, self.side);
+        if open == 0 {
+            self.state = if position == 0 {
+                OrderState::Done
+            } else {
+                OrderState::Error
+            };
+            self.detail = if position == 0 {
+                format!(
+                    "the {} position is closed: the take-profit ladder stops. Its legs stay on \
+                     Phoenix: cancel them there, or they act on the next {} position",
+                    self.symbol, self.symbol
+                )
+            } else {
+                format!(
+                    "the {} position flipped to {position} lots: the take-profit ladder was for \
+                     the other side and stops. Its legs stay on Phoenix: cancel them there",
+                    self.symbol
+                )
+            };
+            return vec![Intent::Step {
+                step: "stopped",
+                detail: self.detail.clone(),
+            }];
+        }
+        let (_, before) = self.legs();
+        if before.iter().map(|&(_, l)| l).sum::<u64>() <= open {
+            return Vec::new();
+        }
+        let on_chain = ctx
+            .take_profits
+            .get(&self.symbol)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let mut cancel = Vec::new();
+        for &(trigger, lots) in &before {
+            match on_chain
+                .iter()
+                .find(|&&(i, t, l)| t == trigger && l == Some(lots) && !cancel.contains(&i))
+            {
+                Some(&(i, ..)) => cancel.push(i),
+                None => return Vec::new(),
+            }
+        }
+        if !self.engine.shrink_to(&self.id, open) {
+            return Vec::new();
+        }
+        let (levels, legs) = self.legs();
+        let was: u64 = before.iter().map(|&(_, l)| l).sum();
+        self.detail = format!(
+            "the {} position shrank to {open} lots: take-profit legs for {was} lots re-placed as {}",
+            self.symbol,
+            legs.iter()
+                .map(|&(t, lots)| format!("{lots} lots at {}", ctx.price(&self.symbol, t)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        self.native = Native::Placing(levels);
+        vec![
+            Intent::Step {
+                step: "resize_legs",
+                detail: self.detail.clone(),
+            },
+            Intent::Tx(Tx::PlaceTakeProfits {
+                symbol: self.symbol.clone(),
+                side: self.side,
+                legs,
+                cancel,
+            }),
+        ]
+    }
+
     /// Legs for the levels not yet fired, nearest-first; a zero-lot chunk gets none.
     fn legs(&self) -> (Vec<usize>, Vec<(u64, u64)>) {
         self.engine
@@ -281,8 +362,12 @@ impl Machine for ScaleOutMachine {
                     symbol: self.symbol.clone(),
                     side: self.side,
                     legs,
+                    cancel: Vec::new(),
                 }));
             }
+        }
+        if self.backstop_due.is_none() && !self.state.is_terminal() {
+            out.extend(self.follow_position(ctx));
         }
         if let Some(due) = self.backstop_due
             && tick.slot >= due

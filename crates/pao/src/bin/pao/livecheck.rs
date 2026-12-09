@@ -101,6 +101,7 @@ pub fn txs(plan: &Plan) -> Vec<(&'static str, Tx)> {
                 symbol: symbol.clone(),
                 side,
                 legs: vec![(take_profit, plan.base_lots)],
+                cancel: Vec::new(),
             },
         ),
         (
@@ -443,6 +444,7 @@ mod tests {
             subaccount_index: 0,
             positions: BTreeMap::from([("SOL".into(), 70)]),
             stops: BTreeMap::new(),
+            take_profits: BTreeMap::new(),
             entries: BTreeMap::new(),
             conditional_orders: true,
         };

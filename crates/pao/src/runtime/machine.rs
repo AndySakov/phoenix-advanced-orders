@@ -18,6 +18,9 @@ pub(crate) struct Ctx<'a> {
     pub metadata: &'a PhoenixMetadata,
     pub marks: &'a BTreeMap<String, u64>,
     pub positions: &'a BTreeMap<String, i64>,
+    /// The trader's take-profit-only orders on chain as last read (see
+    /// [`TraderInfo::take_profits`]).
+    pub take_profits: &'a super::TakeProfits,
     /// Phoenix's margin and funding for the trader, for kinds that act on them.
     pub health: Option<&'a super::HealthRead>,
     /// When the mark being handled arrived (Unix milliseconds): the wall clock live, the
@@ -147,6 +150,8 @@ pub(crate) fn build(
                 stop: None,
                 recalled_high: None,
                 on_chain: live.map(|(_, t)| t),
+                covers: live.map(|_| lots.unsigned_abs()),
+                resize_after: 0,
                 own: None,
                 backstop: None,
                 state: OrderState::Armed,
@@ -293,6 +298,11 @@ struct TrailingOrder {
     recalled_high: Option<u64>,
     /// The trigger of the stop on chain as last placed or read; `None`: none.
     on_chain: Option<u64>,
+    /// The lots the stop on chain was sized for: the position when it was placed, or when the
+    /// order took over the trader's stop (which may be sized as a percent of the position).
+    covers: Option<u64>,
+    /// The first slot the stop may be placed again for a grown position.
+    resize_after: u64,
     /// The trigger of the last stop this order landed on chain, this run or an earlier one.
     own: Option<u64>,
     backstop: Option<Backstop>,
@@ -322,6 +332,82 @@ impl TrailingOrder {
         })
     }
 
+    /// The position under an armed stop is gone (closed) or on the other side (flipped): the
+    /// order stops and says so. The stop on Phoenix stays: Ratchet can't send for a position
+    /// it doesn't hold.
+    fn closed_or_flipped(&mut self, ctx: &Ctx<'_>) -> Option<Vec<Intent>> {
+        let position = ctx.positions.get(&self.symbol).copied().unwrap_or(0);
+        if ctx.open(&self.symbol, self.side) > 0 {
+            return None;
+        }
+        let stop = match self.on_chain {
+            Some(t) => format!(
+                " Its stop at {} stays on Phoenix",
+                ctx.price(&self.symbol, t)
+            ),
+            None => String::new(),
+        };
+        if position == 0 {
+            self.state = OrderState::Done;
+            self.detail = format!(
+                "the {} position is closed: nothing left to protect.{stop}{}",
+                self.symbol,
+                if stop.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        ": cancel it there, or it acts on the next {} position",
+                        self.symbol
+                    )
+                }
+            );
+        } else {
+            self.state = OrderState::Error;
+            self.detail = format!(
+                "the {} position flipped to {position} lots: this stop was for the other side and \
+                 stops.{stop}{}",
+                self.symbol,
+                if stop.is_empty() {
+                    ""
+                } else {
+                    ": cancel it there"
+                }
+            );
+        }
+        Some(vec![step(
+            if position == 0 { "closed" } else { "flipped" },
+            self.detail.clone(),
+        )])
+    }
+
+    /// The position grew past the lots the stop on chain was sized for: the stop is placed
+    /// again at its trigger, sized for the whole position, so the lots added are covered and
+    /// the live gate checks the bigger fill against the cap (over it, the send is refused and
+    /// the order stops). At most once per ratchet interval. A shrink needs nothing: Phoenix
+    /// fills a stop only up to the position.
+    fn resize(&mut self, ctx: &Ctx<'_>, slot: u64) -> Vec<Intent> {
+        let open = ctx.open(&self.symbol, self.side);
+        let (Some(covers), Some(trigger)) = (self.covers, self.on_chain) else {
+            return Vec::new();
+        };
+        if self.state != OrderState::Armed || open <= covers || slot < self.resize_after {
+            return Vec::new();
+        }
+        self.resize_after = slot + self.config.min_interval_slots;
+        vec![
+            step(
+                "resized",
+                format!(
+                    "the {} position grew from {covers} to {open} lots: the stop at {} is placed \
+                     again for all {open}, checked against the live cap",
+                    self.symbol,
+                    ctx.price(&self.symbol, trigger)
+                ),
+            ),
+            self.place(trigger),
+        ]
+    }
+
     fn close(&self, base_lots: u64, mark: u64, slot: u64) -> Intent {
         Intent::Tx(Tx::Close {
             symbol: self.symbol.clone(),
@@ -335,6 +421,12 @@ impl TrailingOrder {
 
 impl Machine for TrailingOrder {
     fn on_mark(&mut self, ctx: &Ctx<'_>, tick: &MarkTick, mark: u64) -> Vec<Intent> {
+        if tick.symbol == self.symbol
+            && self.state == OrderState::Armed
+            && let Some(stopped) = self.closed_or_flipped(ctx)
+        {
+            return stopped;
+        }
         let mut out = Vec::new();
         let p = |t: u64| ctx.price(&self.symbol, t);
         if tick.symbol == self.symbol {
@@ -450,6 +542,9 @@ impl Machine for TrailingOrder {
                     Step::NewHigh { .. } | Step::Backstop { .. } | Step::Closed { .. } => {}
                 }
             }
+            if !out.iter().any(|i| matches!(i, Intent::Tx(_))) {
+                out.extend(self.resize(ctx, tick.slot));
+            }
         }
         if let Some(b) = self.backstop.as_mut() {
             let position = ctx.positions.get(&self.symbol).copied().unwrap_or(0);
@@ -496,9 +591,10 @@ impl Machine for TrailingOrder {
         out
     }
 
-    fn on_sim(&mut self, _: &Ctx<'_>, tx: &Tx, sim: &SimResult) -> Vec<Intent> {
+    fn on_sim(&mut self, ctx: &Ctx<'_>, tx: &Tx, sim: &SimResult) -> Vec<Intent> {
         if let (Tx::PlaceStop { trigger, .. }, true) = (tx, sim.ok) {
             self.on_chain = Some(*trigger);
+            self.covers = Some(ctx.open(&self.symbol, self.side));
             if sim.live.as_ref().is_some_and(crate::live::Outcome::landed) {
                 self.own = Some(*trigger);
             }

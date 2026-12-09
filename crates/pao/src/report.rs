@@ -30,6 +30,42 @@ pub fn live_stops(
         .collect()
 }
 
+/// Active take-profit-only orders on `asset_id` for a position on `side`, as (index, trigger
+/// ticks, base lots; `None`: sized as a percent of the position).
+pub fn live_take_profits(
+    orders: &phoenix_rise::accounts::conditional_orders::ConditionalOrders<'_>,
+    asset_id: u32,
+    side: crate::trailing::PositionSide,
+) -> Vec<(u8, u64, Option<u64>)> {
+    orders
+        .iter()
+        .enumerate()
+        .filter_map(|(i, o)| {
+            let o = o.ok()?;
+            if o.asset_id() != asset_id || !o.is_active() {
+                return None;
+            }
+            let (take_profit, stop) = match side {
+                crate::trailing::PositionSide::Long => {
+                    (o.greater_trigger_order(), o.less_trigger_order())
+                }
+                crate::trailing::PositionSide::Short => {
+                    (o.less_trigger_order(), o.greater_trigger_order())
+                }
+            };
+            if !take_profit.is_active() || stop.is_active() {
+                return None;
+            }
+            let lots = (!o.flags().uses_percent()).then(|| o.fillable_size().as_inner());
+            Some((
+                u8::try_from(i).ok()?,
+                take_profit.trigger_price().as_inner(),
+                lots,
+            ))
+        })
+        .collect()
+}
+
 /// Active orders on `asset_id`, as (index, less-than trigger, greater-than trigger), each leg
 /// `None` when inactive.
 pub fn live_legs(
