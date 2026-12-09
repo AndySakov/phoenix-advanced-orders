@@ -315,7 +315,7 @@ async fn order_events_reach_the_registered_webhook_in_order() {
 }
 
 #[tokio::test]
-async fn only_the_token_holder_can_read_change_remove_or_test_fire_a_webhook() {
+async fn only_the_token_holder_can_read_or_test_fire_a_webhook() {
     let (url, got) = receiver(vec![]).await;
     let (events, _) = broadcast::channel::<Published>(64);
     let app: Router = router(events.subscribe(), local_policy(), owner_session());
@@ -334,22 +334,11 @@ async fn only_the_token_holder_can_read_change_remove_or_test_fire_a_webhook() {
         ("GET", &uri, None),
         ("GET", &uri, Some("wrong")),
         ("GET", &in_url, None),
-        ("DELETE", &uri, None),
-        ("DELETE", &in_url, None),
     ] {
         let (status, body) = call_with(&app, method, uri, None, header).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{method} {uri}");
         assert_eq!(body["error"], forbidden);
     }
-    let (status, _) = call(
-        &app,
-        "POST",
-        "/api/alerts",
-        Some(json!({ "trader": TRADER, "webhook_url": "http://127.0.0.1:9/evil" })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-
     let (status, body) = call(
         &app,
         "POST",
@@ -371,6 +360,33 @@ async fn only_the_token_holder_can_read_change_remove_or_test_fire_a_webhook() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_ne!(body["token"], reg["token"]);
+}
+
+/// A token can be lost; the trader's owner, proven on chain, needs none to replace or remove
+/// its registration. A demo session's registration still needs its token.
+#[tokio::test]
+async fn the_traders_owner_can_replace_or_remove_its_registration_without_the_token() {
+    let (events, _) = broadcast::channel::<Published>(64);
+    let app: Router = router(events.subscribe(), local_policy(), owner_session());
+    let register = |body: Value| call(&app, "POST", "/api/alerts", Some(body));
+    let (_, first) =
+        register(json!({ "trader": TRADER, "webhook_url": "http://127.0.0.1:9/a" })).await;
+    let (status, second) =
+        register(json!({ "trader": TRADER, "webhook_url": "http://127.0.0.1:9/b" })).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_ne!(second["token"], first["token"]);
+    let uri = format!("/api/alerts?trader={TRADER}");
+    let (_, body) = call_with(&app, "GET", &uri, None, second["token"].as_str()).await;
+    assert_eq!(body["webhook_url"], "http://127.0.0.1:9/b");
+    let (_, body) = call(&app, "DELETE", &uri, None).await;
+    assert_eq!(body["removed"], true);
+
+    let session = json!({ "session": "visitor-1", "webhook_url": "http://127.0.0.1:9/a" });
+    register(session.clone()).await;
+    let (status, _) = register(session).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = call(&app, "DELETE", "/api/alerts?session=visitor-1", None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
 }
 
 #[tokio::test]
@@ -580,17 +596,35 @@ async fn registrations_saved_before_owner_auth_are_dropped_once_on_restart() {
     let store = || Some(Arc::new(crate::persist::Store::open(&dir).unwrap()));
     let saved = |trader: &str, owner: Option<&str>| crate::persist::SavedAlert {
         trader: trader.into(),
-        token: format!("token-{trader}"),
+        token_sha256: String::new(),
+        token: Some(format!("token-{trader}")),
         webhook_url: Some("http://127.0.0.1:9/hook".into()),
         telegram_chat_id: None,
         owner: owner.map(str::to_string),
     };
-    store()
-        .unwrap()
-        .save_alerts(&[saved(SQUATTED, None), saved(TRADER, Some(TRADER))]);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("alerts.json"),
+        serde_json::to_vec(&json!([
+            { "trader": SQUATTED, "token": format!("token-{SQUATTED}"), "webhook_url": "http://127.0.0.1:9/hook" },
+            { "trader": TRADER, "token": format!("token-{TRADER}"), "webhook_url": "http://127.0.0.1:9/hook", "owner": TRADER },
+        ]))
+        .unwrap(),
+    )
+    .unwrap();
 
     let (events, _) = broadcast::channel::<Published>(64);
-    let app: Router = router_stored(events.subscribe(), local_policy(), owner_session(), store());
+    let opened = store();
+    let app: Router = router_stored(
+        events.subscribe(),
+        local_policy(),
+        owner_session(),
+        opened.clone(),
+    );
+    assert_eq!(
+        opened.unwrap().problems(),
+        ["dropped 1 alert registration(s) saved before owner auth (no owner recorded)"]
+    );
     let token = format!("token-{TRADER}");
     let (_, body) = call_with(
         &app,
@@ -603,5 +637,105 @@ async fn registrations_saved_before_owner_auth_are_dropped_once_on_restart() {
     assert_eq!(body["trader"], TRADER);
     let (_, body) = call(&app, "GET", &format!("/api/alerts?trader={SQUATTED}"), None).await;
     assert_eq!(body, Value::Null);
-    assert_eq!(store().unwrap().alerts(), vec![saved(TRADER, Some(TRADER))]);
+    assert_eq!(
+        store().unwrap().alerts(),
+        vec![crate::persist::SavedAlert {
+            token_sha256: hash_token(&token),
+            token: None,
+            ..saved(TRADER, Some(TRADER))
+        }]
+    );
+}
+
+#[tokio::test]
+async fn tokens_are_stored_only_as_their_hash() {
+    let dir = crate::persist::test_dir("alerts-hashed");
+    let (events, _) = broadcast::channel::<Published>(64);
+    let store = Some(Arc::new(crate::persist::Store::open(&dir).unwrap()));
+    let app: Router = router_stored(events.subscribe(), local_policy(), owner_session(), store);
+    let (_, reg) = call(
+        &app,
+        "POST",
+        "/api/alerts",
+        Some(json!({ "trader": TRADER, "webhook_url": "http://127.0.0.1:9/hook" })),
+    )
+    .await;
+    let token = reg["token"].as_str().unwrap();
+    let file = std::fs::read_to_string(dir.join("alerts.json")).unwrap();
+    assert!(!file.contains(token), "{file}");
+    assert!(file.contains(&hash_token(token)), "{file}");
+}
+
+#[tokio::test]
+async fn a_registration_whose_trader_changed_owner_is_dropped_on_restart() {
+    const FORMER: &str = "4jFc9mvciEyVPYmtRMkvt9x935i7K75uj55GwngHvMAF";
+    let dir = crate::persist::test_dir("alerts-owner-changed");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("alerts.json"),
+        serde_json::to_vec(&json!([
+            { "trader": TRADER, "token_sha256": hash_token("t"), "webhook_url": "http://127.0.0.1:9/hook", "owner": FORMER },
+        ]))
+        .unwrap(),
+    )
+    .unwrap();
+    let store = Arc::new(crate::persist::Store::open(&dir).unwrap());
+    let (events, _) = broadcast::channel::<Published>(64);
+    let _app: Router = router_stored(
+        events.subscribe(),
+        local_policy(),
+        owner_session(),
+        Some(store.clone()),
+    );
+    for _ in 0..100 {
+        if store.alerts().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(store.alerts(), vec![]);
+    assert_eq!(
+        store.problems(),
+        [format!(
+            "dropped the alerts of 1 trader(s) whose owner changed since they registered: {TRADER}"
+        )]
+    );
+}
+
+#[tokio::test]
+async fn a_restart_does_not_alert_again_for_orders_it_resumes() {
+    let dir = crate::persist::test_dir("alerts-resumed");
+    let store = Arc::new(crate::persist::Store::open(&dir).unwrap());
+    let Event::Order { order: armed } = order("o7", OrderState::Armed) else {
+        unreachable!()
+    };
+    store.put_order(&armed);
+    let (url, got) = receiver(vec![]).await;
+    let (events, _) = broadcast::channel::<Published>(64);
+    let app: Router = router_stored(
+        events.subscribe(),
+        local_policy(),
+        owner_session(),
+        Some(store),
+    );
+    call(
+        &app,
+        "POST",
+        "/api/alerts",
+        Some(json!({ "trader": TRADER, "webhook_url": url })),
+    )
+    .await;
+    for state in [OrderState::Armed, OrderState::Fired] {
+        events
+            .send(Published {
+                trader: Some(TRADER.into()),
+                session: None,
+                event: order("o7", state),
+            })
+            .unwrap();
+    }
+    let got = wait_for(&got, 1).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0]["event"], "fired");
 }

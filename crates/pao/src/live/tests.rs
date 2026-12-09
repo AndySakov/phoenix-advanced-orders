@@ -1084,6 +1084,56 @@ mod restart {
     use super::*;
     use crate::persist::{Store, test_dir};
 
+    fn cut_off() -> String {
+        solana_transaction::Signature::from([7; 64]).to_string()
+    }
+
+    /// A saved signature that doesn't parse can't be checked on chain: it is reported and
+    /// dropped, and nothing is sent until it has surely expired.
+    #[tokio::test]
+    async fn a_saved_send_that_cant_be_checked_sends_nothing_until_it_has_expired() {
+        let dir = known("gate-garbled");
+        Store::open(&dir)
+            .unwrap()
+            .put_pending(
+                &temi().to_string(),
+                crate::persist::PendingSend {
+                    signature: "garbled".into(),
+                    last_valid_block_height: 300,
+                },
+            )
+            .unwrap();
+        let store = Arc::new(Store::open(&dir).unwrap());
+        let wire = FakeWire::ok(382);
+        let mut gate = Gate::new(config()).with_store(store.clone(), 1_000);
+        assert!(
+            gate.send(&wire, &close_check(), &build, 1_000 + BLIND_MS - 1)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            store.problems(),
+            [format!(
+                "the pending send garbled of {} can't be checked on chain: nothing is sent for 3 \
+                 minutes, until it has expired",
+                temi()
+            )]
+        );
+        assert_eq!(Store::open(&dir).unwrap().pending(), BTreeMap::new());
+        assert!(
+            gate.send(&wire, &close_check(), &build, 1_000 + BLIND_MS)
+                .await
+                .is_ok()
+        );
+    }
+
+    /// A store whose state was written by an earlier run, so its pending sends are known.
+    fn known(name: &str) -> std::path::PathBuf {
+        let dir = test_dir(name);
+        Store::open(&dir).unwrap();
+        dir
+    }
+
     fn build(h: Hash) -> solana_transaction::versioned::VersionedTransaction {
         live_transaction(&[], wallet(), h)
     }
@@ -1093,12 +1143,12 @@ mod restart {
     /// until the chain settles that signature, then clears its record.
     #[tokio::test]
     async fn a_send_cut_off_by_a_restart_holds_the_trader_in_the_next_run_until_it_settles() {
-        let dir = test_dir("gate-restart");
+        let dir = known("gate-restart");
         let wire = FakeWire::ok(382);
         {
             let mut gate = Gate::new(config()).with_store(Arc::new(Store::open(&dir).unwrap()), 0);
             let ticket = gate.reserve(&wire, &close_check(), 0).await.unwrap();
-            ticket.record("cut-off", 300).unwrap();
+            ticket.record(&cut_off(), 300).unwrap();
         }
         let store = Arc::new(Store::open(&dir).unwrap());
         let mut gate = Gate::new(config()).with_store(store.clone(), 0);
@@ -1107,9 +1157,12 @@ mod restart {
             .await
             .err()
             .unwrap();
-        assert!(e.contains("an earlier send cut-off may still land"), "{e}");
+        assert!(
+            e.contains(&format!("an earlier send {} may still land", cut_off())),
+            "{e}"
+        );
         assert_eq!(wire.landed.borrow().len(), 0);
-        assert_eq!(*wire.asked.borrow(), [("cut-off".to_string(), 300)]);
+        assert_eq!(*wire.asked.borrow(), [(cut_off(), 300)]);
 
         *wire.settled.borrow_mut() = true;
         assert!(gate.release(&wire, temi()).await);
@@ -1121,7 +1174,7 @@ mod restart {
 
     #[tokio::test]
     async fn settling_a_send_clears_its_record_unless_it_may_still_land() {
-        let store = Arc::new(Store::open(test_dir("gate-settle")).unwrap());
+        let store = Arc::new(Store::open(known("gate-settle")).unwrap());
         let wire = FakeWire::ok(382);
         let mut gate = Gate::new(config()).with_store(store.clone(), 0);
 
@@ -1165,7 +1218,7 @@ mod restart {
             .unwrap();
         assert_eq!(
             e,
-            "the record of live sends that may still land couldn't be read at startup; nothing is sent for 1 more seconds, until any such send has expired"
+            "the record of live sends that may still land was missing or unreadable at startup; nothing is sent for 1 more seconds, until any such send has expired"
         );
         assert_eq!(wire.landed.borrow().len(), 0);
         assert!(

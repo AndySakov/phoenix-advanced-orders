@@ -114,6 +114,14 @@ pub struct Deriver {
 }
 
 impl Deriver {
+    /// Knows `order` as it is, so only a later change alerts.
+    pub fn seed(&mut self, order: &OrderView) {
+        self.orders.insert(
+            order.order_id.clone(),
+            (order.symbol.clone(), order_kind(order), order.state),
+        );
+    }
+
     pub fn derive(&mut self, topic: &Topic, event: &Event) -> Option<Alert> {
         if self.orders.len() > 10_000 {
             self.orders.clear();
@@ -320,6 +328,7 @@ pub fn router_stored<S: Clone + Send + Sync + 'static>(
         store,
     };
     alerts.restore();
+    tokio::spawn(alerts.clone().verify_owners());
     tokio::spawn(dispatch(alerts.clone(), events));
     Router::new()
         .route("/api/alerts", post(register).get(list).delete(unregister))
@@ -330,6 +339,14 @@ pub fn router_stored<S: Clone + Send + Sync + 'static>(
 
 async fn dispatch(alerts: Alerts, mut rx: broadcast::Receiver<Published>) {
     let mut deriver = Deriver::default();
+    // Orders a restart resumes come back in the state they were saved in: no new alert.
+    if let Some(store) = &alerts.store {
+        for order in store.runtime().orders.values() {
+            if !order.state.is_terminal() {
+                deriver.seed(order);
+            }
+        }
+    }
     loop {
         let (topic, event) = match rx.recv().await {
             Ok(p) => match Topic::of(&p) {
@@ -374,9 +391,18 @@ impl Alerts {
         let before = saved.len();
         let owned: Vec<_> = saved.into_iter().filter(|s| s.owner.is_some()).collect();
         let unowned = before - owned.len();
+        let mut rewrite = unowned > 0;
         for saved in owned.into_iter().take(MAX_REGISTRATIONS) {
             let Ok(topic) = topic(Some(&saved.trader), None) else {
                 continue;
+            };
+            let token = match (saved.token_sha256.is_empty(), &saved.token) {
+                (false, _) => saved.token_sha256.clone(),
+                (true, Some(t)) => {
+                    rewrite = true;
+                    hash_token(t)
+                }
+                (true, None) => continue,
             };
             let webhook_url = match saved
                 .webhook_url
@@ -409,7 +435,7 @@ impl Alerts {
             regs.insert(
                 topic,
                 Registration {
-                    token: saved.token,
+                    token,
                     owner: saved.owner,
                     webhook_url,
                     telegram_chat_id: saved.telegram_chat_id,
@@ -420,10 +446,50 @@ impl Alerts {
             );
         }
         if unowned > 0 {
-            eprintln!(
-                "pao persist: dropped {unowned} alert registration(s) saved before owner auth (no owner recorded)"
-            );
+            store.note(format!(
+                "dropped {unowned} alert registration(s) saved before owner auth (no owner recorded)"
+            ));
+        }
+        if rewrite {
             self.save(&regs);
+        }
+    }
+
+    /// Drops each registration whose trader's owner on chain is no longer the wallet that
+    /// registered it. A read that fails keeps it: every later change needs the owner anyway.
+    async fn verify_owners(self) {
+        let owners: Vec<(String, Option<String>)> = {
+            let regs = self.regs.lock().expect("unpoisoned");
+            regs.iter()
+                .filter_map(|(topic, r)| match topic {
+                    Topic::Trader(t) => Some((t.clone(), r.owner.clone())),
+                    Topic::Session(_) => None,
+                })
+                .collect()
+        };
+        let mut dropped = Vec::new();
+        for (trader, owner) in owners {
+            let Ok(t) = trader.parse() else { continue };
+            if let Ok(Some(now)) = self.auth.owner_now(t).await
+                && owner.as_deref() != Some(now.to_string().as_str())
+            {
+                dropped.push(trader);
+            }
+        }
+        if dropped.is_empty() {
+            return;
+        }
+        let mut regs = self.regs.lock().expect("unpoisoned");
+        for t in &dropped {
+            regs.remove(&Topic::Trader(t.clone()));
+        }
+        self.save(&regs);
+        if let Some(store) = &self.store {
+            store.note(format!(
+                "dropped the alerts of {} trader(s) whose owner changed since they registered: {}",
+                dropped.len(),
+                dropped.join(", ")
+            ));
         }
     }
 
@@ -434,7 +500,8 @@ impl Alerts {
             .filter_map(|(topic, r)| match topic {
                 Topic::Trader(t) => Some(crate::persist::SavedAlert {
                     trader: t.clone(),
-                    token: r.token.clone(),
+                    token_sha256: r.token.clone(),
+                    token: None,
                     webhook_url: r.webhook_url.as_ref().map(|u| u.to_string()),
                     telegram_chat_id: r.telegram_chat_id.clone(),
                     owner: r.owner.clone(),
@@ -694,8 +761,18 @@ fn new_token() -> Result<String, ApiError> {
     Ok(b.iter().map(|x| format!("{x:02x}")).collect())
 }
 
+/// A token's SHA-256, hex: what a registration keeps instead of the token.
+fn hash_token(token: &str) -> String {
+    use sha2::Digest as _;
+    sha2::Sha256::digest(token.as_bytes())
+        .iter()
+        .map(|x| format!("{x:02x}"))
+        .collect()
+}
+
 fn token_matches(r: &Registration, given: Option<&str>) -> bool {
-    let (a, b) = (r.token.as_bytes(), given.unwrap_or("").as_bytes());
+    let given = hash_token(given.unwrap_or(""));
+    let (a, b) = (r.token.as_bytes(), given.as_bytes());
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
@@ -781,7 +858,8 @@ async fn register(
     };
     {
         let mut regs = alerts.regs.lock().expect("unpoisoned");
-        if let Some(r) = regs.get(&topic)
+        // A trader's owner (proven above) may replace its registration without the token.
+        if let (Topic::Session(_), Some(r)) = (&topic, regs.get(&topic))
             && !token_matches(r, req.token.as_deref())
         {
             return Err(not_yours());
@@ -795,7 +873,7 @@ async fn register(
         regs.insert(
             topic.clone(),
             Registration {
-                token: token.clone(),
+                token: hash_token(&token),
                 owner,
                 webhook_url,
                 telegram_chat_id,
@@ -851,7 +929,8 @@ async fn unregister(
     let topic = topic(q.trader.as_deref(), q.session.as_deref())?;
     alerts.owner_only(&headers, &topic).await?;
     let mut regs = alerts.regs.lock().expect("unpoisoned");
-    if let Some(r) = regs.get(&topic)
+    // A trader's owner (proven above) may remove its registration without the token.
+    if let (Topic::Session(_), Some(r)) = (&topic, regs.get(&topic))
         && !token_matches(r, header_token(&headers))
     {
         return Err(not_yours());

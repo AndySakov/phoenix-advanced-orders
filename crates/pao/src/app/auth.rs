@@ -181,7 +181,7 @@ impl Auth {
         self.require(headers, trader).await.is_ok()
     }
 
-    async fn owner_now(&self, trader: Pubkey) -> anyhow::Result<Option<Pubkey>> {
+    pub(super) async fn owner_now(&self, trader: Pubkey) -> anyhow::Result<Option<Pubkey>> {
         let now = (self.clock)();
         if let Some((o, at)) = self.owners.lock().expect("unpoisoned").get(&trader)
             && now.saturating_sub(*at) < OWNER_TTL_MS

@@ -32,4 +32,4 @@ What that means for live mode:
 
 - A restore from a snapshot can bring back an old `pending.json`. Each send in it holds its trader until the chain says it landed or expired. Old signatures settle at once, so this costs one RPC check per trader.
 - A restore can also bring back old orders. They resume from a fresh read of the chain, so check the orders list after a restore. Orders and stops placed on Phoenix since the snapshot are on chain, but the app doesn't know about them.
-- A lost or new volume starts empty: no orders, no pending sends. Before starting the app on a new volume, wait at least 3 minutes after the old machine stopped, longer than a blockhash stays valid. That way nothing the old machine sent can still land.
+- A lost or new volume starts empty: no orders, no pending sends. The server can't know what an earlier machine sent, so on a volume with no state it sends nothing live for 3 minutes after it starts, longer than a blockhash stays valid. That covers a machine that stopped before the new one started. If the old machine might still be running, stop it first.
