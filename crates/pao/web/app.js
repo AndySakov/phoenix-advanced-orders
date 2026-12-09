@@ -2,6 +2,7 @@ import { api, stream, alertStream, MOCK, BASE, API_REFUSED } from "./api.js";
 import { check as checkTx } from "./txcheck.js";
 import * as W from "./wallet.js";
 import { chart } from "./chart.js";
+import { tpslLegs, landed, ratchetLine } from "./view.js";
 
 const $ = (s, root = document) => root.querySelector(s);
 const main = $("#main");
@@ -353,7 +354,7 @@ async function startDemo(ev) {
 // ---------- trader view ----------
 function traderView(traderAddr, sessionId) {
   const V = {
-    trader: null, sessionId, orders: new Map(), marks: {}, series: {}, stops: {}, feed: [],
+    trader: null, sessionId, orders: new Map(), marks: {}, series: {}, stops: {}, lastStop: {}, feed: [],
     symbol: null, kind: "trailing", health: null, healthError: null,
     // `#/trader/<addr>?tab=orders` (or tx, alerts) opens that tab.
     tab: ["orders", "alerts", "tx"].find((k) => k === new URLSearchParams(location.hash.split("?")[1] || "").get("tab")) || "positions",
@@ -423,6 +424,15 @@ function traderView(traderAddr, sessionId) {
       ),
       control || "",
     );
+    // The trading wallet pays for every live send: tell its owner before it runs dry.
+    const w = t.fee_wallet;
+    const warn = !sessionId && w && w.low && (isOwner() || MOCK);
+    if (warn) {
+      els.note.replaceChildren(h("p.note.lowsol", { role: "alert" },
+        h("strong", `Your trading wallet has ${w.sol.toFixed(4)} SOL left for network fees.`),
+        " Send SOL to ", addr(w.address), " so Ratchet can keep placing and moving your stops.",
+        w.can_send ? "" : " Until then Ratchet won't arm a live order: it can't pay for one more send."));
+    } else if (els.note.querySelector(".lowsol")) els.note.replaceChildren();
   }
 
   function stat(label, tip, value, cls = "") {
@@ -469,15 +479,12 @@ function traderView(traderAddr, sessionId) {
 
   function orderChip(o) {
     const p = o.params || {};
-    const stop = V.stops[o.symbol]?.at(-1)?.price;
+    const stop = V.stops[o.symbol]?.at(-1)?.price ?? V.lastStop[o.order_id];
     let text = KIND_LABEL[o.kind] || o.kind;
     if (o.kind === "trailing") text = `Trail ${fmt.pct(p.trail_bps)}${stop != null ? ` · ${fmt.price(stop)}` : ""}`;
     else if (o.kind === "auto_protect") text = `Protect ${fmt.pct(p.trail_bps)}${stop != null ? ` · ${fmt.price(stop)}` : ""}`;
     else if (o.kind === "bracket") text = `Bracket ${fmt.pct(p.trail_bps)} · TP ${fmt.price(p.take_profit_price)}`;
     return h("span.ochip", { title: `${KIND_LABEL[o.kind] || o.kind}: ${describeParams(o)}${o.detail ? `\n${plain(o.detail)}` : ""}` }, text);
-  }
-  function stopsFor(sym, kind) {
-    return [...new Set((V.trader?.stops || []).filter((s) => s.symbol === sym && s.kind === kind).map((s) => s.trigger_price))];
   }
   function orphanStops() {
     const held = new Set((V.trader?.positions || []).map((p) => p.symbol));
@@ -504,9 +511,8 @@ function traderView(traderAddr, sessionId) {
     els.positions.replaceChildren(tw("table.grid.acct-grid", head, h("tbody", t.positions.map((p) => {
       const m = markOf(p), pnl = pnlOf(p), f = fund[p.symbol];
       const pct = pnl != null && p.entry_price ? (pnl / (p.entry_price * p.size)) * 100 : null;
-      const tp = stopsFor(p.symbol, "take_profit"), sl = stopsFor(p.symbol, "stop_loss");
+      const legs = tpslLegs((t.stops || []).filter((s) => s.symbol === p.symbol));
       const chips = armed().filter((o) => o.symbol === p.symbol || (o.kind === "auto_protect" && !(o.params?.symbols?.length) ) || o.params?.symbols?.includes?.(p.symbol));
-      const leg = (xs) => xs.length ? h("span", xs.map(fmt.price).join(", ")) : h("span.muted", "–");
       return h("tr",
         td("Market", ".sym", p.symbol),
         td("Side", "", h(`span.pill.${p.side}`, p.side === "long" ? "Long" : "Short")),
@@ -515,7 +521,9 @@ function traderView(traderAddr, sessionId) {
         td("Mark", ".r.mono", m == null ? h("span.muted", "–") : fmt.price(m)),
         td("uPnL", `.r.mono.${sign(pnl) || "flat"}`, pnl == null ? "–" : `${pnl > 0 ? "+" : ""}${fmt.usd(pnl)}`, pct == null ? null : h("span.sub", ` ${pct > 0 ? "+" : ""}${pct.toFixed(2)}%`)),
         sessionId ? null : td("Funding", `.r.mono${f && f.cost_bps_per_hour > 0 ? ".neg" : ""}`, f ? `${f.cost_bps_per_hour.toFixed(4)} bps/h` : h("span.muted", "–")),
-        td("TP / SL", ".tpsl", h("span.mono", leg(tp), h("span.muted", " / "), leg(sl)), ...chips.map(orderChip)),
+        td("TP / SL", ".tpsl", h("span.mono", legs.length
+          ? legs.flatMap((l, i) => [i ? h("span.muted", " / ") : null, h("span.muted", `${l.label} `), fmt.price(l.price)])
+          : [h("span.muted", "–"), h("span.muted", " / "), h("span.muted", "–")]), ...chips.map(orderChip)),
         td("", ".r.acts",
           h("button.textbtn", { type: "button", onclick: () => aim("bracket", p.symbol), "aria-label": `Set TP/SL on ${p.symbol}` }, "TP/SL"),
           h("button.textbtn", { type: "button", onclick: () => aim("trailing", p.symbol), "aria-label": `Trail ${p.symbol}` }, "Trail")),
@@ -621,7 +629,9 @@ function traderView(traderAddr, sessionId) {
     raf = requestAnimationFrame(() => {
       const s = V.symbol;
       const native = (V.trader?.stops || []).filter((x) => x.symbol === s).map((x) => x.trigger_price);
-      chart(els.chart, { marks: V.series[s] || [], stops: V.stops[s] || [], native, symbol: s });
+      const marks = V.series[s] || [];
+      const stops = ratchetLine(V.stops[s] || [], armed().filter((o) => o.symbol === s), V.lastStop, marks[0]?.slot ?? 0);
+      chart(els.chart, { marks, stops, native, symbol: s });
     });
   }
 
@@ -743,6 +753,9 @@ function traderView(traderAddr, sessionId) {
     } else if (e.type === "sim") {
       const o = V.orders.get(e.order_id);
       const sym = o?.symbol || V.symbol;
+      if (e.stop_after != null) V.lastStop[e.order_id] = e.stop_after;
+      // What's on Phoenix changed: read the trader again for its stops.
+      if (landed(e) && replayAt == null && !sessionId) throttle("reread", loadTrader, 800);
       if (e.stop_after != null && sym && replayAt == null) {
         const series = V.series[sym] || [];
         (V.stops[sym] ||= []).push({ slot: series.length ? series[series.length - 1].slot : 0, price: e.stop_after });

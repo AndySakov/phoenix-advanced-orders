@@ -561,6 +561,7 @@ mod app_types {
                         kind: s.kind.as_str().into(),
                     })
                     .collect(),
+                fee_wallet: None,
                 stub: false,
             }
         }

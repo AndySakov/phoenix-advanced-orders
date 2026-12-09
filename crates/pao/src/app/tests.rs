@@ -166,7 +166,8 @@ fn live_app() -> Router {
             crate::runtime::testing::spawn_runtime().0,
         )
         .with_auth(test_auth())
-        .with_live(crate::live::LiveConfig::from_vars(None, Some(TRADER), None).unwrap()),
+        .with_live(crate::live::LiveConfig::from_vars(None, Some(TRADER), None).unwrap())
+        .with_fee_wallet(wallet_holding(1_000_000_000)),
         std::path::Path::new("/nonexistent"),
     )
 }
@@ -1869,7 +1870,8 @@ fn app_with_live(live: Option<crate::live::LiveConfig>) -> Router {
             crate::runtime::testing::spawn_runtime().0,
         )
         .with_auth(test_auth())
-        .with_live(live),
+        .with_live(live)
+        .with_fee_wallet(wallet_holding(1_000_000_000)),
         std::path::Path::new("/nonexistent"),
     )
 }
@@ -1952,7 +1954,8 @@ fn live_app_on(rt: crate::runtime::Runtime) -> Router {
             traders: [TRADER.parse().unwrap()].into(),
             max_usdc: 15.0,
             all: false,
-        })),
+        }))
+        .with_fee_wallet(wallet_holding(1_000_000_000)),
         std::path::Path::new("/nonexistent"),
     )
 }
@@ -2044,4 +2047,64 @@ async fn orders_still_placing_count_against_the_cap() {
         body["error"],
         "you have 20 live orders: cancel one to arm another"
     );
+}
+
+const WALLET: &str = "SysvarC1ock11111111111111111111111111111111";
+
+/// A trading wallet holding `lamports`.
+fn wallet_holding(lamports: u64) -> super::FeeWallet {
+    Arc::new(move |_| Box::pin(async move { Ok((WALLET.parse().unwrap(), lamports)) }))
+}
+
+fn live_app_with_wallet(lamports: u64) -> Router {
+    router(
+        AppState::new(
+            APP_KEY.parse().unwrap(),
+            Access::new([127, 0, 0, 1].into(), 8400, &[PUBLIC.into()]),
+            crate::runtime::testing::spawn_runtime().0,
+        )
+        .with_auth(test_auth())
+        .with_live(crate::live::LiveConfig::from_vars(None, Some(TRADER), None).unwrap())
+        .with_fee_wallet(wallet_holding(lamports)),
+        std::path::Path::new("/nonexistent"),
+    )
+}
+
+/// A live arm is refused when the trading wallet can't pay for one more send, naming the
+/// wallet to top up; a simulated order needs no SOL.
+#[tokio::test]
+async fn a_live_arm_is_refused_when_the_trading_wallet_cant_pay_one_send() {
+    let order = json!({ "trader": TRADER, "symbol": "SOL", "kind": "time_exit", "params": { "at_unix_ms": 1_765_000_000_000u64 } });
+    let app = live_app_with_wallet(super::ONE_SEND_LAMPORTS - 1);
+    let (status, body) = call(&app, "POST", "/api/orders", Some(order.clone())).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(
+        body["error"],
+        format!(
+            "the trading wallet {WALLET} holds 0.000510 SOL, too little to pay for one more send: send SOL to {WALLET}, then arm again"
+        )
+    );
+    let (_, list) = call(&app, "GET", &format!("/api/orders?trader={TRADER}"), None).await;
+    assert_eq!(list, json!([]));
+    let mut simulated = order.clone();
+    simulated["simulate"] = json!(true);
+    let (status, body) = call(&app, "POST", "/api/orders", Some(simulated)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let app = live_app_with_wallet(super::ONE_SEND_LAMPORTS);
+    let (status, body) = call(&app, "POST", "/api/orders", Some(order)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[test]
+fn the_trading_wallet_is_low_under_a_hundredth_of_a_sol() {
+    let w: Pubkey = WALLET.parse().unwrap();
+    let v = super::fee_wallet_view(w, 9_999_999);
+    assert_eq!(
+        (v.address.as_str(), v.sol, v.low, v.can_send),
+        (WALLET, 0.009999999, true, true)
+    );
+    let v = super::fee_wallet_view(w, 10_000_000);
+    assert_eq!((v.low, v.can_send), (false, true));
+    let v = super::fee_wallet_view(w, 509_999);
+    assert_eq!((v.low, v.can_send), (true, false));
 }
