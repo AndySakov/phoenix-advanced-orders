@@ -3689,6 +3689,7 @@ fn a_trail_resumed_over_its_own_stop_says_so() {
         marks: &marks,
         positions: &info.positions,
         take_profits: &info.take_profits,
+        resting: &info.resting,
         sequences: &info.sequences,
         health: None,
         now_ms: 0,
@@ -4210,5 +4211,260 @@ async fn a_scale_out_backstop_closes_nothing_on_top_of_the_keepers_fill() {
     assert_eq!(
         order.detail,
         "level taken; 1 level(s) left; 241 SOL lots open"
+    );
+}
+
+/// A live order on a 16-lot SOL short with no stop on chain. Its stop placed at the first mark
+/// lands as #4. Returns the fake, the world, its events, the order id and the stop's trigger.
+async fn live_short_with_its_own_stop(
+    spec: OrderSpec,
+) -> (
+    Rc<Fake>,
+    World<Fake>,
+    broadcast::Receiver<Published>,
+    String,
+    u64,
+) {
+    let mut fake = Fake::new(true);
+    fake.live = true;
+    fake.placed = sending();
+    fake.info.get_mut().positions = BTreeMap::from([("SOL".to_string(), -16)]);
+    fake.info.get_mut().stops = BTreeMap::new();
+    let fake = Rc::new(fake);
+    let (mut world, rx) = live_world(fake.clone());
+    let id = world.add(live_order(spec), 0).await.unwrap();
+    world.on_tick(&sol(1_000, 59.60), 1_000).await;
+    world.on_tick(&sol(1_001, 59.60), 1_100).await;
+    let trigger = match fake.sims.borrow()[..] {
+        [
+            Tx::PlaceStop {
+                trigger,
+                replace: None,
+                ..
+            },
+        ] => trigger,
+        ref sims => panic!("{sims:?}"),
+    };
+    {
+        let mut info = fake.info.borrow_mut();
+        info.stops.insert("SOL".into(), vec![(4, trigger)]);
+        info.resting
+            .insert("SOL".into(), vec![own_short_stop(trigger)]);
+    }
+    world.on_landed(landing("confirmed", None)).await;
+    (fake, world, rx, id, trigger)
+}
+
+fn own_short_stop(trigger: u64) -> Resting {
+    Resting {
+        index: 4,
+        less: None,
+        greater: Some(trigger),
+        lots: Some(16),
+    }
+}
+
+fn trailing_spec() -> OrderSpec {
+    OrderSpec::Trailing {
+        trail_bps: 80,
+        min_step_ticks: 5,
+        min_interval_slots: 25,
+        backstop_slots: 20,
+    }
+}
+
+/// The position goes to `position` lots; the order cancels its stop, the cancel lands and the
+/// next read no longer shows the stop. Returns what was sent after the stop, the state while
+/// cancelling and the last state.
+async fn after_its_stop_is_cancelled(
+    spec: OrderSpec,
+    position: i64,
+) -> (Vec<Tx>, OrderView, OrderView, u64) {
+    let (fake, mut world, mut rx, id, trigger) = live_short_with_its_own_stop(spec).await;
+    fake.info
+        .borrow_mut()
+        .positions
+        .insert("SOL".into(), position);
+    world.on_tick(&sol(1_010, 59.60), 3_000).await;
+    let cancelling = last_view(&mut rx, &id);
+    {
+        let mut info = fake.info.borrow_mut();
+        info.stops.clear();
+        info.resting.clear();
+    }
+    world.on_landed(landing("confirmed", None)).await;
+    world.on_tick(&sol(1_020, 59.60), 5_000).await;
+    let sims = fake.sims.borrow()[1..].to_vec();
+    (sims, cancelling, last_view(&mut rx, &id), trigger)
+}
+
+#[tokio::test]
+async fn a_trailing_stop_cancels_the_stop_it_placed_when_the_position_closes() {
+    let (sims, cancelling, done, trigger) = after_its_stop_is_cancelled(trailing_spec(), 0).await;
+    assert_eq!(trigger, 6008);
+    assert_eq!(
+        sims,
+        vec![Tx::Cancel {
+            symbol: "SOL".into(),
+            side: PositionSide::Short,
+            orders: vec![own_short_stop(6008)],
+        }]
+    );
+    assert_eq!(
+        (cancelling.state, cancelling.detail.as_str()),
+        (
+            OrderState::Armed,
+            "sending to Phoenix, waiting for the chain to confirm"
+        )
+    );
+    assert_eq!(
+        (done.state, done.detail.as_str()),
+        (
+            OrderState::Done,
+            "the SOL position is closed: nothing left to protect. Its stop at 60.08 is cancelled"
+        )
+    );
+}
+
+#[tokio::test]
+async fn a_trailing_stop_cancels_the_stop_it_placed_when_the_position_flips() {
+    let (sims, _, done, _) = after_its_stop_is_cancelled(trailing_spec(), 5).await;
+    assert!(matches!(sims[..], [Tx::Cancel { .. }]), "{sims:?}");
+    assert_eq!(
+        (done.state, done.detail.as_str()),
+        (
+            OrderState::Error,
+            "the SOL position flipped to 5 lots: this stop was for the other side and stops. \
+             Its stop at 60.08 is cancelled"
+        )
+    );
+}
+
+#[tokio::test]
+async fn auto_protect_cancels_the_stop_its_trailing_stop_placed_when_the_position_closes() {
+    let (sims, _, _, _) = after_its_stop_is_cancelled(
+        OrderSpec::AutoProtect {
+            trail_bps: 80,
+            symbols: None,
+        },
+        0,
+    )
+    .await;
+    assert_eq!(
+        sims,
+        vec![Tx::Cancel {
+            symbol: "SOL".into(),
+            side: PositionSide::Short,
+            orders: vec![own_short_stop(6008)],
+        }]
+    );
+}
+
+#[tokio::test]
+async fn a_trailing_stop_whose_cancel_fails_stops_and_says_its_stop_stays() {
+    let (fake, mut world, mut rx, id, _) = live_short_with_its_own_stop(trailing_spec()).await;
+    fake.info.borrow_mut().positions.insert("SOL".into(), 0);
+    world.on_tick(&sol(1_010, 59.60), 3_000).await;
+    world
+        .on_landed(landing("failed", Some("blockhash expired")))
+        .await;
+    world.on_tick(&sol(1_100, 59.60), 5_000).await;
+    assert_eq!(fake.sims.borrow().len(), 2);
+    let order = last_view(&mut rx, &id);
+    assert_eq!(
+        (order.state, order.detail.as_str()),
+        (
+            OrderState::Error,
+            "stopped: a later send wasn't placed: blockhash expired. What it placed before stays \
+             on Phoenix"
+        )
+    );
+}
+
+#[tokio::test]
+async fn a_trailing_stop_never_cancels_the_traders_stop_it_took_over() {
+    let mut fake = Fake::new(true);
+    fake.live = true;
+    fake.placed = Some(confirmed());
+    fake.info.get_mut().positions = BTreeMap::from([("SOL".to_string(), -16)]);
+    fake.info.get_mut().stops = BTreeMap::from([("SOL".to_string(), vec![(3, 6006)])]);
+    fake.info.get_mut().resting = BTreeMap::from([(
+        "SOL".to_string(),
+        vec![Resting {
+            index: 3,
+            less: None,
+            greater: Some(6006),
+            lots: None,
+        }],
+    )]);
+    let fake = Rc::new(fake);
+    let (mut world, mut rx) = live_world(fake.clone());
+    let id = world.add(live_order(trailing_spec()), 0).await.unwrap();
+    for k in 0..5 {
+        world.on_tick(&sol(1_000 + k, 59.60), 1_000).await;
+    }
+    fake.info.borrow_mut().positions.insert("SOL".into(), 0);
+    world.on_tick(&sol(1_010, 59.60), 3_000).await;
+    assert_eq!(*fake.sims.borrow(), vec![]);
+    let order = last_view(&mut rx, &id);
+    assert_eq!(
+        (order.state, order.detail.as_str()),
+        (
+            OrderState::Done,
+            "the SOL position is closed: nothing left to protect. Its stop at 60.06 stays on \
+             Phoenix: cancel it there, or it acts on the next SOL position"
+        )
+    );
+}
+
+fn long_leg(index: u8, trigger: u64, lots: u64) -> Resting {
+    Resting {
+        index,
+        less: None,
+        greater: Some(trigger),
+        lots: Some(lots),
+    }
+}
+
+#[tokio::test]
+async fn a_take_profit_ladder_cancels_its_legs_when_the_position_closes() {
+    let (fake, mut world, mut rx, id) = live_ladder().await;
+    {
+        let mut info = fake.info.borrow_mut();
+        info.positions.insert("SOL".into(), 0);
+        info.resting.insert(
+            "SOL".into(),
+            vec![
+                long_leg(2, 6200, 241),
+                // The trader's own take-profit at the same price, another size: not the ladder's.
+                long_leg(3, 6400, 50),
+                long_leg(4, 6400, 241),
+            ],
+        );
+    }
+    world.on_tick(&sol(1_010, 59.60), 3_000).await;
+    assert_eq!(
+        fake.sims.borrow()[1..],
+        [Tx::Cancel {
+            symbol: "SOL".into(),
+            side: PositionSide::Long,
+            orders: vec![long_leg(2, 6200, 241), long_leg(4, 6400, 241)],
+        }]
+    );
+    let cancelling = last_view(&mut rx, &id);
+    assert_eq!(cancelling.state, OrderState::Armed, "{}", cancelling.detail);
+    fake.info
+        .borrow_mut()
+        .resting
+        .insert("SOL".into(), vec![long_leg(3, 6400, 50)]);
+    world.on_tick(&sol(1_020, 59.60), 5_000).await;
+    assert_eq!(fake.sims.borrow().len(), 2);
+    let order = last_view(&mut rx, &id);
+    assert_eq!(
+        (order.state, order.detail.as_str()),
+        (
+            OrderState::Done,
+            "the SOL position is closed: the take-profit ladder stops. Its legs are cancelled"
+        )
     );
 }

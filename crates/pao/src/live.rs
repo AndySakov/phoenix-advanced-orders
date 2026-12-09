@@ -275,6 +275,9 @@ fn fixed_limits(config: &LiveConfig, c: &Check) -> Result<(), String> {
             LIVE_SYMBOLS.join(", ")
         ));
     }
+    if c.market_orders.is_empty() && c.conditional_orders.is_empty() && c.close_lots.is_none() {
+        return check_cancel_only(config, c);
+    }
     if c.before == 0 {
         return Err(format!("no {} position to reduce", c.symbol));
     }
@@ -351,6 +354,32 @@ fn fixed_limits(config: &LiveConfig, c: &Check) -> Result<(), String> {
                 config.max_usdc
             ));
         }
+    }
+    Ok(())
+}
+
+/// A transaction that places no market order and no conditional order: what the allowlist
+/// leaves is Phoenix cancels, creating the conditional-orders account and the compute budget,
+/// none of which can fill. So it needs no position on the order's side and no room under the
+/// cap: Ratchet can cancel what it placed after the position closed, flipped or outgrew the
+/// cap. The simulation must agree: the position unchanged and nothing filled.
+fn check_cancel_only(config: &LiveConfig, c: &Check) -> Result<(), String> {
+    let Some(after) = c.after else {
+        return Err("the simulation didn't return the position after".into());
+    };
+    if after != c.before {
+        return Err(format!(
+            "a transaction that only cancels moved the position from {} to {after} lots in \
+             simulation",
+            c.before
+        ));
+    }
+    if c.notional_bound_usdc != 0.0 || c.simulated_fill_usdc != 0.0 {
+        return Err(format!(
+            "a transaction that only cancels could fill {:.2} USDC (filled {:.2} in simulation), \
+             the cap is {:.2}",
+            c.notional_bound_usdc, c.simulated_fill_usdc, config.max_usdc
+        ));
     }
     Ok(())
 }
@@ -1213,7 +1242,8 @@ pub async fn prepare<W: Wire>(
         } => (*side, Some(*base_lots)),
         Tx::PlaceStop { side, .. }
         | Tx::PlaceBracket { side, .. }
-        | Tx::PlaceTakeProfits { side, .. } => (*side, None),
+        | Tx::PlaceTakeProfits { side, .. }
+        | Tx::Cancel { side, .. } => (*side, None),
     };
     let symbol = a.tx.symbol().to_string();
     let blockhash = wire

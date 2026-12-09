@@ -21,6 +21,8 @@ pub(crate) struct Ctx<'a> {
     /// The trader's take-profit-only orders on chain as last read (see
     /// [`TraderInfo::take_profits`]).
     pub take_profits: &'a super::TakeProfits,
+    /// Every active conditional order on chain as last read (see [`TraderInfo::resting`]).
+    pub resting: &'a super::RestingOrders,
     /// The trader's position sequence numbers as last read (see [`TraderInfo::sequences`]).
     pub sequences: &'a BTreeMap<String, u8>,
     /// Phoenix's margin and funding for the trader, for kinds that act on them.
@@ -154,6 +156,8 @@ pub(crate) fn build(
                 on_chain: live.map(|(_, t)| t),
                 covers: live.map(|_| lots.unsigned_abs()),
                 resize_after: 0,
+                cancel_after: 0,
+                cancelled: false,
                 own: None,
                 backstop: None,
                 backstop_for: None,
@@ -306,6 +310,10 @@ struct TrailingOrder {
     covers: Option<u64>,
     /// The first slot the stop may be placed again for a grown position.
     resize_after: u64,
+    /// The first slot its stop's cancel may be sent again, after the position closed.
+    cancel_after: u64,
+    /// A cancel of its stop landed (or, simulated, passed).
+    cancelled: bool,
     /// The trigger of the last stop this order landed on chain, this run or an earlier one.
     own: Option<u64>,
     backstop: Option<Backstop>,
@@ -338,48 +346,77 @@ impl TrailingOrder {
         })
     }
 
-    /// The position under an armed stop is gone (closed) or on the other side (flipped): the
-    /// order stops and says so. The stop on Phoenix stays: Ratchet can't send for a position
-    /// it doesn't hold.
-    fn closed_or_flipped(&mut self, ctx: &Ctx<'_>) -> Option<Vec<Intent>> {
+    /// The stop this order landed, as the last read holds it: at the index it landed at, with
+    /// its trigger and no other leg. `None`: not this order's (the trader's, taken over at
+    /// arming), or gone (fired, or cancelled in Phoenix).
+    fn own_stop(&self, ctx: &Ctx<'_>) -> Option<super::Resting> {
+        let (index, trigger) = self.live?;
+        if self.own != Some(trigger) {
+            return None;
+        }
+        ctx.resting.get(&self.symbol)?.iter().copied().find(|r| {
+            let (stop, other) = match self.side {
+                PositionSide::Long => (r.less, r.greater),
+                PositionSide::Short => (r.greater, r.less),
+            };
+            r.index == index && stop == Some(trigger) && other.is_none()
+        })
+    }
+
+    /// The position under an armed stop is gone (closed) or on the other side (flipped). A
+    /// stop this order landed is cancelled first: the order stays open, sending the cancel at
+    /// most once per ratchet interval, until a read no longer shows the stop. Then it stops
+    /// and says so. A stop it didn't place (the trader's) stays on Phoenix.
+    fn closed_or_flipped(&mut self, ctx: &Ctx<'_>, slot: u64) -> Option<Vec<Intent>> {
         let position = ctx.positions.get(&self.symbol).copied().unwrap_or(0);
         if ctx.open(&self.symbol, self.side) > 0 {
             return None;
         }
-        let stop = match self.on_chain {
-            Some(t) => format!(
-                " Its stop at {} stays on Phoenix",
-                ctx.price(&self.symbol, t)
-            ),
-            None => String::new(),
-        };
-        if position == 0 {
-            self.state = OrderState::Done;
-            self.detail = format!(
-                "the {} position is closed: nothing left to protect.{stop}{}",
-                self.symbol,
-                if stop.is_empty() {
-                    String::new()
-                } else {
-                    format!(
-                        ": cancel it there, or it acts on the next {} position",
-                        self.symbol
-                    )
-                }
-            );
+        let what = if position == 0 {
+            format!(
+                "the {} position is closed: nothing left to protect.",
+                self.symbol
+            )
         } else {
-            self.state = OrderState::Error;
-            self.detail = format!(
+            format!(
                 "the {} position flipped to {position} lots: this stop was for the other side and \
-                 stops.{stop}{}",
-                self.symbol,
-                if stop.is_empty() {
-                    ""
-                } else {
-                    ": cancel it there"
-                }
-            );
+                 stops.",
+                self.symbol
+            )
+        };
+        let at = |t: u64| ctx.price(&self.symbol, t);
+        if let (Some(mine), Some(t)) = (self.own_stop(ctx), self.on_chain) {
+            self.detail = format!("{what} Cancelling its stop at {} on Phoenix", at(t));
+            if slot < self.cancel_after {
+                return Some(Vec::new());
+            }
+            self.cancel_after = slot + self.config.min_interval_slots;
+            return Some(vec![
+                step("cancel_stop", self.detail.clone()),
+                Intent::Tx(Tx::Cancel {
+                    symbol: self.symbol.clone(),
+                    side: self.side,
+                    orders: vec![mine],
+                }),
+            ]);
         }
+        let stop = match (self.on_chain, self.cancelled) {
+            (Some(t), true) => format!(" Its stop at {} is cancelled", at(t)),
+            (Some(t), false) if position == 0 => format!(
+                " Its stop at {} stays on Phoenix: cancel it there, or it acts on the next {} \
+                 position",
+                at(t),
+                self.symbol
+            ),
+            (Some(t), false) => format!(" Its stop at {} stays on Phoenix: cancel it there", at(t)),
+            (None, _) => String::new(),
+        };
+        self.state = if position == 0 {
+            OrderState::Done
+        } else {
+            OrderState::Error
+        };
+        self.detail = format!("{what}{stop}");
         Some(vec![step(
             if position == 0 { "closed" } else { "flipped" },
             self.detail.clone(),
@@ -429,7 +466,7 @@ impl Machine for TrailingOrder {
     fn on_mark(&mut self, ctx: &Ctx<'_>, tick: &MarkTick, mark: u64) -> Vec<Intent> {
         if tick.symbol == self.symbol
             && self.state == OrderState::Armed
-            && let Some(stopped) = self.closed_or_flipped(ctx)
+            && let Some(stopped) = self.closed_or_flipped(ctx, tick.slot)
         {
             return stopped;
         }
@@ -617,6 +654,9 @@ impl Machine for TrailingOrder {
     }
 
     fn on_sim(&mut self, ctx: &Ctx<'_>, tx: &Tx, sim: &SimResult) -> Vec<Intent> {
+        if let (Tx::Cancel { .. }, true) = (tx, sim.ok) {
+            self.cancelled = true;
+        }
         if let (Tx::PlaceStop { trigger, .. }, true) = (tx, sim.ok) {
             self.on_chain = Some(*trigger);
             self.covers = Some(ctx.open(&self.symbol, self.side));
@@ -842,7 +882,7 @@ impl Machine for CrossMachine {
                 }
                 out
             }
-            Tx::PlaceBracket { .. } => Vec::new(),
+            Tx::PlaceBracket { .. } | Tx::Cancel { .. } => Vec::new(),
             Tx::PlaceStop { .. } => {
                 if sim.ok {
                     match self.cross.stop_placed(&self.id, self.read_slot, true) {
