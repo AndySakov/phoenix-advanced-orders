@@ -17,7 +17,8 @@ if [ -n "$LITESTREAM_REPLICA_URL" ] && [ -n "$LITESTREAM_ACCESS_KEY_ID" ] && [ -
     # pao treats sends the restored database didn't record as unknown: no live send for 3 minutes.
     if [ -s "$DB" ]; then touch "$DB.restored"; fi
   fi
-  exec litestream replicate -config /etc/litestream.yml -exec "$APP"
+  # pao never sees the bucket credentials: only litestream needs them.
+  exec litestream replicate -config /etc/litestream.yml -exec "env -u LITESTREAM_REPLICA_URL -u LITESTREAM_ACCESS_KEY_ID -u LITESTREAM_SECRET_ACCESS_KEY $APP"
 fi
 echo "LITESTREAM_REPLICA_URL, LITESTREAM_ACCESS_KEY_ID or LITESTREAM_SECRET_ACCESS_KEY not set: ratchet.db is not replicated"
 exec $APP
