@@ -1183,10 +1183,12 @@ async fn the_session_is_an_http_only_cookie_the_page_never_sees() {
         .split(';')
         .next()
         .unwrap();
-    assert_eq!(token.len(), 64);
+    assert!(token.contains('.'), "{token}");
     assert_eq!(
         set,
-        format!("ratchet_session={token}; Path=/; Max-Age=1800; HttpOnly; Secure; SameSite=Strict")
+        format!(
+            "ratchet_session={token}; Path=/; Max-Age=604800; HttpOnly; Secure; SameSite=Strict"
+        )
     );
     let (status, _) = call_with(
         &app,
@@ -2107,4 +2109,218 @@ fn the_trading_wallet_is_low_under_a_hundredth_of_a_sol() {
     assert_eq!((v.low, v.can_send), (false, true));
     let v = super::fee_wallet_view(w, 509_999);
     assert_eq!((v.low, v.can_send), (true, false));
+}
+
+fn app_on(auth: Arc<auth::Auth>) -> Router {
+    router(
+        AppState::new(
+            APP_KEY.parse().unwrap(),
+            Access::new([127, 0, 0, 1].into(), 8400, &[PUBLIC.into()]),
+            crate::runtime::testing::spawn_runtime().0,
+        )
+        .with_auth(auth),
+        std::path::Path::new("/nonexistent"),
+    )
+}
+
+fn state_dir(name: &str) -> std::path::PathBuf {
+    let d = std::env::temp_dir().join(format!("pao-sessions-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    d
+}
+
+/// The server as it starts in production: its sessions' key and sign-outs kept in `dir`.
+fn restarted(dir: &std::path::Path, clock: Arc<std::sync::atomic::AtomicU64>) -> Router {
+    let auth = auth_with(
+        clock,
+        Arc::new(Mutex::new(owner().pubkey())),
+        Arc::default(),
+    );
+    let auth = Arc::try_unwrap(auth).ok().unwrap().keep_in(dir).unwrap();
+    app_on(Arc::new(auth))
+}
+
+/// A restart signs nobody out: the key is kept, 0600, and the new server accepts the cookie.
+#[tokio::test]
+async fn a_session_survives_a_restart() {
+    let dir = state_dir("restart");
+    let clock = Arc::new(std::sync::atomic::AtomicU64::new(1_800_000_000_000));
+    let token = signed_in(&restarted(&dir, clock.clone())).await;
+    let after = restarted(&dir, clock.clone());
+    let (status, body) = arm_as(&after, &with_cookie(&token)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(dir.join("session.key"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    // A server with a key of its own doesn't.
+    let (status, _) = arm_as(&restarted(&state_dir("other"), clock), &with_cookie(&token)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+/// Signing out holds across a restart, for every token the session was slid to.
+#[tokio::test]
+async fn a_sign_out_survives_a_restart() {
+    let dir = state_dir("signout");
+    let clock = Arc::new(std::sync::atomic::AtomicU64::new(1_800_000_000_000));
+    let app = restarted(&dir, clock.clone());
+    let token = signed_in(&app).await;
+    let (status, _) = call_with(
+        &app,
+        "DELETE",
+        "/api/auth/session",
+        None,
+        &[("cookie", &with_cookie(&token))],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, body) = arm_as(&restarted(&dir, clock), &with_cookie(&token)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body["error"], "you signed out: sign in again");
+}
+
+/// Seven days, sliding: a session in use is signed again with a fresh expiry; one left
+/// alone for seven days ends.
+#[tokio::test]
+async fn a_session_slides_for_seven_days_of_use() {
+    let dir = state_dir("slide");
+    let clock = Arc::new(std::sync::atomic::AtomicU64::new(1_800_000_000_000));
+    let app = restarted(&dir, clock.clone());
+    let mut token = signed_in(&app).await;
+    let day = 24 * 60 * 60_000;
+    // Six days at a time, three times: eighteen days signed in.
+    for _ in 0..3 {
+        clock.fetch_add(6 * day, std::sync::atomic::Ordering::SeqCst);
+        let (status, headers, body) = call_full(
+            &app,
+            "GET",
+            "/api/auth/session",
+            None,
+            &[("cookie", &with_cookie(&token))],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let set = headers["set-cookie"].to_str().unwrap();
+        assert!(
+            set.ends_with("; Path=/; Max-Age=604800; HttpOnly; Secure; SameSite=Strict"),
+            "{set}"
+        );
+        token = set
+            .strip_prefix("ratchet_session=")
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+    }
+    let (status, _) = arm_as(&app, &with_cookie(&token)).await;
+    assert_eq!(status, StatusCode::OK);
+    clock.fetch_add(7 * day, std::sync::atomic::Ordering::SeqCst);
+    let (status, body) = arm_as(&app, &with_cookie(&token)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body["error"], "your sign-in expired: sign in again");
+}
+
+/// However much it slides, a session ends thirty days after its sign-in.
+#[tokio::test]
+async fn a_session_ends_thirty_days_after_sign_in() {
+    let dir = state_dir("cap");
+    let clock = Arc::new(std::sync::atomic::AtomicU64::new(1_800_000_000_000));
+    let app = restarted(&dir, clock.clone());
+    let mut token = signed_in(&app).await;
+    let day = 24 * 60 * 60_000;
+    for _ in 0..4 {
+        clock.fetch_add(6 * day, std::sync::atomic::Ordering::SeqCst);
+        let (_, headers, _) = call_full(
+            &app,
+            "GET",
+            "/api/auth/session",
+            None,
+            &[("cookie", &with_cookie(&token))],
+        )
+        .await;
+        token = headers["set-cookie"]
+            .to_str()
+            .unwrap()
+            .strip_prefix("ratchet_session=")
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+    }
+    let (status, _) = arm_as(&app, &with_cookie(&token)).await;
+    assert_eq!(status, StatusCode::OK);
+    clock.fetch_add(6 * day, std::sync::atomic::Ordering::SeqCst);
+    let (status, _) = arm_as(&app, &with_cookie(&token)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+/// A restart voids sign-ins in progress: a signed challenge from before can't be used after.
+#[tokio::test]
+async fn a_restart_voids_a_challenge_from_before() {
+    let dir = state_dir("challenge");
+    let clock = Arc::new(std::sync::atomic::AtomicU64::new(1_800_000_000_000));
+    let (_, c) = challenge(
+        &restarted(&dir, clock.clone()),
+        &owner().pubkey().to_string(),
+    )
+    .await;
+    let (status, body, _) = sign_in(&restarted(&dir, clock), &owner(), &c).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+}
+
+/// A sign-out list that can't be read stops the server from starting.
+#[test]
+fn an_unreadable_sign_out_list_fails_closed() {
+    let dir = state_dir("unreadable");
+    std::fs::create_dir_all(dir.join("signed-out")).unwrap();
+    let auth = Arc::try_unwrap(auth_with(
+        Arc::new(0u64.into()),
+        Arc::new(Mutex::new(owner().pubkey())),
+        Arc::default(),
+    ))
+    .ok()
+    .unwrap();
+    assert!(auth.keep_in(&dir).is_err());
+}
+
+/// The owner's page settings live on the server, owner-only, and outlive a restart.
+#[tokio::test]
+async fn page_settings_are_the_owners_and_kept_on_the_server() {
+    let dir = state_dir("prefs");
+    let app_in = |dir: &std::path::Path| {
+        router(
+            AppState::new(
+                APP_KEY.parse().unwrap(),
+                Access::new([127, 0, 0, 1].into(), 8400, &[PUBLIC.into()]),
+                crate::runtime::testing::spawn_runtime().0,
+            )
+            .with_auth(test_auth())
+            .with_prefs_dir(dir.to_path_buf()),
+            std::path::Path::new("/nonexistent"),
+        )
+    };
+    let app = app_in(&dir);
+    let uri = format!("/api/trader/{TRADER}/prefs");
+    let (status, body) = call(&app, "GET", &uri, None).await;
+    assert_eq!((status, body), (StatusCode::OK, json!({})));
+    let prefs = json!({ "dismissed": ["ord-1"], "price_alerts": [{ "symbol": "SOL", "op": "above", "price": 61.0 }], "notify": "1", "alert_token": "t0k" });
+    let (status, _) = call(&app, "PUT", &uri, Some(prefs.clone())).await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, body) = call(&app_in(&dir), "GET", &uri, None).await;
+    assert_eq!(body, prefs);
+    let (status, _) = call_with(&app, "GET", &uri, None, &[NO_SESSION]).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _) = call_with(&app, "PUT", &uri, Some(json!({})), &[NO_SESSION]).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _) = call(&app, "PUT", &uri, Some(json!({ "x": "y".repeat(13_000) }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = call(&app, "PUT", &uri, Some(json!([1]))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
 }

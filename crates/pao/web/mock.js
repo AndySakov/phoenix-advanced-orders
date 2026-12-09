@@ -33,6 +33,7 @@ export function createMock() {
   // refuse=1: a live order's first send is refused, so arming fails; refuse=later: its later sends are.
   const refuse = params.get("refuse") === "1";
   const refuseLater = params.get("refuse") === "later";
+  const signedOut = params.get("signedout") === "1";
   let seq = 0;
   let fees = 0, fills = 0;
 
@@ -192,7 +193,13 @@ export function createMock() {
       const r = alertRegs.get(topicKey(b));
       return { alert: a, webhook: r ? r.webhook.last : null, telegram: null };
     }],
-    ["GET", /^\/api\/orders/, (_, __, q) => [...orders.values()].filter((o) => !q.get("trader") || o.view.trader === q.get("trader")).map(orderView)],
+    // `?signedout=1`: the owner's sign-in ended, so the server lists no orders (as for anyone).
+    ["GET", /^\/api\/orders/, (_, __, q) => signedOut ? [] : [...orders.values()].filter((o) => !q.get("trader") || o.view.trader === q.get("trader")).map(orderView)],
+    ["GET", /^\/api\/auth\/session$/, () => {
+      if (signedOut) throw new Error("sign in with this trader's owner wallet to arm, cancel or change its orders and alerts");
+      return { owner: liveT.owner, expires_ms: Date.now() + 7 * 864e5 };
+    }],
+    ["DELETE", /^\/api\/auth\/session$/, () => ({ signed_out: true })],
     ["DELETE", /^\/api\/orders\/([^/]+)$/, ([id]) => {
       const o = orders.get(id);
       if (!o) throw new Error("no such order");

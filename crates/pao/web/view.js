@@ -25,3 +25,30 @@ export function ratchetLine(seen, armed, lastStop, firstSlot) {
     .filter((p) => p != null)
     .map((price) => ({ slot: firstSlot, price }));
 }
+
+// What closing a position is called for each order type.
+const CLOSED = {
+  trailing: "Stop hit", bracket: "Stop hit", auto_protect: "Stop hit", breakeven: "Stop hit",
+  time_exit: "Time exit", drawdown_guard: "Loss cap hit", scale_out: "Took profit",
+  cross: "Cross triggered", liquidation_buffer: "Liquidation buffer hit", funding_guard: "Funding guard hit",
+};
+
+// A transaction row for an order's sim event, in plain words, or null for one not to show:
+// a simulation of an order that wasn't armed with Simulate (the check before a live send).
+// `o`: the order (kind, label, simulate); `prevStop`: its stop before this event; `held`: the
+// position's size as text; `filled`: the fill's size as text; `price`: formats a price.
+export function simRow(e, { o, demo, prevStop, held, filled, price }) {
+  if (e.simulated && !demo && !o?.simulate) return null;
+  const name = `${o?.label || "Order"}${e.simulated && !demo ? " (simulated)" : ""}`;
+  if (e.fill) {
+    const what = CLOSED[o?.kind] ? `${CLOSED[o.kind]}${e.simulated && !demo ? " (simulated)" : ""}` : name;
+    return { kind: "fills", text: `${what}, closed ${filled} at ${price(e.fill.avg_price)}`, size: filled, price: e.fill.avg_price, fee: e.fill.phoenix_fee_usdc, bfee: e.fill.builder_fee_usdc };
+  }
+  if (e.ok && e.stop_after != null) {
+    const verb = prevStop == null ? "placed at" : e.stop_after === prevStop ? "kept at" : "moved to";
+    return { kind: "orders", text: `${name} ${verb} ${price(e.stop_after)}`, size: held, price: e.stop_after, fee: 0, bfee: 0 };
+  }
+  if (e.ok) return { kind: "orders", text: `${name}: transaction succeeded` };
+  return { kind: "orders", bad: true, text: `${name}: transaction failed, ${e.error || "unknown"}` };
+}
+
