@@ -486,3 +486,27 @@ async fn a_sign_privy_could_not_take_is_transient() {
         Ok(Signed::Refused { status: 400, .. })
     ));
 }
+
+/// Privy not answering in time, or answering a sign with a cut-off body, is the network's
+/// failure: nothing was signed, so the send may go again.
+#[tokio::test]
+async fn a_sign_privy_did_not_answer_in_time_or_whole_is_transient() {
+    let config = |url: String| Config::new("app".into(), "secret".into(), url);
+    let silent = Client::with_timeout(
+        config(crate::rpc::tests::silent().await),
+        std::time::Duration::from_millis(200),
+    );
+    let e = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        silent.sign_transaction("w", &[0]),
+    )
+    .await
+    .expect("the sign should time out by itself")
+    .unwrap_err();
+    assert!(crate::rpc::transient(&e), "{e:#}");
+    let cut = Client::new(config(
+        crate::rpc::tests::cut_off(r#"{"data":{"signed_transaction":"AAAA"}}"#).await,
+    ));
+    let e = cut.sign_transaction("w", &[0]).await.unwrap_err();
+    assert!(crate::rpc::transient(&e), "{e:#}");
+}

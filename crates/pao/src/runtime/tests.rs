@@ -1786,6 +1786,14 @@ async fn partial_closes_that_make_progress_dont_use_up_the_guards_tries() {
 }
 
 fn live_world(fake: Rc<Fake>) -> (World<Fake>, broadcast::Receiver<Published>) {
+    stored_world(fake, None)
+}
+
+/// [`live_world`], keeping its orders in `store`.
+fn stored_world(
+    fake: Rc<Fake>,
+    store: Option<std::sync::Arc<crate::persist::Store>>,
+) -> (World<Fake>, broadcast::Receiver<Published>) {
     let (tx, rx) = broadcast::channel(1 << 16);
     let world = World::new(
         fake,
@@ -1794,7 +1802,7 @@ fn live_world(fake: Rc<Fake>) -> (World<Fake>, broadcast::Receiver<Published>) {
             tx,
             session: None,
             views: None,
-            store: None,
+            store,
         },
         "o",
     );
@@ -3308,6 +3316,7 @@ async fn a_resumed_order_waits_while_another_app_has_a_stop_on_its_position() {
         orders: BTreeMap::from([("ord-1".to_string(), view)]),
         memory: BTreeMap::new(),
         pending: BTreeMap::new(),
+        held: BTreeMap::new(),
     });
     assert!(world.resume_ready().await, "still waiting");
     let order = last_view(&mut rx, "ord-1");
@@ -3931,11 +3940,23 @@ async fn live_ladder() -> (
     broadcast::Receiver<Published>,
     String,
 ) {
+    live_ladder_in(None).await
+}
+
+/// [`live_ladder`], keeping its orders in `store`.
+async fn live_ladder_in(
+    store: Option<std::sync::Arc<crate::persist::Store>>,
+) -> (
+    Rc<Fake>,
+    World<Fake>,
+    broadcast::Receiver<Published>,
+    String,
+) {
     let mut fake = Fake::new(true);
     fake.live = true;
     fake.placed = Some(confirmed());
     let fake = Rc::new(fake);
-    let (mut world, rx) = live_world(fake.clone());
+    let (mut world, rx) = stored_world(fake.clone(), store);
     let id = world
         .add(
             NewOrder {
@@ -4056,6 +4077,260 @@ async fn a_take_profit_ladder_on_a_flipped_position_stops_with_an_error() {
             OrderState::Error,
             "the SOL position flipped to -30 lots: the take-profit ladder was for the other \
              side and stops. Its legs stay on Phoenix: cancel them there"
+        )
+    );
+}
+
+/// A scale-out whose legs were scaled down to a shrunk position keeps the smaller chunks
+/// across a restart: a level that fires after it closes its share of what is left, not of
+/// the position it was armed on.
+#[tokio::test]
+async fn a_scale_out_keeps_its_scaled_down_chunks_across_a_restart() {
+    let store = std::sync::Arc::new(
+        crate::persist::Store::open(crate::persist::test_dir("scaled")).unwrap(),
+    );
+    let (fake, mut world, _rx, _) = live_ladder_in(Some(store.clone())).await;
+    {
+        let mut info = fake.info.borrow_mut();
+        info.positions.insert("SOL".into(), 200);
+        info.take_profits.insert(
+            "SOL".into(),
+            vec![(2, 6200, Some(241)), (4, 6400, Some(241))],
+        );
+    }
+    world.on_tick(&sol(1_020, 59.60), 5_000).await;
+    fake.info.borrow_mut().take_profits.insert(
+        "SOL".into(),
+        vec![(5, 6200, Some(100)), (6, 6400, Some(100))],
+    );
+    world.on_tick(&sol(1_030, 59.60), 7_000).await;
+    assert_eq!(fake.sims.borrow().len(), 2);
+    drop(world);
+
+    let (mut world, mut rx) = stored_world(fake.clone(), Some(store.clone()));
+    world.restore(store.runtime());
+    assert!(!world.resume_ready().await);
+    fake.sims.borrow_mut().clear();
+    // Level 1 crosses; the keeper fills nothing here, so the backstop closes the level's lots.
+    world.on_tick(&sol(1_040, 62.10), 9_000).await;
+    let due = 1_040 + crate::trailing::DEFAULT_BACKSTOP_SLOTS;
+    world.on_tick(&sol(due, 62.10), 11_000).await;
+    let closes: Vec<u64> = fake
+        .sims
+        .borrow()
+        .iter()
+        .filter_map(|tx| match tx {
+            Tx::Close { base_lots, .. } => Some(*base_lots),
+            _ => None,
+        })
+        .collect();
+    // The fake's position doesn't move, so the order closes again; the first is the point.
+    assert_eq!(closes.first(), Some(&100), "{:?}", drain(&mut rx));
+}
+
+/// A fired order whose close the network kept from going out sends it after a restart, once
+/// its backoff has passed, at the mark then, and isn't armed again.
+#[tokio::test]
+async fn a_close_held_at_a_restart_is_sent_after_it() {
+    let store =
+        std::sync::Arc::new(crate::persist::Store::open(crate::persist::test_dir("held")).unwrap());
+    let mut fake = Fake::new(true);
+    fake.live = true;
+    fake.chain_after = Some(0);
+    fake.unreached = std::cell::RefCell::new(vec![DOWN.into()]);
+    let fake = Rc::new(fake);
+    let (mut world, mut rx) = stored_world(fake.clone(), Some(store.clone()));
+    let id = world
+        .add(
+            live_order(OrderSpec::TimeExit {
+                at_unix_ms: 10_000,
+                close_pct: 100.0,
+            }),
+            0,
+        )
+        .await
+        .unwrap();
+    for slot in 1_000..1_006 {
+        world.on_tick(&sol(slot, 60.00), slot).await;
+    }
+    // Fires and its close fails on the network: due again at 1,010 + 50.
+    world.on_tick(&sol(1_010, 60.00), 10_000).await;
+    let order = last_view(&mut rx, &id);
+    assert_eq!(
+        (order.state, order.detail.as_str()),
+        (
+            OrderState::Fired,
+            "not sent, the network failed: couldn't read a blockhash: 503 from the RPC. Trying again"
+        )
+    );
+    assert_eq!(fake.sims.borrow().len(), 1);
+    drop(world);
+
+    let mut fresh = Fake::new(true);
+    fresh.live = true;
+    fresh.chain_after = Some(0);
+    let fresh = Rc::new(fresh);
+    let (mut world, mut rx) = stored_world(fresh.clone(), Some(store.clone()));
+    world.restore(store.runtime());
+    assert!(!world.resume_ready().await);
+    let order = last_view(&mut rx, &id);
+    assert_eq!(
+        (order.state, order.detail.as_str()),
+        (
+            OrderState::Fired,
+            "resumed after a restart only to send the close the network held: 482 lots of the SOL position"
+        )
+    );
+    // Past its backoff, but no SOL mark since the restart: it waits rather than go at none.
+    let btc = MarkTick {
+        symbol: "BTC".into(),
+        ..sol(1_070, 46_000.0)
+    };
+    world.on_tick(&btc, 20_000).await;
+    assert!(fresh.sims.borrow().is_empty(), "not before a SOL mark");
+    world.on_tick(&sol(1_059, 60.40), 20_001).await;
+    assert!(fresh.sims.borrow().is_empty(), "not before its backoff");
+    world.on_tick(&sol(1_060, 60.50), 20_002).await;
+    let closes: Vec<_> = fresh
+        .sims
+        .borrow()
+        .iter()
+        .map(|tx| match tx {
+            Tx::Close {
+                base_lots, mark, ..
+            } => (*base_lots, *mark),
+            tx => panic!("{tx:?}"),
+        })
+        .collect();
+    assert_eq!(closes, vec![(482, 6050)]);
+    let order = last_view(&mut rx, &id);
+    assert_eq!(
+        (order.state, order.detail.as_str()),
+        (
+            OrderState::Done,
+            "done after a restart: the SOL position is closed"
+        )
+    );
+    // Finished, it holds nothing for the next run.
+    assert!(store.runtime().held.is_empty());
+}
+
+/// A live time exit closing `close_pct`, fired at 10,000 ms (slot 1,010) with its close held
+/// by a network failure, kept in a new store. Returns the store and the order id.
+async fn fired_with_a_held_close(
+    close_pct: f64,
+) -> (std::sync::Arc<crate::persist::Store>, String) {
+    let store =
+        std::sync::Arc::new(crate::persist::Store::open(crate::persist::test_dir("held")).unwrap());
+    let mut fake = Fake::new(true);
+    fake.live = true;
+    fake.chain_after = Some(0);
+    fake.unreached = std::cell::RefCell::new(vec![DOWN.into()]);
+    let fake = Rc::new(fake);
+    let (mut world, _rx) = stored_world(fake.clone(), Some(store.clone()));
+    let id = world
+        .add(
+            live_order(OrderSpec::TimeExit {
+                at_unix_ms: 10_000,
+                close_pct,
+            }),
+            0,
+        )
+        .await
+        .unwrap();
+    for slot in 1_000..1_006 {
+        world.on_tick(&sol(slot, 60.00), slot).await;
+    }
+    world.on_tick(&sol(1_010, 60.00), 10_000).await;
+    (store, id)
+}
+
+/// A whole-position close held at a restart closes what is left if the keeper or the trader
+/// shrank the position meanwhile. A partial one isn't sent from an older read: the order
+/// stops and says why.
+#[tokio::test]
+async fn a_close_held_at_a_restart_is_sized_from_the_position_after_it() {
+    for (pct, closes, state, detail) in [
+        (
+            100.0,
+            vec![200],
+            OrderState::Done,
+            "done after a restart: the SOL position is closed",
+        ),
+        (
+            50.0,
+            vec![],
+            OrderState::Error,
+            "not sent after the restart: the SOL position changed while the close was held. \
+             Check it and arm the order again",
+        ),
+    ] {
+        let (store, id) = fired_with_a_held_close(pct).await;
+        let mut fresh = Fake::new(true);
+        fresh.live = true;
+        fresh.chain_after = Some(0);
+        fresh.info.borrow_mut().positions.insert("SOL".into(), 200);
+        let fresh = Rc::new(fresh);
+        let (mut world, mut rx) = stored_world(fresh.clone(), Some(store.clone()));
+        world.restore(store.runtime());
+        assert!(!world.resume_ready().await);
+        world.on_tick(&sol(1_060, 60.50), 20_000).await;
+        let sent: Vec<u64> = fresh
+            .sims
+            .borrow()
+            .iter()
+            .filter_map(|tx| match tx {
+                Tx::Close { base_lots, .. } => Some(*base_lots),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sent, closes, "{pct}%");
+        let order = last_view(&mut rx, &id);
+        assert_eq!((order.state, order.detail.as_str()), (state, detail));
+    }
+}
+
+/// The 30-minute limit on network failures counts from the first failure, across a restart:
+/// an order built again after it doesn't start a new run of failures.
+#[tokio::test]
+async fn thirty_minutes_of_network_failures_count_across_a_restart() {
+    let store = std::sync::Arc::new(
+        crate::persist::Store::open(crate::persist::test_dir("limit")).unwrap(),
+    );
+    let mut fake = Fake::new(true);
+    fake.live = true;
+    fake.chain_after = Some(0);
+    fake.unreached = std::cell::RefCell::new(vec![DOWN.into()]);
+    let fake = Rc::new(fake);
+    let (mut world, _rx) = stored_world(fake.clone(), Some(store.clone()));
+    let id = world
+        .add(
+            live_order(OrderSpec::TimeExit {
+                at_unix_ms: 1_000,
+                close_pct: 100.0,
+            }),
+            0,
+        )
+        .await
+        .unwrap();
+    // Fires at once and its close fails: still placing, so it is built again after a restart.
+    world.on_tick(&sol(1_000, 60.00), 1_000).await;
+    drop(world);
+
+    let mut fresh = Fake::new(true);
+    fresh.live = true;
+    fresh.unreached = std::cell::RefCell::new(vec![DOWN.into()]);
+    let fresh = Rc::new(fresh);
+    let (mut world, mut rx) = stored_world(fresh.clone(), Some(store.clone()));
+    world.restore(store.runtime());
+    assert!(!world.resume_ready().await);
+    world.on_tick(&sol(1_100, 60.00), 1_000 + 30 * 60_000).await;
+    let order = last_view(&mut rx, &id);
+    assert_eq!(
+        (order.state, order.detail.as_str()),
+        (
+            OrderState::Error,
+            "stopped after 30 minutes of network failures; the stop on Phoenix is still at 58.93"
         )
     );
 }

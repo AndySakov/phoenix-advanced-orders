@@ -499,7 +499,7 @@ pub struct Rpc {
 impl Rpc {
     pub fn new(url: impl Into<String>) -> Self {
         Self {
-            http: reqwest::Client::new(),
+            http: crate::rpc::http(crate::rpc::REQUEST_TIMEOUT),
             url: url.into(),
         }
     }
@@ -508,24 +508,16 @@ impl Rpc {
         Self::new(std::env::var("RPC").unwrap_or_else(|_| crate::rpc::PUBLIC_RPC.into()))
     }
 
+    /// One attempt. A failure that is the network's (unreachable, 429, 5xx, timeout, a node
+    /// that is behind, a cut-off answer) is [`crate::rpc::Unreachable`]: before the send, it
+    /// means nothing went out and the send may go again later.
     async fn call(&self, method: &str, params: Value) -> anyhow::Result<Value> {
         anyhow::ensure!(method != "sendTransaction", "sends go through send_raw");
         let body = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
-        let v: Value = self
-            .http
-            .post(&self.url)
-            .timeout(Duration::from_secs(10))
-            .json(&body)
-            .send()
-            .await
-            .map_err(reqwest::Error::without_url)?
-            .json()
-            .await
-            .map_err(reqwest::Error::without_url)?;
-        if let Some(e) = v.get("error") {
-            anyhow::bail!("rpc {method} error: {e}");
+        match crate::rpc::post(&self.http, &self.url, method, &body).await {
+            Ok(v) => Ok(v),
+            Err(crate::rpc::Failed::Again(e) | crate::rpc::Failed::Stop(e)) => Err(e),
         }
-        Ok(v["result"].clone())
     }
 }
 

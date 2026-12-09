@@ -40,7 +40,8 @@ const SESSION_KEY: &str = "session.key";
 
 /// Versioned schema changes, applied in order, each in its own transaction and recorded in
 /// `migrations`.
-const MIGRATIONS: &[&str] = &[r#"
+const MIGRATIONS: &[&str] = &[
+    r#"
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE orders (
     order_id TEXT PRIMARY KEY,
@@ -91,7 +92,9 @@ CREATE TABLE session_key (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     key BLOB NOT NULL CHECK (length(key) = 32)
 );
-"#];
+"#,
+    "ALTER TABLE orders ADD COLUMN held TEXT;",
+];
 
 /// A live send that was signed and handed to the RPC and has no final status yet: it may
 /// still land, so nothing else is sent for its trader until it settles.
@@ -99,6 +102,32 @@ CREATE TABLE session_key (
 pub struct PendingSend {
     pub signature: String,
     pub last_valid_block_height: u64,
+}
+
+/// An order's sends the network kept from going out, in a row: kept so that after a restart
+/// the order's backoff and its 30-minute limit go on, and a fired order sends its held close.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldSends {
+    /// When the first of them failed (tick milliseconds).
+    pub since_ms: u64,
+    pub failures: u32,
+    /// The slot from which the held sends go again.
+    pub due_slot: u64,
+    pub why: String,
+    pub closes: Vec<HeldClose>,
+}
+
+/// A reduce-only close held to send again.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldClose {
+    pub symbol: String,
+    pub long: bool,
+    pub base_lots: u64,
+    pub client_order_id: u128,
+    /// The mark it was limited off, in ticks: it goes again at the mark then.
+    pub mark: u64,
+    /// The lots open on its side when it was held.
+    pub open_then: u64,
 }
 
 /// An order as the runtime keeps it: its view (kind, params, state) and its machine's runtime
@@ -118,6 +147,8 @@ pub struct RuntimeState {
     pub memory: BTreeMap<String, serde_json::Value>,
     /// Sends that may still land, by trader.
     pub pending: BTreeMap<String, PendingSend>,
+    /// Each order's sends the network kept from going out, by id.
+    pub held: BTreeMap<String, HeldSends>,
 }
 
 /// One trader's alert registration.
@@ -271,13 +302,14 @@ impl Store {
         };
         let db = self.db();
         let rows = db
-            .prepare("SELECT order_id, view, memory FROM orders ORDER BY order_id")
+            .prepare("SELECT order_id, view, memory, held FROM orders ORDER BY order_id")
             .and_then(|mut s| {
                 s.query_map([], |r| {
                     Ok((
                         r.get::<_, String>(0)?,
                         r.get::<_, String>(1)?,
                         r.get::<_, Option<String>>(2)?,
+                        r.get::<_, Option<String>>(3)?,
                     ))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()
@@ -285,12 +317,21 @@ impl Store {
         drop(db);
         match rows {
             Ok(rows) => {
-                for (id, view, memory) in rows {
+                for (id, view, memory, held) in rows {
                     match serde_json::from_str::<OrderView>(&view) {
                         Ok(v) => {
                             out.orders.insert(id.clone(), v);
                         }
                         Err(e) => self.report(format!("order {id} doesn't parse ({e}); skipped")),
+                    }
+                    match held.map(|h| serde_json::from_str(&h)) {
+                        Some(Ok(h)) => {
+                            out.held.insert(id.clone(), h);
+                        }
+                        Some(Err(e)) => self.report(format!(
+                            "order {id}'s held sends don't parse ({e}); a close it held isn't sent"
+                        )),
+                        None => {}
                     }
                     if let Some(m) = memory.and_then(|m| serde_json::from_str(&m).ok()) {
                         out.memory.insert(id, m);
@@ -342,6 +383,21 @@ impl Store {
             db.execute(
                 "UPDATE orders SET memory = ?2, updated_ms = ?3 WHERE order_id = ?1",
                 params![order_id, memory.to_string(), now_ms() as i64],
+            )
+            .map(|_| ())
+        });
+    }
+
+    /// Saves an order's sends the network kept from going out; `None` clears them.
+    pub fn put_held(&self, order_id: &str, held: Option<&HeldSends>) {
+        self.write("an order's held sends", |db| {
+            let held = held
+                .map(serde_json::to_string)
+                .transpose()
+                .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))?;
+            db.execute(
+                "UPDATE orders SET held = ?2, updated_ms = ?3 WHERE order_id = ?1",
+                params![order_id, held, now_ms() as i64],
             )
             .map(|_| ())
         });

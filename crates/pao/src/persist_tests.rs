@@ -86,7 +86,50 @@ fn the_database_is_wal_with_full_sync_foreign_keys_and_versioned_migrations() {
     assert_eq!(q("PRAGMA foreign_keys"), "Integer(1)");
     assert_eq!(
         q("SELECT group_concat(version) FROM migrations"),
-        r#"Text("1")"#
+        r#"Text("1,2")"#
+    );
+}
+
+/// An order's held sends come back as saved, a 128-bit client order id included, and are
+/// gone once cleared.
+#[test]
+fn held_sends_are_kept_until_cleared() {
+    let dir = test_dir("held");
+    let s = Store::open(&dir).unwrap();
+    let o = order("ord-1");
+    s.put_order(&o);
+    let held = HeldSends {
+        since_ms: 10_000,
+        failures: 2,
+        due_slot: 1_110,
+        why: "503 from the RPC".into(),
+        closes: vec![HeldClose {
+            symbol: "SOL".into(),
+            long: true,
+            base_lots: 482,
+            client_order_id: u128::MAX - 7,
+            mark: 6_000,
+            open_then: 482,
+        }],
+    };
+    s.put_held("ord-1", Some(&held));
+    s.put_order(&o);
+    drop(s);
+    let s = Store::open(&dir).unwrap();
+    assert_eq!(s.runtime().held, BTreeMap::from([("ord-1".into(), held)]));
+    s.put_held("ord-1", None);
+    assert!(s.runtime().held.is_empty());
+    assert_eq!(s.problems(), Vec::<String>::new());
+    s.db()
+        .execute("UPDATE orders SET held = '{}' WHERE order_id = 'ord-1'", [])
+        .unwrap();
+    assert!(s.runtime().held.is_empty());
+    assert_eq!(
+        s.problems(),
+        [
+            "order ord-1's held sends don't parse (missing field `since_ms` at line 1 column 2); \
+          a close it held isn't sent"
+        ]
     );
 }
 

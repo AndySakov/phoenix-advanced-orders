@@ -915,6 +915,32 @@ mod http {
         ));
     }
 
+    /// A read before the send that the node couldn't serve (behind, overloaded, 5xx) is the
+    /// network's failure, so the send may go again later; a bad call is not.
+    #[tokio::test]
+    async fn a_read_the_node_could_not_serve_is_the_networks_fault() {
+        let (url, _) = serve(vec![(
+            "getLatestBlockhash",
+            json!({"error": {"code": -32005, "message": "Node is behind by 120 slots"}}),
+        )])
+        .await;
+        let e = Rpc::new(url).latest_blockhash().await.unwrap_err();
+        assert!(crate::rpc::transient(&e), "{e:#}");
+        let (url, _) = serve(vec![(
+            "getLatestBlockhash",
+            json!({"error": {"code": -32602, "message": "Invalid params"}}),
+        )])
+        .await;
+        let e = Rpc::new(url).latest_blockhash().await.unwrap_err();
+        assert!(!crate::rpc::transient(&e), "{e:#}");
+        let cut = crate::rpc::tests::cut_off(
+            r#"{"jsonrpc":"2.0","id":1,"result":{"value":{"blockhash":"x"}}}"#,
+        )
+        .await;
+        let e = Rpc::new(cut).latest_blockhash().await.unwrap_err();
+        assert!(crate::rpc::transient(&e), "{e:#}");
+    }
+
     /// Only the preflight's refusals prove the RPC didn't forward: any other error may come
     /// after forwarding, so landing settles it by signature status instead of sending again.
     #[tokio::test]

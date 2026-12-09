@@ -336,8 +336,12 @@ pub struct Client {
 
 impl Client {
     pub fn new(config: Config) -> Self {
+        Self::with_timeout(config, crate::rpc::REQUEST_TIMEOUT)
+    }
+
+    pub fn with_timeout(config: Config, timeout: std::time::Duration) -> Self {
         Self {
-            http: reqwest::Client::new(),
+            http: crate::rpc::http(timeout),
             config,
         }
     }
@@ -354,10 +358,14 @@ impl Client {
     }
 
     async fn send(rb: reqwest::RequestBuilder, what: &str) -> anyhow::Result<(u16, Value)> {
-        // Errors leave the URL and headers out: they carry the app id and secret.
-        let r = rb.send().await.map_err(reqwest::Error::without_url)?;
+        // Errors leave the URL and headers out: they carry the app id and secret. Privy not
+        // answering in time, or its answer cut off, is the network's failure.
+        let unreachable = |e: reqwest::Error| {
+            crate::rpc::Unreachable(format!("Privy {what}: {}", e.without_url()))
+        };
+        let r = rb.send().await.map_err(unreachable)?;
         let status = r.status().as_u16();
-        let text = r.text().await.map_err(reqwest::Error::without_url)?;
+        let text = r.text().await.map_err(unreachable)?;
         let body = serde_json::from_str(&text).unwrap_or(Value::String(text));
         if status == 401 {
             anyhow::bail!("Privy {what}: 401, the app id or secret was refused");
@@ -490,11 +498,7 @@ impl Client {
             })),
             "sign",
         )
-        .await
-        .map_err(|e| match e.downcast_ref::<reqwest::Error>() {
-            Some(_) => crate::rpc::Unreachable(format!("Privy sign: {e:#}")).into(),
-            None => e,
-        })?;
+        .await?;
         if status == 429 || (500..600).contains(&status) {
             return Err(crate::rpc::Unreachable(format!(
                 "Privy sign: {status} {}",
