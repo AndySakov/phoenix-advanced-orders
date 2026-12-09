@@ -72,6 +72,10 @@ pub struct SavedAlert {
     pub token: String,
     pub webhook_url: Option<String>,
     pub telegram_chat_id: Option<String>,
+    /// The wallet that proved it owns `trader` when it registered. `None`: saved before
+    /// owner auth, by anyone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
 }
 
 pub struct Store {

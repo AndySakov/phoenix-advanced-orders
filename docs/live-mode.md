@@ -157,7 +157,7 @@ Every deploy restarts the server, and Fly can restart the machine on its own. Wh
 | `pending.json` | Each live send that may still land: its signature and its blockhash's last valid block height. Written only around a send |
 | `runtime.json` | Every order, armed and finished |
 | `events/<trader>.jsonl` | The trader's events (`GET /api/events`), one a line, appended and fsynced; compacted to the last 200 once the file reaches 400 lines |
-| `alerts.json` | Each trader's alert registration (webhook, Telegram chat, token). Demo sessions' aren't kept |
+| `alerts.json` | Each trader's alert registration (webhook, Telegram chat, token, and the owner wallet that registered it). Demo sessions' aren't kept. On startup, a registration saved before owner auth (no owner recorded) is dropped and the file rewritten without it, once; the log says how many (`dropped N alert registration(s) saved before owner auth`) |
 
 Before a live transaction goes to the RPC, the gate's ticket records its signature in `pending.json`; if that write fails, nothing is sent. The live gate clears the record when landing ends with a known result, or when the chain later settles a send that may still land. Nothing else removes it: a restart in shadow mode (kill switch on) keeps it for the next live run.
 
