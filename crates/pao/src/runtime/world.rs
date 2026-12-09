@@ -119,9 +119,8 @@ struct NetFail {
 }
 
 impl NetFail {
-    /// What an earlier run saved of it. With `closes`, its held closes go again, at the
-    /// mark then.
-    fn resumed(h: &crate::persist::HeldSends, closes: bool, marks: &BTreeMap<String, u64>) -> Self {
+    /// What an earlier run saved of it. With `closes`, its held closes go again.
+    fn resumed(h: &crate::persist::HeldSends, closes: bool) -> Self {
         let held = h
             .closes
             .iter()
@@ -135,7 +134,7 @@ impl NetFail {
                         PositionSide::Short
                     },
                     base_lots: c.base_lots,
-                    mark: marks.get(&c.symbol).copied().unwrap_or(0),
+                    mark: c.mark,
                     client_order_id: c.client_order_id,
                 };
                 (tx, c.open_then)
@@ -165,12 +164,13 @@ impl NetFail {
                         symbol,
                         side,
                         base_lots,
+                        mark,
                         client_order_id,
-                        ..
                     } => Some(crate::persist::HeldClose {
                         symbol: symbol.clone(),
                         long: *side == PositionSide::Long,
                         base_lots: *base_lots,
+                        mark: *mark,
                         client_order_id: *client_order_id,
                         open_then: *open_then,
                     }),
@@ -599,7 +599,6 @@ impl<S: Shadow> World<S> {
                     ),
                 },
             };
-            let marks = &self.marks;
             let e = &mut self.orders[i];
             e.waiting = false;
             if let Some(m) = machine {
@@ -609,7 +608,7 @@ impl<S: Shadow> World<S> {
                 e.net = e
                     .saved_net
                     .as_ref()
-                    .map(|h| NetFail::resumed(h, fired_close, marks));
+                    .map(|h| NetFail::resumed(h, fired_close));
                 self.out.send(
                     Some(&trader),
                     Event::Step {
@@ -1265,12 +1264,15 @@ impl<S: Shadow> World<S> {
         else {
             return;
         };
-        // `run` would skip them now, and they would be lost: they wait for the next mark.
+        // `run` would skip them now, and they would be lost: they wait for the next mark. A
+        // close also waits for a mark of its market, so it never goes at one from before a
+        // restart.
         if self.landing.contains_key(&trader)
             || self.unread_stops.contains_key(&e.view.order_id)
             || n.held.iter().any(|(tx, _)| {
                 matches!(tx, Tx::Close { .. })
-                    && self.in_flight.contains(&(trader, tx.symbol().to_string()))
+                    && (self.in_flight.contains(&(trader, tx.symbol().to_string()))
+                        || !self.marks.contains_key(tx.symbol()))
             })
         {
             return;

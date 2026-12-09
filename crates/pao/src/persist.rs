@@ -124,6 +124,8 @@ pub struct HeldClose {
     pub long: bool,
     pub base_lots: u64,
     pub client_order_id: u128,
+    /// The mark it was limited off, in ticks: it goes again at the mark then.
+    pub mark: u64,
     /// The lots open on its side when it was held.
     pub open_then: u64,
 }

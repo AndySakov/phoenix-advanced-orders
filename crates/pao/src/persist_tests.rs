@@ -108,6 +108,7 @@ fn held_sends_are_kept_until_cleared() {
             long: true,
             base_lots: 482,
             client_order_id: u128::MAX - 7,
+            mark: 6_000,
             open_then: 482,
         }],
     };

@@ -3874,9 +3874,16 @@ async fn a_close_held_at_a_restart_is_sent_after_it() {
             "resumed after a restart only to send the close the network held: 482 lots of the SOL position"
         )
     );
-    world.on_tick(&sol(1_059, 60.40), 20_000).await;
+    // Past its backoff, but no SOL mark since the restart: it waits rather than go at none.
+    let btc = MarkTick {
+        symbol: "BTC".into(),
+        ..sol(1_070, 46_000.0)
+    };
+    world.on_tick(&btc, 20_000).await;
+    assert!(fresh.sims.borrow().is_empty(), "not before a SOL mark");
+    world.on_tick(&sol(1_059, 60.40), 20_001).await;
     assert!(fresh.sims.borrow().is_empty(), "not before its backoff");
-    world.on_tick(&sol(1_060, 60.50), 20_001).await;
+    world.on_tick(&sol(1_060, 60.50), 20_002).await;
     let closes: Vec<_> = fresh
         .sims
         .borrow()
