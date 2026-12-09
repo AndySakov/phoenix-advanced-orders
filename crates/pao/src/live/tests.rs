@@ -757,6 +757,36 @@ async fn nothing_is_signed_or_sent_when_the_final_transaction_breaks_a_limit() {
     assert!(sent.is_empty());
 }
 
+#[test]
+fn live_all_makes_every_trader_live_and_the_kill_switch_still_wins() {
+    let stranger = Pubkey::new_from_array([42; 32]);
+    assert!(!config().is_live(&stranger));
+    let all = LiveConfig::from_vars_all(None, None, None, Some("1"))
+        .unwrap()
+        .unwrap();
+    assert!(all.all);
+    assert!(all.is_live(&stranger) && all.is_live(&temi()));
+    // Off unless set.
+    assert_eq!(
+        LiveConfig::from_vars_all(None, None, None, None).unwrap(),
+        None
+    );
+    assert_eq!(
+        LiveConfig::from_vars_all(None, Some(TEMI), None, Some("0"))
+            .unwrap()
+            .map(|c| c.is_live(&stranger)),
+        Some(false)
+    );
+    for kill in ["0", "false", "off"] {
+        assert_eq!(
+            LiveConfig::from_vars_all(Some(kill), Some(TEMI), None, Some("1")).unwrap(),
+            None,
+            "{kill}"
+        );
+    }
+    assert!(LiveConfig::from_vars_all(None, None, None, Some("yes")).is_err());
+}
+
 #[tokio::test]
 async fn a_send_an_earlier_run_left_pending_holds_the_trader_until_it_settles() {
     let wire = FakeWire::ok(382);

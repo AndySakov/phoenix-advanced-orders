@@ -182,6 +182,7 @@ fn a_new_order_parses_from_the_contract_shape() {
 #[test]
 fn events_serialize_to_the_contract_shapes() {
     let view = OrderView {
+        simulate: false,
         order_id: "ord-1".into(),
         trader: "T".into(),
         symbol: "SOL".into(),
@@ -195,7 +196,7 @@ fn events_serialize_to_the_contract_shapes() {
     };
     assert_eq!(
         serde_json::to_string(&Event::Order { order: view }).unwrap(),
-        r#"{"type":"order","order":{"order_id":"ord-1","trader":"T","symbol":"SOL","kind":"time_exit","params":{"at_unix_ms":1,"close_pct":100.0},"state":"armed","detail":"d","created_ms":2}}"#
+        r#"{"type":"order","order":{"order_id":"ord-1","trader":"T","symbol":"SOL","kind":"time_exit","params":{"at_unix_ms":1,"close_pct":100.0},"state":"armed","detail":"d","created_ms":2,"simulate":false}}"#
     );
     assert_eq!(
         serde_json::to_string(&Event::Mark {
@@ -229,6 +230,7 @@ fn events_serialize_to_the_contract_shapes() {
             fill: None,
             stop_after: None,
             live: LiveView {
+                simulated: false,
                 live: Some(true),
                 signature: Some("sig".into()),
                 status: Some("confirmed".into()),
@@ -354,6 +356,7 @@ async fn live_orders_are_listed_driven_by_the_feed_and_cancelled() {
     let mut events = rt.subscribe(Filter::Trader(DEMO_TRADER.into()));
     let err = rt
         .add_order(NewOrder {
+            simulate: false,
             trader: DEMO_TRADER.into(),
             symbol: "BTC".into(),
             spec: OrderSpec::Trailing {
@@ -368,6 +371,7 @@ async fn live_orders_are_listed_driven_by_the_feed_and_cancelled() {
     assert_eq!(err, format!("{DEMO_TRADER} has no BTC position"));
     let err = rt
         .add_order(NewOrder {
+            simulate: false,
             trader: DEMO_TRADER.into(),
             symbol: "SOL".into(),
             spec: OrderSpec::DrawdownGuard { max_loss_usdc: 0.0 },
@@ -712,6 +716,7 @@ async fn run_protect_world(spec: OrderSpec, entries: &[(&str, i64)]) -> (Vec<Str
     world
         .add(
             NewOrder {
+                simulate: false,
                 trader: DEMO_TRADER.into(),
                 symbol: "SOL".into(),
                 spec,
@@ -811,6 +816,7 @@ async fn breakeven_is_refused_without_an_entry_price() {
     let err = world
         .add(
             NewOrder {
+                simulate: false,
                 trader: DEMO_TRADER.into(),
                 symbol: "SOL".into(),
                 spec: OrderSpec::Breakeven {
@@ -843,6 +849,7 @@ async fn run_orders(fake: Fake, orders: Vec<OrderSpec>) -> (Vec<Published>, Vec<
     );
     for spec in orders {
         let order = NewOrder {
+            simulate: false,
             trader: DEMO_TRADER.into(),
             symbol: "SOL".into(),
             spec,
@@ -981,6 +988,7 @@ async fn position_after_a_half_close(fake: Fake) -> Option<i64> {
     world
         .add(
             NewOrder {
+                simulate: false,
                 trader: DEMO_TRADER.into(),
                 symbol: "SOL".into(),
                 spec: exit,
@@ -1044,6 +1052,7 @@ async fn a_live_send_lands_off_the_tick_loop_and_its_result_comes_back_as_events
         world
             .add(
                 NewOrder {
+                    simulate: false,
                     trader: DEMO_TRADER.into(),
                     symbol: "SOL".into(),
                     spec,
@@ -1231,6 +1240,7 @@ async fn mainnet_bracket_and_time_exit_simulate_against_a_live_account() {
         },
     ] {
         rt.add_order(NewOrder {
+            simulate: false,
             trader: trader.clone(),
             symbol: "SOL".into(),
             spec,
@@ -1273,6 +1283,7 @@ async fn a_time_exit_with_a_fractional_percent_is_refused_when_armed() {
         "o",
     );
     let order = NewOrder {
+        simulate: false,
         trader: DEMO_TRADER.into(),
         symbol: "SOL".into(),
         spec: OrderSpec::TimeExit {
@@ -1313,6 +1324,7 @@ async fn run_guard_world_with(mut fake: Fake) -> (Vec<String>, Vec<Tx>) {
     world
         .add(
             NewOrder {
+                simulate: false,
                 trader: DEMO_TRADER.into(),
                 symbol: "SOL".into(),
                 spec: OrderSpec::DrawdownGuard { max_loss_usdc: 1.0 },
@@ -1398,6 +1410,7 @@ async fn mainnet_guard_trips_and_closes_a_real_position() {
     let trader = "jEvUqWNyqSvCMP1Tj6EEDwUurwdur2Vti4GkqBP155j";
     let mut events = rt.subscribe(Filter::Trader(trader.into()));
     rt.add_order(NewOrder {
+        simulate: false,
         trader: trader.into(),
         symbol: "SOL".into(),
         spec: OrderSpec::DrawdownGuard {
@@ -1422,6 +1435,7 @@ async fn mainnet_guard_trips_and_closes_a_real_position() {
 
 fn trailing(symbol: &str) -> NewOrder {
     NewOrder {
+        simulate: false,
         trader: DEMO_TRADER.into(),
         symbol: symbol.into(),
         spec: OrderSpec::Trailing {
@@ -1540,6 +1554,7 @@ async fn a_guard_armed_after_a_partial_close_prices_the_rest_at_its_entry() {
         "g",
     );
     let order = |spec| NewOrder {
+        simulate: false,
         trader: DEMO_TRADER.into(),
         symbol: "SOL".into(),
         spec,
@@ -1614,6 +1629,7 @@ async fn a_guard_armed_mid_stream_measures_from_the_marks_the_runtime_already_ha
     world
         .add(
             NewOrder {
+                simulate: false,
                 trader: DEMO_TRADER.into(),
                 symbol: "SOL".into(),
                 spec: OrderSpec::DrawdownGuard { max_loss_usdc: 0.5 },
@@ -1696,6 +1712,7 @@ async fn auto_protect_picks_up_a_position_opened_after_arming_when_polled() {
     world
         .add(
             NewOrder {
+                simulate: false,
                 trader: DEMO_TRADER.into(),
                 symbol: "SOL".into(),
                 spec: OrderSpec::AutoProtect {
@@ -1923,6 +1940,7 @@ async fn a_live_placement_that_fails_to_land_says_not_placed() {
 async fn a_second_trail_on_one_position_is_refused() {
     let (mut world, _rx) = live_world(Rc::new(Fake::new(true)));
     let protect = |symbols: Option<Vec<String>>| NewOrder {
+        simulate: false,
         trader: DEMO_TRADER.into(),
         symbol: "SOL".into(),
         spec: OrderSpec::AutoProtect {
@@ -1943,6 +1961,7 @@ async fn a_second_trail_on_one_position_is_refused() {
     world
         .add(
             NewOrder {
+                simulate: false,
                 trader: DEMO_TRADER.into(),
                 symbol: "SOL".into(),
                 spec: OrderSpec::TimeExit {
@@ -1976,6 +1995,7 @@ async fn breakeven_and_a_cross_stop_count_as_driving_the_stop() {
     fake.info.get_mut().entries = BTreeMap::from([("SOL".to_string(), (482, -298_840_000))]);
     let (mut world, _rx) = live_world(Rc::new(fake));
     let order = |spec| NewOrder {
+        simulate: false,
         trader: DEMO_TRADER.into(),
         symbol: "SOL".into(),
         spec,
@@ -2114,6 +2134,7 @@ async fn a_scale_out_whose_legs_may_still_land_keeps_them() {
     world
         .add(
             NewOrder {
+                simulate: false,
                 trader: DEMO_TRADER.into(),
                 symbol: "SOL".into(),
                 spec: OrderSpec::ScaleOut {
@@ -2205,6 +2226,7 @@ async fn a_live_traders_unsent_close_doesnt_count_as_closed() {
     world
         .add(
             NewOrder {
+                simulate: false,
                 trader: DEMO_TRADER.into(),
                 symbol: "SOL".into(),
                 spec: OrderSpec::TimeExit {
@@ -2230,6 +2252,55 @@ async fn a_live_traders_unsent_close_doesnt_count_as_closed() {
     assert_eq!(world.position(&trader, "SOL"), Some(482));
 }
 
+/// A simulated order on a live trader is built and simulated like a live one and never sent:
+/// nothing goes through `execute`, and each transaction says it was simulated.
+#[tokio::test]
+async fn a_simulated_order_on_a_live_trader_never_sends() {
+    let fake = Rc::new(Fake {
+        placed: Some(crate::live::Outcome {
+            signature: Some("5ig".into()),
+            status: Some("confirmed".into()),
+            refused: None,
+            error: None,
+        }),
+        ..Fake::new(true)
+    });
+    let (mut world, mut rx) = live_world(fake.clone());
+    world
+        .add(
+            NewOrder {
+                simulate: true,
+                ..trailing("SOL")
+            },
+            0,
+        )
+        .await
+        .unwrap();
+    for (arrived, tick) in &tape() {
+        world.on_tick(tick, *arrived).await;
+    }
+    assert_eq!(*fake.executes.borrow(), 0, "nothing was sent");
+    assert!(!fake.sims.borrow().is_empty(), "it was simulated");
+    let mut sims = 0;
+    while let Ok(p) = rx.try_recv() {
+        match p.event {
+            Event::Sim { live, .. } => {
+                sims += 1;
+                assert_eq!(
+                    live,
+                    LiveView {
+                        simulated: true,
+                        ..LiveView::default()
+                    }
+                );
+            }
+            Event::Order { order } => assert!(order.simulate),
+            _ => {}
+        }
+    }
+    assert!(sims > 0);
+}
+
 mod restart {
     use std::sync::Arc;
     use std::sync::atomic::Ordering;
@@ -2245,6 +2316,7 @@ mod restart {
 
     fn time_exit() -> NewOrder {
         NewOrder {
+            simulate: false,
             trader: DEMO_TRADER.into(),
             symbol: "SOL".into(),
             spec: OrderSpec::TimeExit {
@@ -2314,6 +2386,7 @@ mod restart {
         {
             let s = Store::open(&dir).unwrap();
             s.put_order(&OrderView {
+                simulate: false,
                 order_id: "ord-7".into(),
                 trader: DEMO_TRADER.into(),
                 symbol: "SOL".into(),
@@ -2410,6 +2483,7 @@ mod restart {
         {
             let s = Store::open(&dir).unwrap();
             s.put_order(&OrderView {
+                simulate: false,
                 order_id: "ord-1".into(),
                 trader: DEMO_TRADER.into(),
                 symbol: "SOL".into(),
@@ -2439,6 +2513,7 @@ mod restart {
         {
             let s = Store::open(&dir).unwrap();
             s.put_order(&OrderView {
+                simulate: false,
                 order_id: "ord-1".into(),
                 trader: DEMO_TRADER.into(),
                 symbol: "SOL".into(),

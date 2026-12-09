@@ -3,6 +3,8 @@ use axum::http::Request;
 use serde_json::{Value, json};
 use tower::ServiceExt as _;
 
+use solana_signer::Signer as _;
+
 use super::*;
 
 /// The fake runtime's trader: a SOL long (`runtime::testing`).
@@ -16,9 +18,40 @@ fn app() -> Router {
             APP_KEY.parse().unwrap(),
             Access::new([127, 0, 0, 1].into(), 8400, &[PUBLIC.into()]),
             crate::runtime::testing::spawn_runtime().0,
-        ),
+        )
+        .with_auth(test_auth()),
         std::path::Path::new("/nonexistent"),
     )
+}
+
+/// The fake trader's owner.
+fn owner() -> solana_keypair::Keypair {
+    solana_keypair::Keypair::new_from_array([7; 32])
+}
+
+/// A session of [`TRADER`]'s owner that [`call_with`] sends unless told otherwise.
+const SESSION: &str = "owner-session";
+
+/// [`TRADER`] is owned by [`owner`]; the clock reads `clock` (Unix ms).
+fn auth_at(clock: Arc<std::sync::atomic::AtomicU64>) -> Arc<auth::Auth> {
+    let owner = owner().pubkey();
+    Arc::new(auth::Auth::new(
+        Arc::new(move |t| Box::pin(async move { Ok((t.to_string() == TRADER).then_some(owner)) })),
+        Arc::new(move || clock.load(std::sync::atomic::Ordering::SeqCst)),
+    ))
+}
+
+fn test_auth() -> Arc<auth::Auth> {
+    let auth = auth_at(Arc::new(1_800_000_000_000u64.into()));
+    auth.insert_session(SESSION, owner().pubkey(), TRADER.parse().unwrap());
+    auth.insert_session(
+        "unread-session",
+        owner().pubkey(),
+        "EqnDH7VgPmY4bbtgUkCirb4cy3DzfuX41W5r3dBdTurU"
+            .parse()
+            .unwrap(),
+    );
+    auth
 }
 
 async fn call(app: &Router, method: &str, uri: &str, body: Option<Value>) -> (StatusCode, Value) {
@@ -35,6 +68,10 @@ async fn call_with(
     let mut req = Request::builder().method(method).uri(uri);
     if !headers.iter().any(|(k, _)| *k == "host") {
         req = req.header("host", "127.0.0.1:8400");
+    }
+    // An empty session header means none.
+    if !headers.iter().any(|(k, _)| *k == auth::SESSION_HEADER) {
+        req = req.header(auth::SESSION_HEADER, SESSION);
     }
     for (k, v) in headers {
         req = req.header(*k, *v);
@@ -80,6 +117,7 @@ fn live_app() -> Router {
             Access::new([127, 0, 0, 1].into(), 8400, &[PUBLIC.into()]),
             crate::runtime::testing::spawn_runtime().0,
         )
+        .with_auth(test_auth())
         .with_live(crate::live::LiveConfig::from_vars(None, Some(TRADER), None).unwrap()),
         std::path::Path::new("/nonexistent"),
     )
@@ -180,11 +218,12 @@ async fn an_order_the_runtime_cant_run_is_a_422_with_the_reason() {
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(body["error"], format!("{TRADER} has no BTC position"));
-    let (status, body) = call(
+    let (status, body) = call_with(
         &app,
         "POST",
         "/api/orders",
         Some(json!({ "trader": "EqnDH7VgPmY4bbtgUkCirb4cy3DzfuX41W5r3dBdTurU", "symbol": "SOL", "kind": "trailing", "params": { "trail_bps": 80 } })),
+        &[(auth::SESSION_HEADER, "unread-session")],
     )
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
@@ -631,24 +670,6 @@ async fn a_client_holds_at_most_twenty_live_orders() {
 }
 
 #[tokio::test]
-async fn only_whoever_placed_an_order_can_cancel_it() {
-    let app = app();
-    let order = json!({ "trader": TRADER, "symbol": "SOL", "kind": "trailing", "params": { "trail_bps": 80 } });
-    let alice = [("cf-connecting-ip", "198.51.100.1")];
-    let mallory = [("cf-connecting-ip", "198.51.100.66")];
-    let (_, body) = call_with(&app, "POST", "/api/orders", Some(order), &alice).await;
-    assert_eq!(body["order_id"], "ord-1");
-    let (status, body) = call_with(&app, "DELETE", "/api/orders/ord-1", None, &mallory).await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    assert_eq!(body["error"], "order ord-1 was placed by someone else");
-    let (_, list) = call(&app, "GET", "/api/orders", None).await;
-    assert_eq!(list[0]["state"], "armed");
-    let (status, body) = call_with(&app, "DELETE", "/api/orders/ord-1", None, &alice).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["state"], "cancelled");
-}
-
-#[tokio::test]
 async fn templates_lists_the_presets() {
     let (status, body) = call(&app(), "GET", "/api/templates", None).await;
     assert_eq!(status, StatusCode::OK);
@@ -722,7 +743,8 @@ fn fees_state() -> AppState {
         APP_KEY.parse().unwrap(),
         Access::new([127, 0, 0, 1].into(), 8400, &[PUBLIC.into()]),
         crate::runtime::testing::spawn_runtime().0,
-    );
+    )
+    .with_auth(test_auth());
     let snapshot = std::fs::read(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../data/exchange/snapshot.json"
@@ -865,6 +887,7 @@ async fn health_says_which_delegate_signer_is_on() {
             Access::new([127, 0, 0, 1].into(), 8400, &[PUBLIC.into()]),
             crate::runtime::testing::spawn_runtime().0,
         )
+        .with_auth(test_auth())
         .with_privy(Some(privy)),
         std::path::Path::new("/nonexistent"),
     );
@@ -879,7 +902,8 @@ async fn the_ui_is_served_for_revalidation_so_a_cdn_never_mixes_versions() {
             APP_KEY.parse().unwrap(),
             Access::new([127, 0, 0, 1].into(), 8400, &[PUBLIC.into()]),
             crate::runtime::testing::spawn_runtime().0,
-        ),
+        )
+        .with_auth(test_auth()),
         &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("web"),
     );
     for uri in ["/", "/app.js", "/app.css"] {
@@ -971,4 +995,389 @@ async fn a_traders_events_are_kept_for_a_page_that_loads_later() {
     let (status, body) = call(&app, "GET", "/api/events?trader=nope", None).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(body["error"], "trader is not a Solana address: nope");
+}
+
+/// An app whose clock the test moves, and no sessions.
+fn signed_app() -> (Router, Arc<std::sync::atomic::AtomicU64>) {
+    let clock = Arc::new(std::sync::atomic::AtomicU64::new(1_800_000_000_000));
+    let app = router(
+        AppState::new(
+            APP_KEY.parse().unwrap(),
+            Access::new([127, 0, 0, 1].into(), 8400, &[PUBLIC.into()]),
+            crate::runtime::testing::spawn_runtime().0,
+        )
+        .with_auth(auth_at(clock.clone())),
+        std::path::Path::new("/nonexistent"),
+    );
+    (app, clock)
+}
+
+const NO_SESSION: (&str, &str) = (auth::SESSION_HEADER, "");
+
+async fn challenge(app: &Router, owner: &str) -> (StatusCode, Value) {
+    call_with(
+        app,
+        "POST",
+        "/api/auth/challenge",
+        Some(json!({ "owner": owner, "trader": TRADER })),
+        &[NO_SESSION],
+    )
+    .await
+}
+
+async fn sign_in(app: &Router, signer: &solana_keypair::Keypair, c: &Value) -> (StatusCode, Value) {
+    let sig = signer.sign_message(c["message"].as_str().unwrap().as_bytes());
+    call_with(
+        app,
+        "POST",
+        "/api/auth/session",
+        Some(json!({ "owner": c["owner"], "trader": c["trader"], "nonce": c["nonce"], "signature": sig.to_string() })),
+        &[NO_SESSION],
+    )
+    .await
+}
+
+fn order_json() -> Value {
+    json!({ "trader": TRADER, "symbol": "SOL", "kind": "trailing", "params": { "trail_bps": 80 } })
+}
+
+#[tokio::test]
+async fn an_unsigned_arm_or_cancel_is_refused() {
+    let (app, _) = signed_app();
+    let (status, body) = call_with(
+        &app,
+        "POST",
+        "/api/orders",
+        Some(order_json()),
+        &[NO_SESSION],
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        body["error"],
+        "sign in with this trader's owner wallet to arm, cancel or change its orders and alerts"
+    );
+    let (status, _) = call_with(
+        &app,
+        "POST",
+        "/api/orders",
+        Some(order_json()),
+        &[(auth::SESSION_HEADER, "made-up")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (_, list) = call(&app, "GET", "/api/orders", None).await;
+    assert_eq!(list, json!([]));
+}
+
+#[tokio::test]
+async fn the_owner_signs_in_and_arms() {
+    let (app, _) = signed_app();
+    let (status, c) = challenge(&app, &owner().pubkey().to_string()).await;
+    assert_eq!(status, StatusCode::OK);
+    let msg = c["message"].as_str().unwrap();
+    assert!(
+        msg.starts_with(&format!(
+            "127.0.0.1:8400 wants you to sign in with your Solana account:\n{}\n",
+            owner().pubkey()
+        )),
+        "{msg}"
+    );
+    assert!(msg.contains(&format!("\nTrader: {TRADER}\n")), "{msg}");
+    assert!(
+        msg.contains(&format!("\nNonce: {}\n", c["nonce"].as_str().unwrap())),
+        "{msg}"
+    );
+    assert!(
+        msg.ends_with("Expiration Time: 2027-01-15T08:05:00.000Z"),
+        "{msg}"
+    );
+    let (status, s) = sign_in(&app, &owner(), &c).await;
+    assert_eq!(status, StatusCode::OK, "{s}");
+    assert_eq!(s["trader"], TRADER);
+    assert_eq!(s["expires_ms"], 1_800_000_000_000u64 + 30 * 60_000);
+    let token = s["token"].as_str().unwrap();
+    let (status, body) = call_with(
+        &app,
+        "POST",
+        "/api/orders",
+        Some(order_json()),
+        &[(auth::SESSION_HEADER, token)],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // Signed out, the token no longer works.
+    call_with(
+        &app,
+        "DELETE",
+        "/api/auth/session",
+        None,
+        &[(auth::SESSION_HEADER, token)],
+    )
+    .await;
+    let (status, _) = call_with(
+        &app,
+        "DELETE",
+        "/api/orders/ord-1",
+        None,
+        &[(auth::SESSION_HEADER, token)],
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn a_wallet_that_isnt_the_owner_is_refused() {
+    let (app, _) = signed_app();
+    let mallory = solana_keypair::Keypair::new_from_array([9; 32]);
+    // It can't ask to sign in for the trader...
+    let (status, body) = challenge(&app, &mallory.pubkey().to_string()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        body["error"],
+        format!(
+            "{} doesn't own trader {TRADER}; its owner {} must sign",
+            mallory.pubkey(),
+            owner().pubkey()
+        )
+    );
+    // ...nor sign the owner's challenge.
+    let (_, c) = challenge(&app, &owner().pubkey().to_string()).await;
+    let (status, body) = sign_in(&app, &mallory, &c).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        body["error"],
+        format!(
+            "the signature isn't {}'s over the sign-in message",
+            owner().pubkey()
+        )
+    );
+}
+
+#[tokio::test]
+async fn a_used_nonce_is_refused() {
+    let (app, _) = signed_app();
+    let (_, c) = challenge(&app, &owner().pubkey().to_string()).await;
+    let (status, _) = sign_in(&app, &owner(), &c).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, body) = sign_in(&app, &owner(), &c).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        body["error"],
+        "this sign-in request was already used: start again"
+    );
+    // A nonce this server didn't issue, or one moved to another trader, is refused.
+    let mut forged = c.clone();
+    forged["nonce"] = json!(format!("00{}", &c["nonce"].as_str().unwrap()[2..]));
+    let (status, body) = sign_in(&app, &owner(), &forged).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        body["error"],
+        "this sign-in request isn't one this server issued: start again"
+    );
+    let mut moved = c.clone();
+    moved["trader"] = json!("EqnDH7VgPmY4bbtgUkCirb4cy3DzfuX41W5r3dBdTurU");
+    assert_eq!(
+        sign_in(&app, &owner(), &moved).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[tokio::test]
+async fn an_expired_challenge_or_session_is_refused() {
+    let (app, clock) = signed_app();
+    let (_, c) = challenge(&app, &owner().pubkey().to_string()).await;
+    clock.fetch_add(auth::CHALLENGE_TTL_MS, std::sync::atomic::Ordering::SeqCst);
+    let (status, body) = sign_in(&app, &owner(), &c).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body["error"], "this sign-in request expired: start again");
+
+    let (_, c) = challenge(&app, &owner().pubkey().to_string()).await;
+    let (_, s) = sign_in(&app, &owner(), &c).await;
+    let token = s["token"].as_str().unwrap().to_string();
+    clock.fetch_add(auth::SESSION_TTL_MS, std::sync::atomic::Ordering::SeqCst);
+    let (status, body) = call_with(
+        &app,
+        "POST",
+        "/api/orders",
+        Some(order_json()),
+        &[(auth::SESSION_HEADER, token.as_str())],
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body["error"], "your sign-in expired: sign in again");
+}
+
+#[tokio::test]
+async fn the_owner_cancels_from_a_second_client_and_nobody_else_can() {
+    let (app, _) = signed_app();
+    let phone = [("cf-connecting-ip", "198.51.100.1")];
+    let laptop = [("cf-connecting-ip", "198.51.100.2")];
+    let mut tokens = Vec::new();
+    for client in [phone, laptop] {
+        let (_, c) = call_with(
+            &app,
+            "POST",
+            "/api/auth/challenge",
+            Some(json!({ "owner": owner().pubkey().to_string(), "trader": TRADER })),
+            &[client[0], NO_SESSION],
+        )
+        .await;
+        let (status, s) = sign_in(&app, &owner(), &c).await;
+        assert_eq!(status, StatusCode::OK);
+        tokens.push(s["token"].as_str().unwrap().to_string());
+    }
+    let (status, _) = call_with(
+        &app,
+        "POST",
+        "/api/orders",
+        Some(order_json()),
+        &[phone[0], (auth::SESSION_HEADER, tokens[0].as_str())],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    // Someone else, with no session, can't.
+    let (status, _) = call_with(
+        &app,
+        "DELETE",
+        "/api/orders/ord-1",
+        None,
+        &[("cf-connecting-ip", "198.51.100.66"), NO_SESSION],
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, body) = call_with(
+        &app,
+        "DELETE",
+        "/api/orders/ord-1",
+        None,
+        &[laptop[0], (auth::SESSION_HEADER, tokens[1].as_str())],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["state"], "cancelled");
+}
+
+#[tokio::test]
+async fn a_session_for_one_trader_doesnt_reach_another() {
+    let (app, _) = signed_app();
+    let (_, c) = challenge(&app, &owner().pubkey().to_string()).await;
+    let (_, s) = sign_in(&app, &owner(), &c).await;
+    let other = "EqnDH7VgPmY4bbtgUkCirb4cy3DzfuX41W5r3dBdTurU";
+    let (status, body) = call_with(
+        &app,
+        "POST",
+        "/api/orders",
+        Some(json!({ "trader": other, "symbol": "SOL", "kind": "trailing", "params": { "trail_bps": 80 } })),
+        &[(auth::SESSION_HEADER, s["token"].as_str().unwrap())],
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        body["error"],
+        format!("you signed in for trader {TRADER}, not {other}: sign in for this one")
+    );
+}
+
+fn app_with_live(live: Option<crate::live::LiveConfig>) -> Router {
+    router(
+        AppState::new(
+            APP_KEY.parse().unwrap(),
+            Access::new([127, 0, 0, 1].into(), 8400, &[PUBLIC.into()]),
+            crate::runtime::testing::spawn_runtime().0,
+        )
+        .with_auth(test_auth())
+        .with_live(live),
+        std::path::Path::new("/nonexistent"),
+    )
+}
+
+async fn arm(app: &Router, simulate: bool) -> Value {
+    let (status, body) = call(
+        app,
+        "POST",
+        "/api/orders",
+        Some(json!({ "trader": TRADER, "symbol": "SOL", "kind": "time_exit", "params": { "at_unix_ms": 1_765_000_000_000u64 }, "simulate": simulate })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body
+}
+
+#[tokio::test]
+async fn a_trader_outside_live_mode_is_always_simulated() {
+    let app = app_with_live(None);
+    let body = arm(&app, false).await;
+    assert_eq!(
+        (&body["live"], &body["simulate"]),
+        (&json!(false), &json!(true))
+    );
+    let (_, list) = call(&app, "GET", "/api/orders", None).await;
+    assert_eq!(list[0]["simulate"], true);
+    // Listed traders aren't enough when this one isn't on the list.
+    let other = crate::live::LiveConfig::from_vars(
+        None,
+        Some("EqnDH7VgPmY4bbtgUkCirb4cy3DzfuX41W5r3dBdTurU"),
+        None,
+    )
+    .unwrap();
+    let body = arm(&app_with_live(other), false).await;
+    assert_eq!(body["simulate"], true);
+}
+
+#[tokio::test]
+async fn a_listed_trader_is_live_unless_the_order_is_simulated() {
+    let app = app_with_live(crate::live::LiveConfig::from_vars(None, Some(TRADER), None).unwrap());
+    let body = arm(&app, false).await;
+    assert_eq!(
+        (&body["live"], &body["simulate"]),
+        (&json!(true), &json!(false))
+    );
+    let body = arm(&app, true).await;
+    assert_eq!(
+        (&body["live"], &body["simulate"]),
+        (&json!(false), &json!(true))
+    );
+}
+
+#[tokio::test]
+async fn live_all_makes_owners_live_and_the_kill_switch_overrides_it() {
+    let all = crate::live::LiveConfig::from_vars_all(None, None, None, Some("1")).unwrap();
+    let app = app_with_live(all);
+    let (_, health) = call(&app, "GET", "/api/health", None).await;
+    assert_eq!(health["live_all"], true);
+    assert_eq!(arm(&app, false).await["live"], true);
+    let killed =
+        crate::live::LiveConfig::from_vars_all(Some("0"), Some(TRADER), None, Some("1")).unwrap();
+    let app = app_with_live(killed);
+    let (_, health) = call(&app, "GET", "/api/health", None).await;
+    assert_eq!(
+        (&health["mode"], &health["live_all"]),
+        (&json!("shadow"), &json!(false))
+    );
+    assert_eq!(arm(&app, false).await["simulate"], true);
+}
+
+#[tokio::test]
+async fn nobody_elses_challenges_void_or_crowd_out_the_owners() {
+    let (app, _) = signed_app();
+    let (_, owners) = challenge(&app, &owner().pubkey().to_string()).await;
+    for i in 0..50 {
+        let ip: &'static str = Box::leak(format!("203.0.113.{i}").into_boxed_str());
+        call_with(
+            &app,
+            "POST",
+            "/api/auth/challenge",
+            Some(json!({ "owner": owner().pubkey().to_string(), "trader": TRADER })),
+            &[("cf-connecting-ip", ip), NO_SESSION],
+        )
+        .await;
+    }
+    let (status, body) = sign_in(&app, &owner(), &owners).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // Two challenges from one client are both good, once each.
+    let (_, a) = challenge(&app, &owner().pubkey().to_string()).await;
+    let (_, b) = challenge(&app, &owner().pubkey().to_string()).await;
+    assert_eq!(sign_in(&app, &owner(), &a).await.0, StatusCode::OK);
+    assert_eq!(sign_in(&app, &owner(), &b).await.0, StatusCode::OK);
 }

@@ -61,6 +61,7 @@ Three environment variables, read when the server starts:
 | `RATCHET_LIVE_TRADERS` | Trader accounts, comma separated. Unset or empty: shadow mode everywhere. |
 | `RATCHET_LIVE` | `0`, `false` or `off`: shadow mode everywhere, whatever the list says (the kill switch). |
 | `RATCHET_LIVE_MAX_USDC` | The notional cap in USDC. Default 15. |
+| `RATCHET_LIVE_ALL` | `1`: every trader is live, not only the list (the rollout). Off by default; the kill switch still wins. |
 
 A trader that isn't an address, or a cap that isn't a positive number, stops the server from starting. Live mode also needs `PRIVY_APP_ID` and `PRIVY_APP_SECRET`. Without them the server prints `RATCHET_LIVE_TRADERS is set but Privy isn't …` and stays in shadow mode.
 
@@ -73,6 +74,12 @@ Setting a secret restarts the machine. Then:
     curl -s https://ratchet-app.teminife.com/api/health
 
 Expect `"mode":"live"` and `"live_traders":["27M9AcPRL32UngegXPuCDvW72m3dx43xRK42X4S9BpUh"]`. The app shows the Live badge for this trader, and an order's response says `"live":true`.
+
+## Simulate, and who may arm
+
+Every order carries `simulate`. A simulated order is built and simulated exactly like a live one and never sent, for any trader; its transactions carry `"simulated": true` and the app says "simulated". A trader that isn't live (not listed, and `RATCHET_LIVE_ALL` off) always gets `simulate: true`, whatever the request says; the app shows the Simulate toggle on and locked with "Live trading is opening soon. Orders here are simulated." A live trader's orders default to live, and its owner can switch Simulate on.
+
+Arming, cancelling and alert changes need the trader owner's session: `POST /api/auth/challenge { owner, trader }` returns a Sign In With Solana style message with a single-use nonce (5 minutes), the owner's wallet signs it, and `POST /api/auth/session { nonce, signature }` returns a token for that trader (30 minutes), sent as `x-ratchet-session`. The owner is read from chain at both steps. Viewing, the event stream and the demo stay open.
 
 ## Turning it off
 
