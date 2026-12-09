@@ -117,7 +117,11 @@ impl ChainShadow {
                 trigger,
                 replace,
             } => {
-                let stop = NativeStop::with_slippage(*side, *trigger, STOP_SLIPPAGE_BPS);
+                let stop = sized(
+                    NativeStop::with_slippage(*side, *trigger, STOP_SLIPPAGE_BPS),
+                    who,
+                    symbol,
+                );
                 match replace {
                     Some(index) => self
                         .executor
@@ -135,7 +139,11 @@ impl ChainShadow {
                 take_profit,
                 replace,
             } => {
-                let stop_leg = NativeStop::with_slippage(*side, *stop, STOP_SLIPPAGE_BPS);
+                let stop_leg = sized(
+                    NativeStop::with_slippage(*side, *stop, STOP_SLIPPAGE_BPS),
+                    who,
+                    symbol,
+                );
                 let tp_leg = NativeStop::with_slippage(*side, *take_profit, STOP_SLIPPAGE_BPS);
                 match replace {
                     Some(index) => self.executor.ratchet_bracket(
@@ -290,12 +298,18 @@ impl ChainShadow {
         let before = who.positions.get(tx.symbol()).copied().unwrap_or(0);
         let ixs = self.instructions(who, tx).await?;
         let notional_bound_usdc = self.notional_bound(tx, before.unsigned_abs())?;
+        let asset_id = self
+            .metadata
+            .get_market(tx.symbol())
+            .ok_or_else(|| anyhow::anyhow!("unknown {}", tx.symbol()))?
+            .asset_id;
         let attempt = Attempt {
             trader: who.trader,
             signer: wallet,
             tx,
             ixs,
             before,
+            asset_id,
             notional_bound_usdc,
         };
         let mut gate = live.gate.lock().await;
@@ -611,6 +625,9 @@ impl Shadow for ChainShadow {
                         );
                     }
                 };
+                if let Some(why) = smaller_on_chain(tx, who, &fresh) {
+                    return refused_sim(SimResult::default(), Outcome::refused(why));
+                }
                 let tx = &cancel_only_live_stops(tx, &fresh);
                 let shadow = self.simulate(&fresh, tx).await;
                 self.send_live(live, &fresh, tx, shadow).await
@@ -694,6 +711,34 @@ impl Shadow for ChainShadow {
 pub(crate) const SENDING: &str = "sending";
 
 /// `shadow` with `out`, a send that was refused or didn't land: failed, no fill.
+/// `stop` sized at the position it protects now, so it never fills more than the lots the
+/// notional cap was checked against, however the position grows after.
+fn sized(stop: NativeStop, who: &TraderInfo, symbol: &str) -> NativeStop {
+    match who.positions.get(symbol).map(|l| l.unsigned_abs()) {
+        Some(lots) if lots > 0 => stop.sized(lots),
+        _ => stop,
+    }
+}
+
+/// Why a close mustn't go: the chain holds fewer lots on its side than the read the order
+/// sized it from (`cached`). Phoenix's keeper (a stop or take-profit leg) or the trader got
+/// there first, and closing from the older read would close that part twice.
+fn smaller_on_chain(tx: &Tx, cached: &TraderInfo, fresh: &TraderInfo) -> Option<String> {
+    let Tx::Close { symbol, side, .. } = tx else {
+        return None;
+    };
+    let open = |w: &TraderInfo| {
+        super::machine::open_lots(w.positions.get(symbol).copied().unwrap_or(0), *side)
+    };
+    let (was, now) = (open(cached), open(fresh));
+    (now < was).then(|| {
+        format!(
+            "the {symbol} position is {now} lots on chain, not the {was} this close was sized from: \
+             something else reduced it first; not closing from the older read"
+        )
+    })
+}
+
 /// `tx` without its cancel when the index it replaces isn't one of the position's stops in
 /// `who` (cancelled in Phoenix's UI, or filled): Phoenix may have given that index to another
 /// order since, which the cancel would take down.
@@ -849,7 +894,8 @@ pub async fn simulate_live(
     trader: Pubkey,
     symbol: &str,
 ) -> anyhow::Result<LiveSim> {
-    let sim = simulate_exact(rpc, tx, &[trader]).await?;
+    let co = get_conditional_orders_address(&trader)?;
+    let sim = simulate_exact(rpc, tx, &[trader, co]).await?;
     if let Some(e) = &sim.err {
         return Ok(LiveSim {
             error: Some(e.to_string()),
@@ -870,6 +916,13 @@ pub async fn simulate_live(
         ),
         _ => None,
     };
+    let resting_after = match sim.accounts.get(1) {
+        Some(Some(data)) => Some(resting_legs(
+            &ConditionalOrders::try_from_account_bytes(data)?,
+            market.asset_id,
+        )),
+        _ => Some(Vec::new()),
+    };
     let fill = fill_from_events(&sim.events, trader, builder_account);
     let fill_usdc = metadata
         .get_market_calculator(symbol)
@@ -882,7 +935,29 @@ pub async fn simulate_live(
         position_after,
         fill_usdc,
         logs: sim.logs,
+        resting_after,
     })
+}
+
+/// Every active leg on `asset_id` in a conditional-orders account.
+pub fn resting_legs(orders: &ConditionalOrders<'_>, asset_id: u32) -> Vec<crate::live::RestingLeg> {
+    let mut out = Vec::new();
+    for o in orders.iter().flatten() {
+        if o.asset_id() != asset_id || !o.is_active() {
+            continue;
+        }
+        let base_lots = (!o.flags().uses_percent()).then(|| o.fillable_size().as_inner());
+        for leg in [o.greater_trigger_order(), o.less_trigger_order()] {
+            if leg.is_active() {
+                out.push(crate::live::RestingLeg {
+                    greater_than: leg.flags().is_greater_than_trigger(),
+                    bid: leg.flags().is_bid(),
+                    base_lots,
+                });
+            }
+        }
+    }
+    out
 }
 
 /// Phoenix's live mark feed, one subscription per call, kept for the runtime's life.
@@ -1118,6 +1193,48 @@ mod tests {
         }
     }
 
+    /// Every conditional order Ratchet builds for 27M9Ac's 16-lot short decodes from the
+    /// bytes and passes the checks: on SOL, buying back, sized in lots at the position (a
+    /// percent would let a stop fill past the cap once the position grows).
+    #[tokio::test]
+    async fn every_conditional_order_ratchet_builds_passes_the_byte_checks() {
+        let shadow = recorded_shadow();
+        let trader: Pubkey = "27M9AcPRL32UngegXPuCDvW72m3dx43xRK42X4S9BpUh".parse().unwrap();
+        let who = shadow
+            .trader_info(trader, &recorded("trader-27M9Ac"), None)
+            .unwrap();
+        let config = LiveConfig::from_vars(None, Some(&trader.to_string()), Some("1000000"))
+            .unwrap()
+            .unwrap();
+        for tx in &every_kind(PositionSide::Short, 16)[..3] {
+            let ixs = shadow.instructions(&who, tx).await.unwrap();
+            let bytes = crate::landing::wire(&crate::live::live_transaction(
+                &ixs,
+                who.signer,
+                solana_message::Hash::new_from_array([9; 32]),
+            ));
+            let orders = crate::live::conditional_orders(&bytes).unwrap();
+            assert_eq!(orders.len(), 1, "{tx:?}");
+            assert_eq!(orders[0].base_lots, Some(16), "{tx:?}");
+            assert_eq!(orders[0].percent, None, "{tx:?}");
+            let check = crate::live::Check {
+                trader,
+                symbol: "SOL".into(),
+                side: PositionSide::Short,
+                before: -16,
+                after: Some(-16),
+                close_lots: None,
+                market_orders: Vec::new(),
+                asset_id: shadow.metadata.get_market("SOL").unwrap().asset_id,
+                conditional_orders: orders,
+                resting_after: Some(Vec::new()),
+                notional_bound_usdc: 1.0,
+                simulated_fill_usdc: 0.0,
+            };
+            assert_eq!(crate::live::check_limits(&config, &check), Ok(()), "{tx:?}");
+        }
+    }
+
     /// A JSON-RPC stand-in: accounts by address, and a `simulateTransaction` that refuses
     /// `CreateConditionalOrdersAccount` once the trader's conditional-orders account exists,
     /// as Phoenix does. Every simulated transaction is kept.
@@ -1283,6 +1400,109 @@ mod tests {
             vec![crate::register::COMPUTE_BUDGET, crate::register::FLIGHT],
             "no Phoenix cancel"
         );
+    }
+
+    /// A backstop sized its close from a read that showed 20 lots; the chain now holds 16
+    /// (the keeper filled part). The close is refused in the same moment it would be built.
+    #[tokio::test]
+    async fn a_live_close_sized_from_a_bigger_position_than_the_chain_has_is_refused() {
+        let trader: Pubkey = "27M9AcPRL32UngegXPuCDvW72m3dx43xRK42X4S9BpUh".parse().unwrap();
+        let co = get_conditional_orders_address(&trader).unwrap().to_string();
+        let chain: Chain = Arc::new(std::sync::Mutex::new(FakeChain {
+            accounts: [(trader.to_string(), recorded("trader-27M9Ac"))].into(),
+            co,
+            ..FakeChain::default()
+        }));
+        let privy = crate::privy::Privy::new(
+            crate::privy::Config::new("app".into(), "secret".into(), "http://127.0.0.1:9".into()),
+            &std::env::temp_dir().join("pao-no-privy-store"),
+        )
+        .unwrap();
+        let config = LiveConfig::from_vars(None, Some(&trader.to_string()), None)
+            .unwrap()
+            .unwrap();
+        let shadow = recorded_shadow()
+            .with_rpc(fake_chain(chain.clone()).await)
+            .with_live(Some((config, Arc::new(privy))), None);
+        let mut cached = shadow.trader(trader).await.unwrap();
+        let close = Tx::Close {
+            symbol: "SOL".into(),
+            side: PositionSide::Short,
+            base_lots: 4,
+            mark: 6_000,
+            client_order_id: 1,
+        };
+        let same = shadow.execute(&cached, &close).await;
+        assert_eq!(
+            same.live.and_then(|o| o.refused).as_deref(),
+            Some("no Privy wallet for 27M9AcPRL32UngegXPuCDvW72m3dx43xRK42X4S9BpUh")
+        );
+        cached.positions.insert("SOL".into(), -20);
+        let stale = shadow.execute(&cached, &close).await;
+        assert_eq!(
+            stale.live.and_then(|o| o.refused).as_deref(),
+            Some(
+                "the SOL position is 16 lots on chain, not the 20 this close was sized from: \
+                 something else reduced it first; not closing from the older read"
+            )
+        );
+    }
+
+    /// What Phoenix does with a take-profit leg bigger than the position, by simulation.
+    #[tokio::test]
+    #[ignore = "network: simulates against mainnet"]
+    async fn mainnet_an_oversized_take_profit_leg() {
+        use phoenix_rise::ix::conditional_order::{
+            ConditionalOrderKeeperAccounts, create_execute_conditional_orders_ix,
+        };
+        use phoenix_rise::ix::prelude::Direction;
+        crate::init_tls();
+        let shadow = recorded_shadow();
+        let trader: Pubkey = std::env::var("PAO_LEG_TRADER")
+            .unwrap_or_else(|_| "27M9AcPRL32UngegXPuCDvW72m3dx43xRK42X4S9BpUh".into())
+            .parse()
+            .unwrap();
+        let who = shadow.trader(trader).await.unwrap();
+        assert!(!who.conditional_orders, "the leg must land at slot 1");
+        let (symbol, lots) = who.positions.iter().next().map(|(s, l)| (s.clone(), *l)).unwrap();
+        let side = if lots > 0 { PositionSide::Long } else { PositionSide::Short };
+        let mark = LiveMarks::default().latest(std::slice::from_ref(&symbol)).await[&symbol];
+        let calc = shadow.metadata.get_market_calculator(&symbol).unwrap();
+        let mark = calc.price_to_ticks(mark).unwrap().as_inner();
+        // 0.5% through the mark, so the leg's trigger is already met.
+        let (tp, direction) = match side {
+            PositionSide::Long => (mark * 995 / 1000, Direction::GreaterThan),
+            PositionSide::Short => (mark * 1005 / 1000, Direction::LessThan),
+        };
+        let keys = shadow.metadata.keys();
+        let market = shadow.metadata.get_market(&symbol).unwrap();
+        let authority: Pubkey = keys.current_authorities.market_authority.parse().unwrap();
+        let parse = |s: &String| s.parse::<Pubkey>().unwrap();
+        for size in [lots.unsigned_abs(), lots.unsigned_abs() * 60] {
+            let tx = Tx::PlaceTakeProfits { symbol: symbol.clone(), side, legs: vec![(tp, size)] };
+            let mut ixs = shadow.instructions(&who, &tx).await.unwrap();
+            let keeper = ConditionalOrderKeeperAccounts::builder()
+                .signer(authority)
+                .market_authority(authority)
+                .trader_account(trader)
+                .perp_asset_map(parse(&keys.perp_asset_map))
+                .orderbook(parse(&market.market_pubkey))
+                .global_trader_index(keys.global_trader_index.iter().map(parse).collect())
+                .active_trader_buffer(keys.active_trader_buffer.iter().map(parse).collect())
+                .build()
+                .unwrap();
+            ixs.push(create_execute_conditional_orders_ix(keeper, 1, direction).unwrap().into());
+            let sim = simulate_reading(&shadow.rpc, &unsigned_transaction(&ixs, who.signer), &[trader])
+                .await
+                .unwrap();
+            let after = sim.accounts.first().cloned().flatten().map(|d| {
+                shadow.trader_info(trader, &d, None).unwrap().positions.get(&symbol).copied().unwrap_or(0)
+            });
+            println!("{trader} {symbol} {lots} lots, leg of {size} lots fired: err {:?}, position after {after:?}", sim.err);
+            for l in sim.logs.iter().filter(|l| l.contains("rror") || l.contains("failed") || l.contains("xecut")) {
+                println!("    {l}");
+            }
+        }
     }
 
     #[tokio::test]

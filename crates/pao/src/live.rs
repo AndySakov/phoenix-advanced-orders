@@ -112,6 +112,37 @@ pub struct MarketOrder {
     pub reduce_only: bool,
 }
 
+/// A Phoenix `PlacePositionConditionalOrder` as decoded from a transaction's bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConditionalOrder {
+    pub asset_id: u32,
+    /// The leg that fires when the price rises to its trigger.
+    pub greater: Option<TriggerLeg>,
+    /// The leg that fires when the price falls to its trigger.
+    pub less: Option<TriggerLeg>,
+    pub base_lots: Option<u64>,
+    pub percent: Option<u8>,
+}
+
+/// One trigger of a [`ConditionalOrder`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TriggerLeg {
+    pub greater_than: bool,
+    pub side: Side,
+    pub trigger: u64,
+    pub execution: u64,
+}
+
+/// A leg resting in the trader's conditional-orders account on the transaction's market,
+/// as the simulation leaves it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RestingLeg {
+    pub greater_than: bool,
+    pub bid: bool,
+    /// `None`: sized as a percent of the position when it fires.
+    pub base_lots: Option<u64>,
+}
+
 /// Everything the limits look at for one transaction.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Check {
@@ -127,6 +158,12 @@ pub struct Check {
     pub close_lots: Option<u64>,
     /// Every market order in the transaction, decoded from its bytes.
     pub market_orders: Vec<MarketOrder>,
+    /// The Phoenix asset id of `symbol`.
+    pub asset_id: u32,
+    /// Every conditional order the transaction places, decoded from its bytes.
+    pub conditional_orders: Vec<ConditionalOrder>,
+    /// The legs on `symbol` resting after the simulation; `None`: not read.
+    pub resting_after: Option<Vec<RestingLeg>>,
     /// The most the transaction's fills could be worth, in USDC.
     pub notional_bound_usdc: f64,
     /// What the simulation filled, in USDC.
@@ -185,6 +222,7 @@ pub fn check_limits(config: &LiveConfig, c: &Check) -> Result<(), String> {
             ));
         }
     }
+    check_conditional_orders(c, held, closing)?;
     let Some(after) = c.after else {
         return Err("the simulation didn't return the position after".into());
     };
@@ -200,6 +238,9 @@ pub fn check_limits(config: &LiveConfig, c: &Check) -> Result<(), String> {
             c.before
         ));
     }
+    if !c.conditional_orders.is_empty() {
+        check_resting(c, after, closing)?;
+    }
     for (what, usdc) in [
         ("could fill", c.notional_bound_usdc),
         ("filled in simulation", c.simulated_fill_usdc),
@@ -208,6 +249,94 @@ pub fn check_limits(config: &LiveConfig, c: &Check) -> Result<(), String> {
             return Err(format!(
                 "notional cap: {what} {usdc:.2} USDC, the cap is {:.2}",
                 config.max_usdc
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Each conditional order the transaction places: on its market, closing the position at
+/// most, with its triggers the right way round, sized in lots (a percent could fill more
+/// than the cap once the position grows).
+fn check_conditional_orders(c: &Check, held: u64, closing: Side) -> Result<(), String> {
+    for o in &c.conditional_orders {
+        if o.asset_id != c.asset_id {
+            return Err(format!(
+                "a conditional order for asset {} in a {} transaction (asset {})",
+                o.asset_id, c.symbol, c.asset_id
+            ));
+        }
+        if o.greater.is_none() && o.less.is_none() {
+            return Err("a conditional order without a trigger".into());
+        }
+        for (leg, greater) in [(o.greater, true), (o.less, false)] {
+            let Some(leg) = leg else { continue };
+            if leg.greater_than != greater {
+                return Err("a conditional order's trigger direction doesn't match its leg".into());
+            }
+            if leg.side != closing {
+                return Err(format!(
+                    "reduce-only: a conditional {:?} order would grow the position",
+                    leg.side
+                ));
+            }
+            let worse = match closing {
+                Side::Ask => leg.execution <= leg.trigger,
+                Side::Bid => leg.execution >= leg.trigger,
+            };
+            if !worse {
+                return Err(format!(
+                    "a conditional order executes at {} for a trigger at {}: the limit is on the wrong side",
+                    leg.execution, leg.trigger
+                ));
+            }
+        }
+        if let (Some(g), Some(l)) = (o.greater, o.less)
+            && g.trigger <= l.trigger
+        {
+            return Err(format!(
+                "a conditional order's rising trigger {} is not above its falling one {}",
+                g.trigger, l.trigger
+            ));
+        }
+        match (o.base_lots, o.percent) {
+            (Some(lots), None) if lots > 0 && lots <= held => {}
+            (Some(lots), None) => {
+                return Err(format!(
+                    "reduce-only: a conditional order for {lots} lots, the position {held}"
+                ));
+            }
+            _ => {
+                return Err(
+                    "notional cap: a conditional order sized as a percent of the position could \
+                     fill more than the cap once the position grows"
+                        .into(),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The legs resting after a transaction that places conditional orders: each closes the
+/// position, and those firing the same way add up to the position at most.
+fn check_resting(c: &Check, after: i64, closing: Side) -> Result<(), String> {
+    let Some(resting) = &c.resting_after else {
+        return Err("the simulation didn't return the conditional orders after".into());
+    };
+    let held = after.unsigned_abs();
+    for greater in [true, false] {
+        let mut total = 0u64;
+        for leg in resting.iter().filter(|l| l.greater_than == greater) {
+            if leg.bid != (closing == Side::Bid) {
+                return Err("reduce-only: a resting conditional order would grow the position".into());
+            }
+            total = total.saturating_add(leg.base_lots.unwrap_or(held));
+        }
+        if total > held {
+            return Err(format!(
+                "the conditional orders firing on a {} add up to {total} lots, the position {held}",
+                if greater { "rise" } else { "fall" }
             ));
         }
     }
@@ -224,6 +353,8 @@ pub struct LiveSim {
     pub fill_usdc: f64,
     /// The simulation's program logs.
     pub logs: Vec<String>,
+    /// The legs on the market resting after; `None`: not read.
+    pub resting_after: Option<Vec<RestingLeg>>,
 }
 
 /// Proof that [`Gate::reserve`] cleared a transaction for one trader. Only this module can
@@ -269,6 +400,8 @@ impl<S: LiveSigner> LiveSigner for SimulateFirst<'_, S> {
             let check = &self.ticket.check;
             let market_orders =
                 market_orders(&bytes).map_err(|e| anyhow::anyhow!("refused to sign: {e}"))?;
+            let conditional_orders = conditional_orders(&bytes)
+                .map_err(|e| anyhow::anyhow!("refused to sign: {e}"))?;
             let sim = self
                 .sim
                 .simulate_exact(&bytes, check.trader, &check.symbol)
@@ -279,6 +412,8 @@ impl<S: LiveSigner> LiveSigner for SimulateFirst<'_, S> {
             let check = Check {
                 after: sim.position_after,
                 market_orders,
+                conditional_orders,
+                resting_after: sim.resting_after,
                 simulated_fill_usdc: sim.fill_usdc,
                 ..check.clone()
             };
@@ -522,6 +657,94 @@ pub fn market_orders(tx: &[u8]) -> Result<Vec<MarketOrder>, String> {
     Ok(out)
 }
 
+/// Every `PlacePositionConditionalOrder` in `tx`, wrapped in Flight's `proxy_instruction`,
+/// decoded. Refuses anything [`crate::privy::check`] refuses.
+pub fn conditional_orders(tx: &[u8]) -> Result<Vec<ConditionalOrder>, String> {
+    crate::privy::check(tx)?;
+    let d = crate::register::decode(tx).map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    for (program, data) in &d.instructions {
+        if *program != crate::register::FLIGHT {
+            continue;
+        }
+        let inner = crate::privy::proxied(data).ok_or("not a Flight proxy Ratchet sends")?;
+        if inner.get(..8) == Some(&crate::privy::PLACE_POSITION_CONDITIONAL_ORDER[..]) {
+            out.push(decode_conditional_order(&inner[8..])?);
+        }
+    }
+    Ok(out)
+}
+
+/// A borsh `PlacePositionConditionalOrderData`.
+fn decode_conditional_order(data: &[u8]) -> Result<ConditionalOrder, String> {
+    let mut r = Reader(data);
+    let asset_id = u32::from_le_bytes(r.take(4)?.try_into().expect("4"));
+    let leg = |r: &mut Reader| -> Result<Option<TriggerLeg>, String> {
+        if !r.tag()? {
+            return Ok(None);
+        }
+        let greater_than = match r.u8()? {
+            0 => true,
+            1 => false,
+            d => return Err(format!("bad trigger direction {d}")),
+        };
+        let side = match r.u8()? {
+            0 => Side::Bid,
+            1 => Side::Ask,
+            s => return Err(format!("bad side {s}")),
+        };
+        if r.u8()? != 0 {
+            return Err("a conditional order that isn't immediate-or-cancel".into());
+        }
+        Ok(Some(TriggerLeg {
+            greater_than,
+            side,
+            trigger: r.u64()?,
+            execution: r.u64()?,
+        }))
+    };
+    let greater = leg(&mut r)?;
+    let less = leg(&mut r)?;
+    let base_lots = if r.tag()? { Some(r.u64()?) } else { None };
+    let percent = if r.tag()? { Some(r.u8()?) } else { None };
+    if !r.0.is_empty() {
+        return Err("trailing bytes after a conditional order".into());
+    }
+    Ok(ConditionalOrder {
+        asset_id,
+        greater,
+        less,
+        base_lots,
+        percent,
+    })
+}
+
+struct Reader<'a>(&'a [u8]);
+
+impl Reader<'_> {
+    fn take(&mut self, n: usize) -> Result<&[u8], String> {
+        if self.0.len() < n {
+            return Err("short instruction data".into());
+        }
+        let (a, b) = self.0.split_at(n);
+        self.0 = b;
+        Ok(a)
+    }
+    fn u8(&mut self) -> Result<u8, String> {
+        Ok(self.take(1)?[0])
+    }
+    fn u64(&mut self) -> Result<u64, String> {
+        Ok(u64::from_le_bytes(self.take(8)?.try_into().expect("8")))
+    }
+    fn tag(&mut self) -> Result<bool, String> {
+        match self.u8()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            t => Err(format!("bad option tag {t}")),
+        }
+    }
+}
+
 /// A borsh `OrderPacket`. Only immediate-or-cancel (variant 2) is decoded.
 fn decode_market_order(packet: &[u8]) -> Result<MarketOrder, String> {
     struct R<'a>(&'a [u8]);
@@ -634,6 +857,8 @@ pub struct Attempt<'a> {
     pub ixs: Vec<Instruction>,
     /// Base lots on chain, read right before.
     pub before: i64,
+    /// The Phoenix asset id of the transaction's market.
+    pub asset_id: u32,
     pub notional_bound_usdc: f64,
 }
 
@@ -695,6 +920,7 @@ pub async fn prepare<W: Wire>(
         .map_err(|e| Outcome::refused(format!("couldn't read a blockhash: {e:#}")))?;
     let unsigned = crate::landing::wire(&live_transaction(&a.ixs, a.signer, blockhash));
     let market_orders = market_orders(&unsigned).map_err(Outcome::refused)?;
+    let conditional_orders = conditional_orders(&unsigned).map_err(Outcome::refused)?;
     let sim = wire
         .simulate(&unsigned, a.trader, &symbol)
         .await
@@ -710,6 +936,9 @@ pub async fn prepare<W: Wire>(
         after: sim.position_after,
         close_lots,
         market_orders,
+        asset_id: a.asset_id,
+        conditional_orders,
+        resting_after: sim.resting_after,
         notional_bound_usdc: a.notional_bound_usdc,
         simulated_fill_usdc: sim.fill_usdc,
     };
