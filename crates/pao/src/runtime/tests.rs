@@ -562,6 +562,7 @@ async fn a_scale_out_ladder_takes_each_level_once_on_the_demo_tape() {
             symbol: "SOL".into(),
             side: PositionSide::Short,
             legs: vec![(6180, 241), (6172, 120)],
+            cancel: Vec::new(),
         }
     );
     let closes: Vec<u64> = sims[1..]
@@ -3100,5 +3101,293 @@ async fn a_ratchet_the_network_failed_to_send_is_tried_again() {
     assert_eq!(
         (order.state, order.detail.as_str()),
         (OrderState::Armed, "native stop at 59.67")
+    );
+}
+
+fn confirmed() -> crate::live::Outcome {
+    crate::live::Outcome {
+        signature: Some("5ig".into()),
+        status: Some("confirmed".into()),
+        refused: None,
+        error: None,
+        retry: false,
+    }
+}
+
+fn sol(slot: u64, mark_price: f64) -> MarkTick {
+    MarkTick {
+        symbol: "SOL".into(),
+        slot,
+        slot_index: 0,
+        mark_price,
+    }
+}
+
+fn last_view(rx: &mut broadcast::Receiver<Published>, id: &str) -> OrderView {
+    newer_view(rx, id).expect("an order event")
+}
+
+fn newer_view(rx: &mut broadcast::Receiver<Published>, id: &str) -> Option<OrderView> {
+    let mut order = None;
+    while let Ok(p) = rx.try_recv() {
+        if let Event::Order { order: o } = p.event
+            && o.order_id == id
+        {
+            order = Some(o);
+        }
+    }
+    order
+}
+
+/// A live trailing stop over the trader's stop #3 at 60.06 on a 16-lot SOL short. It arms
+/// over it at 59.60 (nothing placed) and opens; then the chain shows `position` lots and the next read
+/// hands it to the order at the same mark. Returns what it sent and its last state.
+async fn trailing_after(position: i64, placed: crate::live::Outcome) -> (Vec<Tx>, OrderView) {
+    let mut fake = Fake::new(true);
+    fake.live = true;
+    fake.placed = Some(placed);
+    fake.info.get_mut().positions = BTreeMap::from([("SOL".to_string(), -16)]);
+    fake.info.get_mut().stops = BTreeMap::from([("SOL".to_string(), vec![(3, 6006)])]);
+    let fake = Rc::new(fake);
+    let (mut world, mut rx) = live_world(fake.clone());
+    let id = world
+        .add(
+            NewOrder {
+                simulate: false,
+                trader: DEMO_TRADER.into(),
+                symbol: "SOL".into(),
+                spec: OrderSpec::Trailing {
+                    trail_bps: 80,
+                    min_step_ticks: 5,
+                    min_interval_slots: 25,
+                    backstop_slots: 20,
+                },
+            },
+            0,
+        )
+        .await
+        .unwrap();
+    for k in 0..5 {
+        world.on_tick(&sol(1_000 + k, 59.60), 1_000).await;
+    }
+    assert!(
+        fake.sims.borrow().is_empty(),
+        "armed over the trader's stop"
+    );
+    let armed = last_view(&mut rx, &id);
+    assert_eq!(armed.state, OrderState::Armed);
+    fake.info
+        .borrow_mut()
+        .positions
+        .insert("SOL".into(), position);
+    world.on_tick(&sol(1_010, 59.60), 3_000).await;
+    let sims = fake.sims.borrow().clone();
+    (sims, newer_view(&mut rx, &id).unwrap_or(armed))
+}
+
+#[tokio::test]
+async fn a_trailing_stop_is_placed_again_for_the_lots_a_position_grew_by() {
+    let (sims, order) = trailing_after(-24, confirmed()).await;
+    assert_eq!(
+        sims,
+        vec![Tx::PlaceStop {
+            symbol: "SOL".into(),
+            side: PositionSide::Short,
+            trigger: 6006,
+            replace: Some(3),
+        }]
+    );
+    assert_eq!(order.state, OrderState::Armed, "{}", order.detail);
+}
+
+#[tokio::test]
+async fn a_trailing_stop_whose_grown_position_is_over_the_cap_stops_and_says_why() {
+    let (sims, order) = trailing_after(
+        -24,
+        crate::live::Outcome::refused(
+            "notional cap: could fill 15.42 USDC, the cap is 15.00".into(),
+        ),
+    )
+    .await;
+    assert_eq!(sims.len(), 1);
+    assert_eq!(
+        (order.state, order.detail.as_str()),
+        (
+            OrderState::Error,
+            "stopped: a later send wasn't placed: notional cap: could fill 15.42 USDC, the cap \
+             is 15.00. What it placed before stays on Phoenix"
+        )
+    );
+}
+
+#[tokio::test]
+async fn a_trailing_stop_leaves_its_stop_alone_when_the_position_shrinks() {
+    let (sims, order) = trailing_after(-8, confirmed()).await;
+    assert_eq!(sims, vec![]);
+    assert_eq!(order.state, OrderState::Armed, "{}", order.detail);
+}
+
+#[tokio::test]
+async fn a_trailing_stop_on_a_closed_position_is_done_and_says_its_stop_stays() {
+    let (sims, order) = trailing_after(0, confirmed()).await;
+    assert_eq!(sims, vec![]);
+    assert_eq!(
+        (order.state, order.detail.as_str()),
+        (
+            OrderState::Done,
+            "the SOL position is closed: nothing left to protect. Its stop at 60.06 stays on \
+             Phoenix: cancel it there, or it acts on the next SOL position"
+        )
+    );
+}
+
+#[tokio::test]
+async fn a_trailing_stop_on_a_flipped_position_stops_with_an_error() {
+    let (sims, order) = trailing_after(5, confirmed()).await;
+    assert_eq!(sims, vec![]);
+    assert_eq!(
+        (order.state, order.detail.as_str()),
+        (
+            OrderState::Error,
+            "the SOL position flipped to 5 lots: this stop was for the other side and stops. \
+             Its stop at 60.06 stays on Phoenix: cancel it there"
+        )
+    );
+}
+
+/// A live take-profit ladder on the 482-lot SOL long: half at 62, half at 64, placed as two
+/// legs at the first mark. Returns the fake, the world, its events and the order id.
+async fn live_ladder() -> (
+    Rc<Fake>,
+    World<Fake>,
+    broadcast::Receiver<Published>,
+    String,
+) {
+    let mut fake = Fake::new(true);
+    fake.live = true;
+    fake.placed = Some(confirmed());
+    let fake = Rc::new(fake);
+    let (mut world, rx) = live_world(fake.clone());
+    let id = world
+        .add(
+            NewOrder {
+                simulate: false,
+                trader: DEMO_TRADER.into(),
+                symbol: "SOL".into(),
+                spec: OrderSpec::ScaleOut {
+                    levels: vec![
+                        ScaleLevel {
+                            price: 62.0,
+                            pct: 50,
+                        },
+                        ScaleLevel {
+                            price: 64.0,
+                            pct: 50,
+                        },
+                    ],
+                },
+            },
+            0,
+        )
+        .await
+        .unwrap();
+    world.on_tick(&sol(1_000, 59.60), 1_000).await;
+    assert_eq!(
+        *fake.sims.borrow(),
+        vec![Tx::PlaceTakeProfits {
+            symbol: "SOL".into(),
+            side: PositionSide::Long,
+            legs: vec![(6200, 241), (6400, 241)],
+            cancel: vec![],
+        }]
+    );
+    (fake, world, rx, id)
+}
+
+#[tokio::test]
+async fn take_profit_legs_are_cancelled_and_placed_again_scaled_to_a_shrunk_position() {
+    let (fake, mut world, mut rx, id) = live_ladder().await;
+    {
+        let mut info = fake.info.borrow_mut();
+        info.positions.insert("SOL".into(), 200);
+        info.take_profits
+            .insert("SOL".into(), vec![(2, 6200, Some(241))]);
+    }
+    // One leg isn't on chain in this read: nothing is re-placed until both are seen.
+    world.on_tick(&sol(1_010, 59.60), 3_000).await;
+    assert_eq!(fake.sims.borrow().len(), 1);
+    fake.info.borrow_mut().take_profits.insert(
+        "SOL".into(),
+        vec![(2, 6200, Some(241)), (4, 6400, Some(241))],
+    );
+    world.on_tick(&sol(1_020, 59.60), 5_000).await;
+    assert_eq!(
+        fake.sims.borrow()[1..],
+        [Tx::PlaceTakeProfits {
+            symbol: "SOL".into(),
+            side: PositionSide::Long,
+            legs: vec![(6200, 100), (6400, 100)],
+            cancel: vec![2, 4],
+        }]
+    );
+    // Placed: the ladder carries on with the smaller legs, and doesn't re-place them again.
+    fake.info.borrow_mut().take_profits.insert(
+        "SOL".into(),
+        vec![(5, 6200, Some(100)), (6, 6400, Some(100))],
+    );
+    world.on_tick(&sol(1_030, 59.60), 7_000).await;
+    assert_eq!(fake.sims.borrow().len(), 2);
+    let order = last_view(&mut rx, &id);
+    assert_eq!(order.state, OrderState::Armed, "{}", order.detail);
+}
+
+#[tokio::test]
+async fn take_profit_legs_stay_when_the_position_grows() {
+    let (fake, mut world, mut rx, id) = live_ladder().await;
+    {
+        let mut info = fake.info.borrow_mut();
+        info.positions.insert("SOL".into(), 600);
+        info.take_profits.insert(
+            "SOL".into(),
+            vec![(2, 6200, Some(241)), (4, 6400, Some(241))],
+        );
+    }
+    world.on_tick(&sol(1_010, 59.60), 3_000).await;
+    assert_eq!(fake.sims.borrow().len(), 1);
+    let order = last_view(&mut rx, &id);
+    assert_eq!(order.state, OrderState::Armed, "{}", order.detail);
+}
+
+#[tokio::test]
+async fn a_take_profit_ladder_on_a_closed_position_is_done_and_says_its_legs_stay() {
+    let (fake, mut world, mut rx, id) = live_ladder().await;
+    fake.info.borrow_mut().positions.insert("SOL".into(), 0);
+    world.on_tick(&sol(1_010, 59.60), 3_000).await;
+    assert_eq!(fake.sims.borrow().len(), 1);
+    let order = last_view(&mut rx, &id);
+    assert_eq!(
+        (order.state, order.detail.as_str()),
+        (
+            OrderState::Done,
+            "the SOL position is closed: the take-profit ladder stops. Its legs stay on \
+             Phoenix: cancel them there, or they act on the next SOL position"
+        )
+    );
+}
+
+#[tokio::test]
+async fn a_take_profit_ladder_on_a_flipped_position_stops_with_an_error() {
+    let (fake, mut world, mut rx, id) = live_ladder().await;
+    fake.info.borrow_mut().positions.insert("SOL".into(), -30);
+    world.on_tick(&sol(1_010, 59.60), 3_000).await;
+    assert_eq!(fake.sims.borrow().len(), 1);
+    let order = last_view(&mut rx, &id);
+    assert_eq!(
+        (order.state, order.detail.as_str()),
+        (
+            OrderState::Error,
+            "the SOL position flipped to -30 lots: the take-profit ladder was for the other \
+             side and stops. Its legs stay on Phoenix: cancel them there"
+        )
     );
 }

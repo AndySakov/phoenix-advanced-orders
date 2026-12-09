@@ -237,6 +237,37 @@ impl ScaleOut {
         })
     }
 
+    /// Scales `id`'s unfired chunks down to `open` lots in all, keeping their proportions, when
+    /// they add up to more: a level that fires after the position shrank closes its share of
+    /// what is left, not of what was there. Only between firings (nothing owed, no close out).
+    /// Returns whether the chunks changed.
+    pub fn shrink_to(&mut self, id: &str, open: u64) -> bool {
+        let Some(run) = self.runs.get_mut(id) else {
+            return false;
+        };
+        if run.done || run.owed > 0 || run.sent.is_some() {
+            return false;
+        }
+        let unfired: u128 = run
+            .chunks
+            .iter()
+            .zip(&run.fired)
+            .filter(|(_, f)| !**f)
+            .map(|(c, _)| u128::from(*c))
+            .sum();
+        let open = u128::from(open);
+        if unfired <= open {
+            return false;
+        }
+        let mut cumulative = 0u128;
+        for (c, _) in run.chunks.iter_mut().zip(&run.fired).filter(|(_, f)| !**f) {
+            let before = open * cumulative / unfired;
+            cumulative += u128::from(*c);
+            *c = u64::try_from(open * cumulative / unfired - before).expect("at most open");
+        }
+        true
+    }
+
     /// Ids of orders that owe lots or have a close out, in id order.
     pub fn pending(&self) -> Vec<String> {
         self.runs
@@ -415,6 +446,40 @@ mod tests {
             Some([Step::Close { base_lots, .. }]) => *base_lots,
             other => panic!("expected one close, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn shrinking_scales_the_unfired_chunks_to_the_position_between_firings_only() {
+        let mut s = armed(ladder(
+            PositionSide::Long,
+            100,
+            &[(150.0, 30), (160.0, 30), (175.0, 40)],
+        ));
+        assert!(
+            !s.shrink_to("sol-ladder", 100),
+            "not more than the position"
+        );
+        assert!(s.shrink_to("sol-ladder", 50));
+        assert_eq!(
+            s.unfired("sol-ladder")
+                .iter()
+                .map(|&(_, _, c)| c)
+                .collect::<Vec<_>>(),
+            vec![15, 15, 20]
+        );
+        s.on_mark(SOL, 10, 150.0);
+        assert!(!s.shrink_to("sol-ladder", 10), "a level's lots are owed");
+        assert_eq!(close_lots(s.on_position("sol-ladder", 11, 50)), 15);
+        s.close_settled("sol-ladder", 12);
+        s.on_position("sol-ladder", 12, 35);
+        assert!(s.shrink_to("sol-ladder", 7));
+        assert_eq!(
+            s.unfired("sol-ladder")
+                .iter()
+                .map(|&(_, _, c)| c)
+                .collect::<Vec<_>>(),
+            vec![3, 4]
+        );
     }
 
     #[test]

@@ -117,6 +117,14 @@ For a listed trader, every transaction the runtime wants to send goes through th
 6. The exact transaction is simulated, reading the position after, the fill and the trader's conditional-orders account after.
 7. `live::check_limits`, then `Gate::send` checks everything again with the rate limit and the in-flight check. Only then does landing sign and send.
 
+When the position changes under an armed order (each live re-read, every 2 s):
+
+| Order | Grows | Shrinks | Closed | Flipped |
+|---|---|---|---|---|
+| Trailing stop (and auto-protect's) | The stop is placed again at its trigger, sized for the whole position, at most once per ratchet interval. The send goes through every check above, so a fill over the cap is refused and the order stops with the refusal. A stop the order took over (possibly 100% of the position) counts as covering the position it was armed on. | Nothing: Phoenix fills a stop only up to the position. | Done; the stop stays on Phoenix. | Error; the stop stays on Phoenix. |
+| Scale-out | Nothing: each leg was checked against the cap when placed and fills at most its lots. | Once every unfired leg is seen on chain, they are cancelled and placed again in one transaction, scaled to the position, so the first to fire can't take more than its share. | Done; the legs stay on Phoenix. | Error; the legs stay on Phoenix. |
+| Bracket, breakeven, cross stop | Not followed: the next placement (a bracket's ratchet) sizes at the position then. | Nothing. | Not followed. | Not followed. |
+
 ## The limits and their refusal messages
 
 A refusal is logged (`live: not sent: …` in the Fly logs) and shows on the transaction in the app as `Live: not sent: <reason>`. Arming a live order waits for its first send (up to 45 s): the order is `placing` and is not listed until that send lands, then it is `armed` and shows in Open orders. If the first send is refused or fails, the arm answers 422 `couldn't place it: <reason>`, the order ends `not_placed` and is never listed; the attempt stays in the transactions. If a later send of a placed order (a ratchet) is refused or fails, the order ends in `error` with `stopped: a later send wasn't placed: <reason>. What it placed before stays on Phoenix`. A failed check before sending names Phoenix only when Phoenix's program log shows the failure; a transaction-level error (Ratchet's fee payer, the blockhash) says so instead. While a send is landing the order says it is waiting for the chain, and it names its stop on Phoenix only once the chain confirms it. The app keeps each trader's last 200 events (`GET /api/events?trader=`), so a reloaded page still shows them. The reasons are:

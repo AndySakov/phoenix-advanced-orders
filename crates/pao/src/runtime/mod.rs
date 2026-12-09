@@ -370,6 +370,7 @@ pub struct TraderInfo {
     pub subaccount_index: u8,
     pub positions: BTreeMap<String, i64>,
     pub stops: BTreeMap<String, Vec<(u8, u64)>>,
+    pub take_profits: TakeProfits,
     /// Base lots and Phoenix's `virtual_quote_lot_position` by symbol, both from the same
     /// account read: the entry cost the drawdown guard measures PnL from. `positions` moves
     /// with simulated fills; this doesn't. Empty if the source doesn't carry it.
@@ -378,6 +379,10 @@ pub struct TraderInfo {
     /// take-profit creates it first.
     pub conditional_orders: bool,
 }
+
+/// Live take-profit-only orders by symbol (index, trigger ticks, base lots; `None`: sized as a
+/// percent) on the side of the position.
+pub type TakeProfits = BTreeMap<String, Vec<(u8, u64, Option<u64>)>>;
 
 /// A transaction an order needs.
 #[derive(Clone, Debug, PartialEq)]
@@ -408,11 +413,13 @@ pub enum Tx {
         mark: u64,
         client_order_id: u128,
     },
-    /// Native take-profit legs, one per (trigger ticks, base lots), in one transaction.
+    /// Native take-profit legs, one per (trigger ticks, base lots), in one transaction,
+    /// after cancelling the orders at the indexes in `cancel`.
     PlaceTakeProfits {
         symbol: String,
         side: PositionSide,
         legs: Vec<(u64, u64)>,
+        cancel: Vec<u8>,
     },
 }
 
