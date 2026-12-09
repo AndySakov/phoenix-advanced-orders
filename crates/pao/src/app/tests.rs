@@ -44,8 +44,16 @@ fn auth_with(
     owner_now: Arc<Mutex<solana_pubkey::Pubkey>>,
     lookups: Arc<std::sync::atomic::AtomicUsize>,
 ) -> Arc<auth::Auth> {
+    Arc::new(auth_keyed(clock, owner_now, lookups))
+}
+
+fn auth_keyed(
+    clock: Arc<std::sync::atomic::AtomicU64>,
+    owner_now: Arc<Mutex<solana_pubkey::Pubkey>>,
+    lookups: Arc<std::sync::atomic::AtomicUsize>,
+) -> auth::Auth {
     let wallets = owner_now.clone();
-    Arc::new(auth::Auth::new(
+    auth::Auth::new(
         Arc::new(move |t| {
             lookups.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let o = *owner_now.lock().unwrap();
@@ -69,7 +77,7 @@ fn auth_with(
             })
         }),
         Arc::new(move || clock.load(std::sync::atomic::Ordering::SeqCst)),
-    ))
+    )
 }
 
 fn test_auth() -> Arc<auth::Auth> {
@@ -2141,4 +2149,38 @@ async fn a_restart_keeps_the_fees_ledger_and_who_placed_each_order() {
     let (_, body) = call(&app, "GET", "/api/fees", None).await;
     assert_eq!(body["fills"], 1);
     assert_eq!(body["simulated_builder_fees_usdc"], 0.521041);
+}
+
+/// The challenge key outlives a restart, but the used nonces don't: a challenge issued
+/// before the restart is refused, so a captured sign-in can't be replayed.
+#[tokio::test]
+async fn a_challenge_issued_before_a_restart_is_refused() {
+    let clock = Arc::new(std::sync::atomic::AtomicU64::new(1_800_000_000_000));
+    let owner_now = Arc::new(Mutex::new(owner().pubkey()));
+    let app = |key: [u8; 32]| {
+        router(
+            AppState::new(
+                APP_KEY.parse().unwrap(),
+                Access::new([127, 0, 0, 1].into(), 8400, &[PUBLIC.into()]),
+                crate::runtime::testing::spawn_runtime().0,
+            )
+            .with_auth(Arc::new(
+                auth_keyed(clock.clone(), owner_now.clone(), Arc::default()).with_key(key),
+            )),
+            std::path::Path::new("/nonexistent"),
+        )
+    };
+    let before = app([5; 32]);
+    let (_, c) = challenge(&before, &owner().pubkey().to_string()).await;
+    assert_eq!(sign_in(&before, &owner(), &c).await.0, StatusCode::OK);
+    clock.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let after = app([5; 32]);
+    let (status, body, _) = sign_in(&after, &owner(), &c).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        body["error"],
+        "this sign-in request was issued before the server restarted: start again"
+    );
+    let (_, fresh) = challenge(&after, &owner().pubkey().to_string()).await;
+    assert_eq!(sign_in(&after, &owner(), &fresh).await.0, StatusCode::OK);
 }
