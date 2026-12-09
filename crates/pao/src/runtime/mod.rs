@@ -467,6 +467,12 @@ pub trait Shadow {
     async fn execute(&self, who: &TraderInfo, tx: &Tx) -> SimResult {
         self.simulate(who, tx).await
     }
+    /// How `trader`'s send `signature`, which might still land, settled once it has:
+    /// `Some(true)` landed (and didn't fail), `Some(false)` never will or failed; `None` not
+    /// yet.
+    async fn resolved(&self, _trader: Pubkey, _signature: &str) -> Option<bool> {
+        None
+    }
     /// Whether [`Shadow::execute`] sends for `trader` for real.
     fn is_live(&self, _trader: &Pubkey) -> bool {
         false
@@ -519,6 +525,7 @@ enum Cmd {
         oneshot::Sender<Result<DemoStarted, String>>,
     ),
     Watch(Pubkey),
+    DemoAdd(String, NewOrder, oneshot::Sender<Result<String, String>>),
 }
 
 type Views = Arc<Mutex<BTreeMap<String, OrderView>>>;
@@ -692,6 +699,14 @@ impl Runtime {
     ) -> Result<DemoStarted, String> {
         let (reply, rx) = oneshot::channel();
         self.send(Cmd::Demo(trader, speed, reply))?;
+        rx.await.map_err(|_| stopped())?
+    }
+
+    /// Arms `order` in the running demo `session`, on its trader and simulated: only that
+    /// session's subscribers see it.
+    pub async fn add_demo_order(&self, session: &str, order: NewOrder) -> Result<String, String> {
+        let (reply, rx) = oneshot::channel();
+        self.send(Cmd::DemoAdd(session.to_string(), order, reply))?;
         rx.await.map_err(|_| stopped())?
     }
 

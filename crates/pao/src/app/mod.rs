@@ -35,7 +35,6 @@ use tower_http::services::ServeDir;
 use types::*;
 
 pub const DEFAULT_PORT: u16 = 8400;
-pub const GH_PAGES_ORIGIN: &str = "https://andysakov.github.io";
 pub const LANDING_ORIGIN: &str = "https://ratchet.teminife.com";
 const MAX_BODY: usize = 16 * 1024;
 const MAX_DEMOS: usize = 4;
@@ -102,7 +101,7 @@ impl Access {
         if !bind.is_loopback() && !bind.is_unspecified() {
             hosts.push(SocketAddr::new(bind, port).to_string());
         }
-        let mut origins = vec![GH_PAGES_ORIGIN.to_string(), LANDING_ORIGIN.to_string()];
+        let mut origins = vec![LANDING_ORIGIN.to_string()];
         for h in public_hosts {
             hosts.push(h.clone());
             origins.push(format!("https://{h}"));
@@ -248,6 +247,7 @@ pub fn router(state: AppState, web_dir: &std::path::Path) -> Router {
         .route("/api/orders", post(create_order).get(list_orders))
         .route("/api/orders/{id}", delete(cancel_order))
         .route("/api/demo", post(demo))
+        .route("/api/demo/{session}/orders", post(demo_order))
         .route("/api/stream", get(stream))
         .route("/api/events", get(trader_events))
         .route("/api/fees", get(fees))
@@ -348,8 +348,9 @@ fn cors(access: Arc<Access>) -> CorsLayer {
         .allow_headers([
             header::CONTENT_TYPE,
             header::HeaderName::from_static(alerts::TOKEN_HEADER),
-            header::HeaderName::from_static(auth::SESSION_HEADER),
         ])
+        // The owner's session cookie goes with requests from these origins only.
+        .allow_credentials(true)
 }
 
 const USAGE: &str =
@@ -711,7 +712,7 @@ async fn create_order(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     req.trader = pubkey(&req.trader, "trader")?.to_string();
     // Every trader, live or simulated: nobody arms on an account they can't sign for.
-    state.auth.require(&headers, &req.trader)?;
+    state.auth.require(&headers, &req.trader).await?;
     // Until a trader is live (RATCHET_LIVE_TRADERS, or RATCHET_LIVE_ALL), its orders are
     // simulated whatever the request says.
     if !state.is_live(&req.trader) {
@@ -765,11 +766,38 @@ struct TraderQuery {
     trader: Option<String>,
 }
 
+/// A trader's orders, for its owner; nobody else sees them.
 async fn list_orders(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Query(q): Query<TraderQuery>,
-) -> Json<Vec<OrderView>> {
-    Json(state.runtime.list_orders(q.trader.as_deref()))
+) -> Result<Json<Vec<OrderView>>, ApiError> {
+    let t = pubkey(
+        q.trader.as_deref().ok_or_else(|| bad("give trader="))?,
+        "trader",
+    )?
+    .to_string();
+    if !state.auth.is_owner(&headers, &t).await {
+        return Ok(Json(vec![]));
+    }
+    Ok(Json(state.runtime.list_orders(Some(&t))))
+}
+
+/// What someone who isn't the trader's owner sees of one of its events: marks, and each
+/// transaction's outcome without its order id, trigger price or error text. Orders and their
+/// steps carry trigger prices, so they aren't shown at all.
+fn public_view(mut e: serde_json::Value) -> Option<serde_json::Value> {
+    match e.get("type").and_then(|t| t.as_str()) {
+        Some("mark") => Some(e),
+        Some("sim") => {
+            let o = e.as_object_mut()?;
+            o.insert("order_id".into(), json!(""));
+            o.insert("stop_after".into(), serde_json::Value::Null);
+            o.insert("error".into(), serde_json::Value::Null);
+            Some(e)
+        }
+        _ => None,
+    }
 }
 
 async fn cancel_order(
@@ -784,7 +812,7 @@ async fn cancel_order(
         .into_iter()
         .find(|o| o.order_id == id)
         .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("no order {id}")))?;
-    state.auth.require(&headers, &order.trader)?;
+    state.auth.require(&headers, &order.trader).await?;
     state
         .runtime
         .cancel_order(&id)
@@ -837,17 +865,62 @@ async fn demo(
     Ok(Json(json!({ "session_id": started.session_id })))
 }
 
+#[derive(Deserialize)]
+struct DemoOrder {
+    symbol: String,
+    #[serde(flatten)]
+    spec: OrderSpec,
+}
+
+/// Arms a visitor's own order in their running demo: simulated against the replay, on the
+/// demo's trader, seen only on that session's stream.
+async fn demo_order(
+    State(state): State<AppState>,
+    Path(session): Path<String>,
+    Json(req): Json<DemoOrder>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    validate(&req.spec).map_err(bad)?;
+    let symbol = req.symbol.trim().to_ascii_uppercase();
+    if symbol.is_empty() {
+        return Err(bad("symbol is empty"));
+    }
+    let id = state
+        .runtime
+        .add_demo_order(
+            &session,
+            NewOrder {
+                trader: String::new(),
+                symbol,
+                spec: req.spec,
+                simulate: true,
+            },
+        )
+        .await
+        .map_err(|e| ApiError(StatusCode::UNPROCESSABLE_ENTITY, e))?;
+    Ok(Json(
+        json!({ "order_id": id, "live": false, "simulate": true }),
+    ))
+}
+
 /// A trader's last [`events::KEPT`] events, oldest first, as the stream sent them, each with
 /// `at_ms`.
 async fn trader_events(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Query(q): Query<TraderQuery>,
 ) -> Result<Json<Vec<serde_json::Value>>, ApiError> {
     let t = pubkey(
         q.trader.as_deref().ok_or_else(|| bad("give trader="))?,
         "trader",
-    )?;
-    Ok(Json(state.history.lock().expect("lock").of(&t.to_string())))
+    )?
+    .to_string();
+    let owner = state.auth.is_owner(&headers, &t).await;
+    let all = state.history.lock().expect("lock").of(&t);
+    Ok(Json(if owner {
+        all
+    } else {
+        all.into_iter().filter_map(public_view).collect()
+    }))
 }
 
 #[derive(Deserialize)]
@@ -859,6 +932,7 @@ struct StreamQuery {
 async fn stream(
     State(state): State<AppState>,
     Extension(client): Extension<limit::Client>,
+    headers: HeaderMap,
     Query(q): Query<StreamQuery>,
 ) -> Result<Sse<impl Stream<Item = Result<SseEvent, Infallible>>>, ApiError> {
     let filter = match (q.trader, q.session) {
@@ -876,17 +950,42 @@ async fn stream(
             format!("{MAX_STREAMS} streams are open: try again shortly"),
         ),
     })?;
-    if let crate::runtime::Filter::Trader(t) = &filter {
-        state
-            .runtime
-            .watch_trader(t.parse().expect("checked above"));
-    }
+    // A demo session's events are its visitor's (its id is theirs alone); a trader's orders are
+    // its owner's, checked again at each event that isn't a mark (the owner read is cached), so
+    // signing out or an owner change takes effect on an open stream too. Everyone else sees
+    // marks and bare transactions.
+    let trader = match &filter {
+        crate::runtime::Filter::Trader(t) => {
+            state
+                .runtime
+                .watch_trader(t.parse().expect("checked above"));
+            Some(t.clone())
+        }
+        crate::runtime::Filter::Session(_) => None,
+    };
     let sub = state.runtime.subscribe(filter);
-    let s = futures::stream::unfold((sub, slot), |(mut sub, slot)| async move {
-        let e = sub.recv().await?;
-        let sse = SseEvent::default().data(serde_json::to_string(&e).expect("json"));
-        Some((Ok(sse), (sub, slot)))
-    });
+    let watcher = (state.auth.clone(), headers, trader);
+    let s = futures::stream::unfold(
+        (sub, slot, watcher),
+        |(mut sub, slot, watcher)| async move {
+            loop {
+                let e = serde_json::to_value(sub.recv().await?).expect("json");
+                let (auth, headers, trader) = &watcher;
+                let e = match trader {
+                    Some(t)
+                        if e.get("type").and_then(|t| t.as_str()) != Some("mark")
+                            && !auth.is_owner(headers, t).await =>
+                    {
+                        public_view(e)
+                    }
+                    _ => Some(e),
+                };
+                let Some(e) = e else { continue };
+                let sse = SseEvent::default().data(e.to_string());
+                return Some((Ok(sse), (sub, slot, watcher)));
+            }
+        },
+    );
     Ok(Sse::new(s).keep_alive(KeepAlive::default()))
 }
 

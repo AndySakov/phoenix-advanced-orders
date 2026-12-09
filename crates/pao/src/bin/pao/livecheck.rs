@@ -343,6 +343,12 @@ pub async fn run(args: Vec<String>) -> anyhow::Result<()> {
                         after: sim.position_after,
                         close_lots: matches!(tx, Tx::Close { .. }).then_some(plan.base_lots),
                         market_orders: orders.clone(),
+                        asset_id: metadata
+                            .get_market(&plan.symbol)
+                            .map_or(u32::MAX, |m| m.asset_id),
+                        conditional_orders: pao::live::conditional_orders(&bytes)
+                            .unwrap_or_default(),
+                        resting_after: sim.resting_after.clone(),
                         notional_bound_usdc: shadow.notional_bound(tx, before.unsigned_abs())?,
                         simulated_fill_usdc: sim.fill_usdc,
                     };

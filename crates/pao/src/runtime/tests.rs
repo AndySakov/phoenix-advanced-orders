@@ -447,14 +447,21 @@ async fn a_demo_session_streams_the_replay_to_its_subscribers_only() {
         .unwrap_err();
     assert!(err.starts_with("couldn't read trader"), "{err}");
     let started = rt.start_demo(None, 1e5).await.unwrap();
-    assert_eq!(started.session_id, "demo-2");
+    assert!(
+        started.session_id.starts_with("demo-"),
+        "{}",
+        started.session_id
+    );
+    let sid = started.session_id.clone();
     let mut events = rt.subscribe(Filter::Session(started.session_id));
     let mut steps = Vec::new();
     let mut marks = 0;
     while let Some(e) = events.recv().await {
         match e {
             Event::Mark { .. } => marks += 1,
-            Event::Step { order_id, step, .. } => steps.push(format!("{order_id} {step}")),
+            Event::Step { order_id, step, .. } => {
+                steps.push(format!("{order_id} {step}").replace(&sid, "demo"))
+            }
             _ => {}
         }
     }
@@ -462,15 +469,15 @@ async fn a_demo_session_streams_the_replay_to_its_subscribers_only() {
     assert_eq!(
         steps,
         [
-            "demo-2 source",
-            "demo-2-ord-1 armed",
-            "demo-2-ord-2 fired",
-            "demo-2-ord-2 close",
-            "demo-2-ord-2 done",
-            "demo-2-ord-1 crossed",
-            "demo-2-ord-1 backstop",
-            "demo-2-ord-1 closed",
-            "demo-2 end",
+            "demo source",
+            "demo-ord-1 armed",
+            "demo-ord-2 fired",
+            "demo-ord-2 close",
+            "demo-ord-2 done",
+            "demo-ord-1 crossed",
+            "demo-ord-1 backstop",
+            "demo-ord-1 closed",
+            "demo end",
         ]
     );
     started.ended.await.unwrap();
@@ -2250,6 +2257,144 @@ async fn a_live_traders_unsent_close_doesnt_count_as_closed() {
     );
     let trader: Pubkey = DEMO_TRADER.parse().unwrap();
     assert_eq!(world.position(&trader, "SOL"), Some(482));
+}
+
+/// A ratchet's placement came back "sent, may still land" and then landed: the next ratchet
+/// replaces the stop it placed, rather than leaving it on Phoenix next to a new one.
+#[tokio::test]
+async fn a_placement_that_lands_late_is_the_stop_the_next_ratchet_replaces() {
+    let mut fake = Fake {
+        placed: Some(crate::live::Outcome {
+            signature: None,
+            status: Some(super::chain::SENDING.into()),
+            refused: None,
+            error: None,
+        }),
+        live: true,
+        ..Fake::new(true)
+    };
+    fake.info.get_mut().stops.clear();
+    fake.info.get_mut().positions = BTreeMap::from([("SOL".to_string(), -482)]);
+    let fake = Rc::new(fake);
+    let (mut world, _rx) = live_world(fake.clone());
+    world.add(trailing("SOL"), 0).await.unwrap();
+    let placements = || {
+        fake.sims
+            .borrow()
+            .iter()
+            .filter_map(|tx| match tx {
+                Tx::PlaceStop {
+                    trigger, replace, ..
+                } => Some((*trigger, *replace)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let tape = tape();
+    let mut ticks = tape.iter();
+    for (slot, tick) in ticks.by_ref() {
+        world.on_tick(tick, *slot).await;
+        if !placements().is_empty() {
+            break;
+        }
+    }
+    let (trigger, _) = placements()[0];
+    world
+        .on_landed(Landing {
+            trader: DEMO_TRADER.parse().unwrap(),
+            sim: SimResult {
+                ok: false,
+                error: Some("Live: sent, not confirmed".into()),
+                live: Some(crate::live::Outcome {
+                    signature: Some("5ig".into()),
+                    status: Some("sent".into()),
+                    refused: None,
+                    error: Some("5ig has no status yet and may still land".into()),
+                }),
+                ..SimResult::default()
+            },
+        })
+        .await;
+    // It lands: the chain shows it at index 3.
+    fake.info.borrow_mut().stops = BTreeMap::from([("SOL".to_string(), vec![(3, trigger)])]);
+    *fake.resolved.borrow_mut() = Some(true);
+    for (slot, tick) in ticks {
+        world.on_tick(tick, *slot).await;
+        if placements().len() > 1 {
+            break;
+        }
+    }
+    assert_eq!(placements()[1].1, Some(3), "{:?}", placements());
+}
+
+/// The read after a stop landed failed: the order waits for a read that finds the stop
+/// before it ratchets, and then replaces that stop, never cancelling by the index from before.
+#[tokio::test]
+async fn a_failed_read_after_a_landing_is_retried_before_the_next_ratchet() {
+    let mut fake = Fake {
+        placed: Some(crate::live::Outcome {
+            signature: None,
+            status: Some(super::chain::SENDING.into()),
+            refused: None,
+            error: None,
+        }),
+        ..Fake::new(true)
+    };
+    fake.info.get_mut().stops.clear();
+    fake.info.get_mut().positions = BTreeMap::from([("SOL".to_string(), -482)]);
+    let fake = Rc::new(fake);
+    let (mut world, _rx) = live_world(fake.clone());
+    world.add(trailing("SOL"), 0).await.unwrap();
+    let placements = || {
+        fake.sims
+            .borrow()
+            .iter()
+            .filter_map(|tx| match tx {
+                Tx::PlaceStop {
+                    trigger, replace, ..
+                } => Some((*trigger, *replace)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let tape = tape();
+    let mut ticks = tape.iter();
+    for (slot, tick) in ticks.by_ref() {
+        world.on_tick(tick, *slot).await;
+        if !placements().is_empty() {
+            break;
+        }
+    }
+    let (trigger, _) = placements()[0];
+    fake.info.borrow_mut().stops = BTreeMap::from([("SOL".to_string(), vec![(3, trigger)])]);
+    fake.failing_reads.set(1);
+    world
+        .on_landed(Landing {
+            trader: DEMO_TRADER.parse().unwrap(),
+            sim: SimResult {
+                ok: true,
+                live: Some(crate::live::Outcome {
+                    signature: Some("5ig".into()),
+                    status: Some("confirmed".into()),
+                    refused: None,
+                    error: None,
+                }),
+                ..SimResult::default()
+            },
+        })
+        .await;
+    for (slot, tick) in ticks {
+        world.on_tick(tick, *slot).await;
+        if placements().len() > 1 {
+            break;
+        }
+    }
+    assert_eq!(
+        placements().get(1).map(|p| p.1),
+        Some(Some(3)),
+        "{:?}",
+        placements()
+    );
 }
 
 /// A simulated order on a live trader is built and simulated like a live one and never sent:

@@ -107,7 +107,8 @@ pub struct SigStatus {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SendError {
-    /// The RPC answered with an error, so it did not forward the transaction.
+    /// Provably not forwarded: the connection failed before the request was written, or the
+    /// RPC's preflight (simulation or signature check) refused it. See [`classify`].
     Rejected(String),
     /// The RPC did not know the blockhash. Not forwarded either, but [`land`] still waits for
     /// proof of expiry before it builds another transaction.
@@ -449,25 +450,43 @@ pub async fn send_raw(url: &str, tx: &[u8]) -> Result<(), SendError> {
         .json(&body)
         .send()
         .await
-        .map_err(|e| SendError::Unknown(e.without_url().to_string()))?;
+        .map_err(|e| {
+            let e = e.without_url();
+            if e.is_connect() {
+                SendError::Rejected(format!("couldn't connect to the RPC: {e}"))
+            } else {
+                SendError::Unknown(e.to_string())
+            }
+        })?;
     let status = response.status();
     let v: Value = response
         .json()
         .await
         .map_err(|e| SendError::Unknown(format!("HTTP {status}: {}", e.without_url())))?;
     if let Some(e) = v.get("error") {
-        let message = e.to_string();
-        return Err(
-            if message.contains("BlockhashNotFound") || message.contains("Blockhash not found") {
-                SendError::BlockhashNotFound(message)
-            } else {
-                SendError::Rejected(message)
-            },
-        );
+        return Err(classify(e));
     }
     match v["result"].as_str() {
         Some(_) => Ok(()),
         None => Err(SendError::Unknown(format!("HTTP {status}: no signature"))),
+    }
+}
+
+/// A `sendTransaction` JSON-RPC error. Only the preflight's own refusals prove the RPC
+/// didn't forward the transaction: -32002 (the simulation failed, including an unknown
+/// blockhash) and -32003 (a signature failed to verify). Anything else (an unhealthy node, a
+/// rate limit, a proxy's own error) may come after forwarding: [`SendError::Unknown`], settled
+/// by signature status.
+pub fn classify(error: &Value) -> SendError {
+    let message = error.to_string();
+    match error["code"].as_i64() {
+        Some(-32002)
+            if message.contains("BlockhashNotFound") || message.contains("Blockhash not found") =>
+        {
+            SendError::BlockhashNotFound(message)
+        }
+        Some(-32002 | -32003) => SendError::Rejected(message),
+        _ => SendError::Unknown(message),
     }
 }
 

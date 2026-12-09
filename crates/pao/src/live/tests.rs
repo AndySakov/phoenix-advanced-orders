@@ -36,6 +36,9 @@ fn close_check() -> Check {
             immediate_or_cancel: true,
             reduce_only: true,
         }],
+        asset_id: 0,
+        conditional_orders: Vec::new(),
+        resting_after: Some(Vec::new()),
         notional_bound_usdc: 10.0,
         simulated_fill_usdc: 9.9,
     }
@@ -267,6 +270,7 @@ impl FakeWire {
                 position_after: Some(position_after),
                 fill_usdc: 9.9,
                 logs: Vec::new(),
+                resting_after: Some(Vec::new()),
             },
             land: Ok(Landed {
                 signature: "5ig".into(),
@@ -296,11 +300,11 @@ impl Wire for FakeWire {
         self.land.clone().map_err(Into::into)
     }
 
-    async fn settled(&self, signature: &str, last_valid: u64) -> anyhow::Result<bool> {
+    async fn settled(&self, signature: &str, last_valid: u64) -> anyhow::Result<Option<bool>> {
         self.asked
             .borrow_mut()
             .push((signature.to_string(), last_valid));
-        Ok(*self.settled.borrow())
+        Ok(self.settled.borrow().then_some(true))
     }
 }
 
@@ -465,6 +469,7 @@ async fn execute_simulates_checks_and_lands_once_recording_the_signature() {
             tx: &tx,
             ixs: close_attempt_ixs(100).await,
             before: 482,
+            asset_id: 0,
             notional_bound_usdc: 10.0,
         },
     )
@@ -515,6 +520,7 @@ async fn execute_sends_nothing_when_the_simulation_fails_or_a_limit_refuses() {
                 tx: &tx,
                 ixs: close_attempt_ixs(100).await,
                 before,
+                asset_id: 0,
                 notional_bound_usdc: bound,
             },
         )
@@ -548,6 +554,7 @@ async fn a_landing_failure_is_reported_failed_not_landed() {
             tx: &tx,
             ixs: close_attempt_ixs(100).await,
             before: 482,
+            asset_id: 0,
             notional_bound_usdc: 10.0,
         },
     )
@@ -583,6 +590,7 @@ async fn a_send_that_may_still_land_blocks_the_trader_until_the_chain_settles_it
             tx: &tx,
             ixs: close_attempt_ixs(100).await,
             before: 482,
+            asset_id: 0,
             notional_bound_usdc: 10.0,
         },
     )
@@ -830,6 +838,152 @@ async fn a_trader_with_a_send_in_flight_is_not_released() {
         }),
     );
     assert!(gate.release(&wire, temi()).await);
+}
+
+/// A long's stop as Ratchet builds it: falling trigger, selling, sized in lots.
+fn stop_order(base_lots: u64) -> ConditionalOrder {
+    ConditionalOrder {
+        asset_id: 0,
+        greater: None,
+        less: Some(TriggerLeg {
+            greater_than: false,
+            side: Side::Ask,
+            trigger: 6_000,
+            execution: 5_880,
+        }),
+        base_lots: Some(base_lots),
+        percent: None,
+    }
+}
+
+fn stop_check(order: ConditionalOrder, resting: Vec<RestingLeg>) -> Check {
+    Check {
+        after: Some(482),
+        close_lots: None,
+        market_orders: Vec::new(),
+        conditional_orders: vec![order],
+        resting_after: Some(resting),
+        ..close_check()
+    }
+}
+
+fn falling(base_lots: Option<u64>) -> RestingLeg {
+    RestingLeg {
+        greater_than: false,
+        bid: false,
+        base_lots,
+    }
+}
+
+#[test]
+fn a_conditional_order_is_checked_in_the_bytes() {
+    let ok = stop_check(stop_order(482), vec![falling(Some(482))]);
+    assert_eq!(check_limits(&config(), &ok), Ok(()));
+    let refused = |o: ConditionalOrder| {
+        check_limits(&config(), &stop_check(o, vec![falling(Some(1))])).unwrap_err()
+    };
+    let leg = stop_order(482).less.unwrap();
+    assert_eq!(
+        refused(ConditionalOrder {
+            asset_id: 1,
+            ..stop_order(482)
+        }),
+        "a conditional order for asset 1 in a SOL transaction (asset 0)"
+    );
+    assert_eq!(
+        refused(ConditionalOrder {
+            less: Some(TriggerLeg {
+                side: Side::Bid,
+                execution: 6_120,
+                ..leg
+            }),
+            ..stop_order(482)
+        }),
+        "reduce-only: a conditional Bid order would grow the position"
+    );
+    assert_eq!(
+        refused(ConditionalOrder {
+            less: Some(TriggerLeg {
+                greater_than: true,
+                ..leg
+            }),
+            ..stop_order(482)
+        }),
+        "a conditional order's trigger direction doesn't match its leg"
+    );
+    assert_eq!(
+        refused(ConditionalOrder {
+            less: Some(TriggerLeg {
+                execution: 6_100,
+                ..leg
+            }),
+            ..stop_order(482)
+        }),
+        "a conditional order executes at 6100 for a trigger at 6000: the limit is on the wrong side"
+    );
+    assert_eq!(
+        refused(ConditionalOrder {
+            greater: Some(TriggerLeg {
+                greater_than: true,
+                trigger: 5_900,
+                execution: 5_800,
+                ..leg
+            }),
+            ..stop_order(482)
+        }),
+        "a conditional order's rising trigger 5900 is not above its falling one 6000"
+    );
+    assert_eq!(
+        refused(stop_order(483)),
+        "reduce-only: a conditional order for 483 lots, the position 482"
+    );
+    assert_eq!(
+        refused(ConditionalOrder {
+            base_lots: None,
+            percent: Some(100),
+            ..stop_order(482)
+        }),
+        "notional cap: a conditional order sized as a percent of the position could fill more \
+         than the cap once the position grows"
+    );
+    assert_eq!(
+        refused(ConditionalOrder {
+            greater: None,
+            less: None,
+            ..stop_order(482)
+        }),
+        "a conditional order without a trigger"
+    );
+}
+
+#[test]
+fn the_legs_firing_the_same_way_add_up_to_the_position_at_most() {
+    let check = |resting| check_limits(&config(), &stop_check(stop_order(200), resting));
+    assert_eq!(check(vec![falling(Some(200)), falling(Some(282))]), Ok(()));
+    assert_eq!(
+        check(vec![falling(Some(200)), falling(Some(283))]),
+        Err("the conditional orders firing on a fall add up to 483 lots, the position 482".into())
+    );
+    assert_eq!(
+        check(vec![falling(Some(200)), falling(None)]),
+        Err("the conditional orders firing on a fall add up to 682 lots, the position 482".into())
+    );
+    // A take-profit ladder fires the other way and has its own 100%.
+    let rising = RestingLeg {
+        greater_than: true,
+        ..falling(Some(482))
+    };
+    assert_eq!(check(vec![falling(Some(482)), rising]), Ok(()));
+    assert_eq!(
+        check(vec![
+            falling(Some(200)),
+            RestingLeg {
+                bid: true,
+                ..falling(Some(1))
+            }
+        ]),
+        Err("reduce-only: a resting conditional order would grow the position".into())
+    );
 }
 
 mod restart {

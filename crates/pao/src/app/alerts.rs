@@ -342,10 +342,11 @@ async fn dispatch(alerts: Alerts, mut rx: broadcast::Receiver<Published>) {
 }
 
 impl Alerts {
-    /// A trader's alerts change only with its owner's session; a demo session's stay open.
-    fn owner_only(&self, headers: &HeaderMap, topic: &Topic) -> Result<(), ApiError> {
+    /// A trader's alerts are its owner's alone; a demo session's are its visitor's (the id is
+    /// theirs alone).
+    async fn owner_only(&self, headers: &HeaderMap, topic: &Topic) -> Result<(), ApiError> {
         match topic {
-            Topic::Trader(t) => self.auth.require(headers, t).map(|_| ()),
+            Topic::Trader(t) => self.auth.require(headers, t).await.map(|_| ()),
             Topic::Session(_) => Ok(()),
         }
     }
@@ -718,7 +719,7 @@ async fn register(
     Json(req): Json<RegisterRequest>,
 ) -> Result<Json<RegistrationView>, ApiError> {
     let topic = topic(req.trader.as_deref(), req.session.as_deref())?;
-    alerts.owner_only(&headers, &topic)?;
+    alerts.owner_only(&headers, &topic).await?;
     let webhook_url = req
         .webhook_url
         .as_deref()
@@ -821,7 +822,7 @@ async fn unregister(
     Query(q): Query<TopicQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let topic = topic(q.trader.as_deref(), q.session.as_deref())?;
-    alerts.owner_only(&headers, &topic)?;
+    alerts.owner_only(&headers, &topic).await?;
     let mut regs = alerts.regs.lock().expect("unpoisoned");
     if let Some(r) = regs.get(&topic)
         && !token_matches(r, header_token(&headers))
@@ -857,7 +858,7 @@ async fn test_alert(
     Json(req): Json<TestRequest>,
 ) -> Result<Json<TestResult>, ApiError> {
     let topic = topic(req.trader.as_deref(), req.session.as_deref())?;
-    alerts.owner_only(&headers, &topic)?;
+    alerts.owner_only(&headers, &topic).await?;
     let alert = Alert::new(
         &topic,
         AlertEvent::Test,
@@ -914,9 +915,11 @@ async fn test_alert(
 
 async fn stream(
     State(alerts): State<Alerts>,
+    headers: HeaderMap,
     Query(q): Query<TopicQuery>,
 ) -> Result<Sse<impl Stream<Item = Result<SseEvent, Infallible>>>, ApiError> {
     let topic = topic(q.trader.as_deref(), q.session.as_deref())?;
+    alerts.owner_only(&headers, &topic).await?;
     let rx = alerts.out.subscribe();
     let s = futures::stream::unfold((rx, topic), |(mut rx, topic)| async move {
         loop {

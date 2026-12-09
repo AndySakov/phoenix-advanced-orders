@@ -79,7 +79,15 @@ Expect `"mode":"live"` and `"live_traders":["27M9AcPRL32UngegXPuCDvW72m3dx43xRK4
 
 Every order carries `simulate`. A simulated order is built and simulated exactly like a live one and never sent, for any trader; its transactions carry `"simulated": true` and the app says "simulated". A trader that isn't live (not listed, and `RATCHET_LIVE_ALL` off) always gets `simulate: true`, whatever the request says; the app shows the Simulate toggle on and locked with "Live trading is opening soon. Orders here are simulated." A live trader's orders default to live, and its owner can switch Simulate on.
 
-Arming, cancelling and alert changes need the trader owner's session: `POST /api/auth/challenge { owner, trader }` returns a Sign In With Solana style message with a single-use nonce (5 minutes), the owner's wallet signs it, and `POST /api/auth/session { nonce, signature }` returns a token for that trader (30 minutes), sent as `x-ratchet-session`. The owner is read from chain at both steps. Viewing, the event stream and the demo stay open.
+Arming, cancelling and alert changes, a trader's alert stream, and its orders and order events need a sign-in of the wallet that owns the trader on chain:
+
+- `POST /api/auth/challenge { owner }` returns a Sign In With Solana style message and an HMAC over it (server key, drawn at start). Nothing is stored.
+- The wallet signs the message. `POST /api/auth/session { message, mac, signature }` checks the HMAC, the host, the 5-minute expiry, that the nonce is unused, and the ed25519 signature. Then it records the nonce as used and sets `ratchet_session`: an `HttpOnly; Secure; SameSite=Strict` cookie, good for 30 minutes, bound to the wallet and to the Origin that signed in.
+- `GET /api/auth/session` says who is signed in; `DELETE` signs out.
+- Each request checks the cookie, that it comes from the same Origin, and that the trader's on-chain owner (read at most 30 s earlier) is the signed-in wallet. One sign-in covers every trader the wallet owns, and an owner change ends access within 30 s.
+- CORS sends credentials only for the app's own host, `https://ratchet.teminife.com`, and pages on this machine.
+- Non-owners still get a trader's marks and its transactions' outcomes on `/api/stream` and `/api/events`, without order ids, orders, steps, trigger prices or error text. `/api/orders?trader=` is empty for them.
+- A demo session has an unguessable id. Its visitor arms their own simulated orders with `POST /api/demo/{session}/orders { symbol, kind, params }`, and only that session's stream shows them.
 
 ## Turning it off
 
@@ -100,12 +108,13 @@ Turning it off stops new sends only. Stops, brackets and take-profit legs alread
 For a listed trader, every transaction the runtime wants to send goes through these steps in order. Nothing is sent if any step fails.
 
 1. The trader is read fresh from chain: its position, its stops and whether its conditional-orders account exists (a stop placed in Phoenix's own UI creates it). Every later step uses this read, not the one from when the order was armed.
-2. The usual shadow simulation must pass. The trader's position authority must be its Privy wallet.
+2. A close is refused if this read holds fewer lots on its side than the read the order sized it from: Phoenix's keeper (a stop or take-profit) or the trader reduced it first, and closing from the older read would close that part twice.
+3. The usual shadow simulation must pass. The trader's position authority must be its Privy wallet.
    A ratchet cancels the stop it replaces only if that index is still one of the position's stops in this read. Otherwise (cancelled in Phoenix's UI, or filled) it places the new stop without a cancel, so it never cancels an order that took the index since.
-3. The instructions are rebuilt with the Privy wallet as signer and fee payer.
-4. `live::market_orders` decodes the bytes: Ratchet's Privy allowlist, one signer, and every market order reduce-only and IOC.
-5. The exact transaction is simulated, reading the position after and the fill.
-6. `live::check_limits`, then `Gate::send` checks everything again with the rate limit and the in-flight check. Only then does landing sign and send.
+4. The instructions are rebuilt with the Privy wallet as signer and fee payer. A stop (or a bracket) is sized in lots at the position in this read, not as 100% of the position when it fires, so it never fills more than the lots the notional cap was checked against, however the position grows.
+5. `live::market_orders` and `live::conditional_orders` decode the bytes: Ratchet's Privy allowlist, one signer, every market order reduce-only and IOC, and every conditional order checked as below.
+6. The exact transaction is simulated, reading the position after, the fill and the trader's conditional-orders account after.
+7. `live::check_limits`, then `Gate::send` checks everything again with the rate limit and the in-flight check. Only then does landing sign and send.
 
 ## The limits and their refusal messages
 
@@ -123,14 +132,21 @@ A refusal is logged (`live: not sent: …` in the Fly logs) and shows on the tra
 | A position must exist, on the order's side | `no SOL position to reduce`, `the order is for a Long position but the account holds … lots` |
 | Reduce-only, from the bytes | `reduce-only: a market order without the ReduceOnly flag`, `… that isn't immediate-or-cancel`, `reduce-only: a Bid order would grow a long position`, `reduce-only: a market order for N lots, the position M`, `reduce-only: the close is N lots, the position M` |
 | Reduce-only, from the simulation | `the simulation didn't return the position after`, `reduce-only: the position would flip from … to … lots`, `reduce-only: the position would grow from … to … lots` |
+| Conditional orders, from the bytes | `a conditional order for asset N in a SOL transaction (asset M)`, `a conditional order without a trigger`, `a conditional order's trigger direction doesn't match its leg`, `reduce-only: a conditional Bid order would grow the position`, `a conditional order executes at X for a trigger at Y: the limit is on the wrong side`, `a conditional order's rising trigger X is not above its falling one Y`, `reduce-only: a conditional order for N lots, the position M`, `notional cap: a conditional order sized as a percent of the position could fill more than the cap once the position grows` |
+| Conditional orders, from the simulation (only when the transaction places one) | `the simulation didn't return the conditional orders after`, `reduce-only: a resting conditional order would grow the position`, `the conditional orders firing on a fall add up to N lots, the position M` (the same for a rise: stops and take-profits each have their own 100%) |
+| A close sized from an older read | `the SOL position is N lots on chain, not the M this close was sized from: something else reduced it first; not closing from the older read` |
 | Notional cap (`RATCHET_LIVE_MAX_USDC`, default 15) | `notional cap: could fill X USDC, the cap is 15.00`, `notional cap: filled in simulation X USDC, the cap is 15.00` |
 | One send in flight per trader (any kind) | `a send is already in flight for this trader` |
 | 30 sends per trader in a rolling hour | `rate limit: 30 sends in the last hour` |
 | An earlier send that may still land | `an earlier send <signature> may still land; nothing else is sent for this trader until it shows on chain or its blockhash expires` |
 
+What Phoenix does with a leg bigger than the position, checked by simulation on mainnet (9 Dec, 27M9Ac, 16-lot SOL short, `mainnet_an_oversized_take_profit_leg`): it accepts the placement (a 960-lot take-profit on a 16-lot position) and, when the leg fires, fills only the position: the account ends flat, never flipped. So an oversized leg can't open a position, but on a ladder whose position shrank, the first leg to fire can close all of it.
+
+Stop numbering: a stop's index is its slot in the conditional-orders account, and slot 0 is never used (Phoenix's `can_fit_raw_index` refuses 0). Checked on recorded bytes (4jFc9m's stop is slot 1, read as index 1) and by simulating a cancel of the index Ratchet read on mainnet (46SPub, 9 Dec): that slot was inactive after.
+
 How the notional bound is worked out: a close is lots × mark × 1.01. A stop or bracket is the whole position × its highest trigger × 1.02. Take-profit legs are the sum of the legs × 1.02. So the cap applies to stops too: on a 10 USD position, a bracket whose take-profit sits more than about 47% above the mark is refused (10 × 1.47 × 1.02 is just over 15).
 
-If landing fails after the gate passed, the transaction shows `Live: <error>`. The status is `failed` when nothing landed: the RPC refused it (`the RPC refused …`), or the blockhash expired twice (`blockhash expired twice without landing: …`). The status is `sent` when no status came back in time (`… has no status yet and may still land; not resending`). Then the trader gets nothing else until that signature shows on chain or its blockhash expires, across restarts too. Landing runs off the runtime loop: while it runs, the order shows a `sending` step. After a send, the runtime reads the position from chain rather than from the simulation. When a stop or bracket lands, the order's next ratchet replaces the stop that landed (found in that read by its trigger), not the stop the trader had when the order was armed. A send that may still land (`sent`) is not reported to its order as failed: the order waits rather than act again. While a live trader has armed orders, the runtime reads it from chain again every 2 s, so a backstop never closes what Phoenix's keeper already filled, and a simulated fill is never counted as closed for a live trader.
+If landing fails after the gate passed, the transaction shows `Live: <error>`. The status is `failed` when nothing landed: the RPC provably didn't forward it, or the blockhash expired twice (`blockhash expired twice without landing: …`). Only two answers prove the RPC didn't forward a transaction: the connection failed before the request was written, or the RPC's preflight refused it (JSON-RPC -32002, simulation failed, or -32003, signature check failed). Any other answer (an unhealthy node, a rate limit, a proxy's error, a timeout) may come after forwarding, so landing settles it by signature status and never sends again. The status is `sent` when no status came back in time (`… has no status yet and may still land; not resending`). Then the trader gets nothing else until that signature shows on chain or its blockhash expires, across restarts too. Landing runs off the runtime loop: while it runs, the order shows a `sending` step. After a send, the runtime reads the position from chain rather than from the simulation. When a stop or bracket lands, the order's next ratchet replaces the stop that landed (found in that read by its trigger), not the stop the trader had when the order was armed. A send that may still land (`sent`) is not reported to its order as failed: the order waits rather than act again. Once the chain settles it (checked every 2 s), the order hears as if it had just landed or failed: a stop that landed late is the one its next ratchet replaces. If the read after a stop landed fails, the read is retried on every tick and the order's placements wait (`waiting to read the stop that landed from chain`) until a read finds the stop, so a ratchet never cancels by an index from before. While a live trader has armed orders, the runtime reads it from chain again every 2 s, so a backstop never closes what Phoenix's keeper already filled, and a simulated fill is never counted as closed for a live trader.
 
 ## Restarts
 

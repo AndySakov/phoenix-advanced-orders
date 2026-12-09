@@ -141,6 +141,15 @@ pub(crate) struct World<S> {
     closed: BTreeMap<(Pubkey, String), i64>,
     orders: Vec<Entry>,
     last: BTreeMap<String, (u64, u32)>,
+    /// Placements sent but not confirmed, which may still land, by trader: the order, the
+    /// transaction, the slot and the signature. Their order hears once the chain settles them.
+    maybe_landed: BTreeMap<Pubkey, (String, Tx, u64, String)>,
+    /// Orders whose stop landed but whose re-read after failed, by order id: the trader, the
+    /// market and the stop's trigger. Their placements wait until a read finds the stop, so a
+    /// ratchet never cancels by an index from before.
+    unread_stops: BTreeMap<String, (Pubkey, String, u64)>,
+    /// When [`World::maybe_landed`] was last checked, in tick milliseconds.
+    maybe_checked_ms: Option<u64>,
     /// When each live trader was last read from chain, in tick milliseconds.
     live_read_ms: BTreeMap<Pubkey, u64>,
     marks: BTreeMap<String, u64>,
@@ -180,6 +189,9 @@ impl<S: Shadow> World<S> {
             orders: Vec::new(),
             last: BTreeMap::new(),
             live_read_ms: BTreeMap::new(),
+            maybe_landed: BTreeMap::new(),
+            maybe_checked_ms: None,
+            unread_stops: BTreeMap::new(),
             marks: BTreeMap::new(),
             in_flight: BTreeSet::new(),
             landing: BTreeMap::new(),
@@ -643,6 +655,7 @@ impl<S: Shadow> World<S> {
             },
         );
         self.refresh_health(ts).await;
+        self.read_unread_stops().await;
         self.reread_live(ts).await;
         for i in 0..self.orders.len() {
             if self.orders[i].view.state.is_terminal() || self.orders[i].waiting {
@@ -684,6 +697,20 @@ impl<S: Shadow> World<S> {
                     },
                 ),
                 Intent::Tx(tx) => {
+                    if !matches!(tx, Tx::Close { .. }) && self.unread_stops.contains_key(&order_id)
+                    {
+                        self.out.send(
+                            Some(&trader),
+                            Event::Step {
+                                order_id,
+                                kind,
+                                step: "skipped".into(),
+                                slot,
+                                detail: "waiting to read the stop that landed from chain".into(),
+                            },
+                        );
+                        continue;
+                    }
                     if self.landing.contains_key(&trader) {
                         self.out.send(
                             Some(&trader),
@@ -857,11 +884,30 @@ impl<S: Shadow> World<S> {
                 .and_then(|s| s.iter().find(|(_, t)| *t == trigger))
                 .copied();
             self.orders[i].machine.on_stop_landed(symbol, stop);
+        } else if let Tx::PlaceStop {
+            symbol, trigger, ..
+        }
+        | Tx::PlaceBracket {
+            symbol,
+            stop: trigger,
+            ..
+        } = &tx
+            && !reread
+            && l.sim.live.as_ref().is_some_and(|o| o.landed())
+        {
+            self.unread_stops
+                .insert(order_id.clone(), (l.trader, symbol.clone(), *trigger));
         }
         // A send that may still land is neither placed nor failed: telling the order it
         // failed would make it act again (scale-out would close the levels its legs take).
         let more = match self.orders[i].live {
-            Some(Unplaced::Waiting(_)) => Vec::new(),
+            Some(Unplaced::Waiting(_)) => {
+                if let Some(signature) = l.sim.live.as_ref().and_then(|o| o.signature.clone()) {
+                    self.maybe_landed
+                        .insert(l.trader, (order_id.clone(), tx.clone(), slot, signature));
+                }
+                Vec::new()
+            }
             _ => {
                 let e = &mut self.orders[i];
                 let ctx = Ctx {
@@ -893,6 +939,13 @@ impl<S: Shadow> World<S> {
             .filter(|e| !e.view.state.is_terminal() && self.shadow.is_live(&e.trader))
             .map(|e| e.trader)
             .collect();
+        if self
+            .maybe_checked_ms
+            .is_none_or(|at| now.saturating_sub(at) >= LIVE_READ_EVERY_MS)
+        {
+            self.maybe_checked_ms = Some(now);
+            self.settle_maybe_landed().await;
+        }
         for trader in traders {
             if self
                 .live_read_ms
@@ -905,6 +958,75 @@ impl<S: Shadow> World<S> {
             if let Err(e) = self.refresh(trader).await {
                 eprintln!("live re-read: {e}");
             }
+        }
+    }
+
+    /// Retries the read for each order whose landed stop wasn't read yet, and gives the order
+    /// the stop's index once the read finds it.
+    async fn read_unread_stops(&mut self) {
+        let pending: Vec<(String, Pubkey)> = self
+            .unread_stops
+            .iter()
+            .map(|(id, (trader, ..))| (id.clone(), *trader))
+            .collect();
+        for (order_id, trader) in pending {
+            if let Err(e) = self.refresh(trader).await {
+                eprintln!("reading a landed stop again: {e}");
+                continue;
+            }
+            let (_, symbol, trigger) = self.unread_stops.remove(&order_id).expect("listed above");
+            let stop = self.traders[&trader]
+                .stops
+                .get(&symbol)
+                .and_then(|s| s.iter().find(|(_, t)| *t == trigger))
+                .copied();
+            if let Some(e) = self.orders.iter_mut().find(|e| e.view.order_id == order_id) {
+                e.machine.on_stop_landed(&symbol, stop);
+            }
+        }
+    }
+
+    /// Tells each order whose placement may still have landed how it settled, as if it had
+    /// just landed (or failed): a stop that landed late is the one its next ratchet replaces.
+    async fn settle_maybe_landed(&mut self) {
+        let pending: Vec<Pubkey> = self.maybe_landed.keys().copied().collect();
+        for trader in pending {
+            if self.landing.contains_key(&trader) {
+                continue;
+            }
+            let signature = self.maybe_landed[&trader].3.clone();
+            let Some(landed) = self.shadow.resolved(trader, &signature).await else {
+                continue;
+            };
+            let (order_id, tx, slot, signature) =
+                self.maybe_landed.remove(&trader).expect("listed above");
+            let sim = if landed {
+                SimResult {
+                    ok: true,
+                    live: Some(crate::live::Outcome {
+                        signature: Some(signature),
+                        status: Some("confirmed".into()),
+                        refused: None,
+                        error: None,
+                    }),
+                    ..SimResult::default()
+                }
+            } else {
+                let error = format!("{signature} didn't land");
+                SimResult {
+                    ok: false,
+                    error: Some(format!("Live: {error}")),
+                    live: Some(crate::live::Outcome {
+                        signature: Some(signature),
+                        status: Some("failed".into()),
+                        refused: None,
+                        error: Some(error),
+                    }),
+                    ..SimResult::default()
+                }
+            };
+            self.landing.insert(trader, (order_id, tx, slot));
+            Box::pin(self.on_landed(super::Landing { trader, sim })).await;
         }
     }
 
@@ -1176,13 +1298,21 @@ pub(crate) fn demo_orders(trader: &str, btc_level: f64) -> Vec<NewOrder> {
 /// Replays `tape` through `world`, paced `speed` times faster than recorded, after
 /// [`DEMO_LEAD_MS`].
 /// `note` says where the marks come from; it goes out first, as a `source` step.
+/// An order a demo's visitor arms in their own session, and where its id goes.
+pub(crate) type DemoAdd = (
+    NewOrder,
+    tokio::sync::oneshot::Sender<Result<String, String>>,
+);
+
 pub(crate) async fn replay<S: Shadow>(
     mut world: World<S>,
     tape: &[(u64, MarkTick)],
     speed: f64,
     note: String,
+    mut adds: mpsc::UnboundedReceiver<DemoAdd>,
 ) {
-    tokio::time::sleep(Duration::from_millis(DEMO_LEAD_MS)).await;
+    let lead = tokio::time::Instant::now() + Duration::from_millis(DEMO_LEAD_MS);
+    wait_adding(&mut world, &mut adds, lead).await;
     world.source(tape.first().map_or(0, |(_, t)| t.slot), note);
     world.announce();
     let speed = if speed.is_finite() {
@@ -1194,11 +1324,27 @@ pub(crate) async fn replay<S: Shadow>(
     let first = tape.first().map_or(0, |(t, _)| *t);
     for (arrived, tick) in tape {
         let elapsed = arrived.saturating_sub(first);
-        tokio::time::sleep_until(start + Duration::from_millis((elapsed as f64 / speed) as u64))
-            .await;
+        let at = start + Duration::from_millis((elapsed as f64 / speed) as u64);
+        wait_adding(&mut world, &mut adds, at).await;
         world.on_tick(tick, *arrived).await;
     }
     world.finish();
+}
+
+/// Waits until `until`, arming the visitor's orders as they come.
+async fn wait_adding<S: Shadow>(
+    world: &mut World<S>,
+    adds: &mut mpsc::UnboundedReceiver<DemoAdd>,
+    until: tokio::time::Instant,
+) {
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep_until(until) => return,
+            Some((order, reply)) = adds.recv() => {
+                let _ = reply.send(world.add(order, now_ms()).await);
+            }
+        }
+    }
 }
 
 /// How often auto-protect re-reads its traders' accounts for positions opened since arming.
@@ -1262,7 +1408,9 @@ pub(crate) async fn drive<S: Shadow + 'static, M: MarkSource>(
     }
     let mut resume = tokio::time::interval(RESUME_EVERY);
     resume.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut sessions = 0u64;
+    // Each running demo's trader, and where its visitor's orders go.
+    let mut demo_inputs: BTreeMap<String, (String, mpsc::UnboundedSender<DemoAdd>)> =
+        BTreeMap::new();
     let mut poll = tokio::time::interval(std::time::Duration::from_secs(PROTECT_POLL_SECS));
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -1317,9 +1465,30 @@ pub(crate) async fn drive<S: Shadow + 'static, M: MarkSource>(
                     }
                     Err(e) => eprintln!("pao runtime: {e}"),
                 },
+                Some(Cmd::DemoAdd(session, mut order, reply)) => {
+                    demo_inputs.retain(|_, (_, tx)| !tx.is_closed());
+                    match demo_inputs.get(&session) {
+                        Some((trader, tx)) => {
+                            order.trader = trader.clone();
+                            order.simulate = true;
+                            if let Err(e) = tx.send((order, reply)) {
+                                let _ = e.0.1.send(Err("this demo has ended: play it again".into()));
+                            }
+                        }
+                        None => {
+                            let _ = reply.send(Err("no such demo running: play it again".into()));
+                        }
+                    }
+                }
                 Some(Cmd::Demo(trader, speed, reply)) => {
-                    sessions += 1;
-                    let session = format!("demo-{sessions}");
+                    // Unguessable: the id is the visitor's alone, and with it their orders.
+                    let session = format!(
+                        "demo-{}",
+                        solana_keypair::Keypair::new().secret_bytes()[..16]
+                            .iter()
+                            .map(|b| format!("{b:02x}"))
+                            .collect::<String>()
+                    );
                     let trader = trader.unwrap_or_else(|| demo.trader.to_string());
                     let today = marks.latest(&["SOL".to_string(), "BTC".to_string()]).await;
                     let (tape, factors) = rebase(&demo.tape, &today, metadata);
@@ -1342,8 +1511,11 @@ pub(crate) async fn drive<S: Shadow + 'static, M: MarkSource>(
                     match armed {
                         Ok(()) => {
                             let (done, ended) = tokio::sync::oneshot::channel();
+                            let (add_tx, adds) = mpsc::unbounded_channel();
+                            demo_inputs.retain(|_, (_, tx)| !tx.is_closed());
+                            demo_inputs.insert(session.clone(), (trader.clone(), add_tx));
                             tokio::task::spawn_local(async move {
-                                replay(world, &tape, speed, note).await;
+                                replay(world, &tape, speed, note, adds).await;
                                 let _ = done.send(());
                             });
                             let _ = reply.send(Ok(super::DemoStarted { session_id: session, ended }));
