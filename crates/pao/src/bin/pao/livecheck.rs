@@ -445,6 +445,7 @@ mod tests {
             positions: BTreeMap::from([("SOL".into(), 70)]),
             stops: BTreeMap::new(),
             take_profits: BTreeMap::new(),
+            resting: BTreeMap::new(),
             entries: BTreeMap::new(),
             conditional_orders: true,
         };

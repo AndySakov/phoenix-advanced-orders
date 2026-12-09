@@ -15,6 +15,8 @@ use crate::trailing::{DEFAULT_BACKSTOP_SLOTS, PositionSide};
 
 /// Closes per firing before the order gives up and says why.
 const CLOSE_TRIES: u32 = 3;
+/// Slots between cancels of the legs after the position closed or flipped (about 10 s).
+const CANCEL_EVERY_SLOTS: u64 = 25;
 
 #[derive(Clone, Debug, PartialEq)]
 enum Native {
@@ -54,6 +56,10 @@ pub(crate) struct ScaleOutMachine {
     backstop_due: Option<u64>,
     read_slot: u64,
     attempts: u32,
+    /// The first slot the legs' cancel may be sent again.
+    cancel_after: u64,
+    /// A cancel of its legs landed (or, simulated, passed).
+    cancelled: bool,
     state: OrderState,
     detail: String,
 }
@@ -119,6 +125,8 @@ pub(crate) fn build(
         backstop_due: None,
         read_slot: 0,
         attempts: 0,
+        cancel_after: 0,
+        cancelled: false,
         state: OrderState::Armed,
         detail: format!(
             "take profit on the {symbol} {} of {} lots: {ladder}",
@@ -200,33 +208,62 @@ impl ScaleOutMachine {
     }
 
     /// Between firings, keeps the legs on Phoenix in step with the position. Closed or
-    /// flipped: the ladder stops. Shrunk below what the legs add up to: once every leg is seen
-    /// on chain, they are cancelled and placed again, scaled down to the position, so the
-    /// first to fire can't take more than its share. Grown: the legs stay as they are.
-    fn follow_position(&mut self, ctx: &Ctx<'_>) -> Vec<Intent> {
+    /// flipped: its legs still on chain are cancelled (the order stays open, sending the cancel
+    /// at most every [`CANCEL_EVERY_SLOTS`], until a read no longer shows them), then the
+    /// ladder stops. Shrunk below what the legs add up to: once every leg is seen on chain,
+    /// they are cancelled and placed again, scaled down to the position, so the first to fire
+    /// can't take more than its share. Grown: the legs stay as they are.
+    fn follow_position(&mut self, ctx: &Ctx<'_>, slot: u64) -> Vec<Intent> {
         if !matches!(self.native, Native::Placed(_)) {
             return Vec::new();
         }
         let position = ctx.positions.get(&self.symbol).copied().unwrap_or(0);
         let open = ctx.open(&self.symbol, self.side);
         if open == 0 {
+            let what = if position == 0 {
+                format!(
+                    "the {} position is closed: the take-profit ladder stops.",
+                    self.symbol
+                )
+            } else {
+                format!(
+                    "the {} position flipped to {position} lots: the take-profit ladder was for \
+                     the other side and stops.",
+                    self.symbol
+                )
+            };
+            let mine = self.own_legs(ctx);
+            if !mine.is_empty() {
+                self.detail = format!("{what} Cancelling its legs on Phoenix");
+                if slot < self.cancel_after {
+                    return Vec::new();
+                }
+                self.cancel_after = slot + CANCEL_EVERY_SLOTS;
+                return vec![
+                    Intent::Step {
+                        step: "cancel_legs",
+                        detail: self.detail.clone(),
+                    },
+                    Intent::Tx(Tx::Cancel {
+                        symbol: self.symbol.clone(),
+                        side: self.side,
+                        orders: mine,
+                    }),
+                ];
+            }
             self.state = if position == 0 {
                 OrderState::Done
             } else {
                 OrderState::Error
             };
-            self.detail = if position == 0 {
-                format!(
-                    "the {} position is closed: the take-profit ladder stops. Its legs stay on \
-                     Phoenix: cancel them there, or they act on the next {} position",
-                    self.symbol, self.symbol
-                )
-            } else {
-                format!(
-                    "the {} position flipped to {position} lots: the take-profit ladder was for \
-                     the other side and stops. Its legs stay on Phoenix: cancel them there",
+            self.detail = match (self.cancelled, position) {
+                (true, _) => format!("{what} Its legs are cancelled"),
+                (false, 0) => format!(
+                    "{what} Its legs stay on Phoenix: cancel them there, or they act on the next \
+                     {} position",
                     self.symbol
-                )
+                ),
+                (false, _) => format!("{what} Its legs stay on Phoenix: cancel them there"),
             };
             return vec![Intent::Step {
                 step: "stopped",
@@ -278,6 +315,32 @@ impl ScaleOutMachine {
                 cancel,
             }),
         ]
+    }
+
+    /// The legs of levels not yet fired that the last read still holds: a take-profit-only
+    /// order at the leg's trigger, for its lots.
+    fn own_legs(&self, ctx: &Ctx<'_>) -> Vec<super::Resting> {
+        let held = ctx
+            .resting
+            .get(&self.symbol)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let mut mine: Vec<super::Resting> = Vec::new();
+        for (trigger, lots) in self.legs().1 {
+            if let Some(r) = held.iter().copied().find(|r| {
+                let (take_profit, other) = match self.side {
+                    PositionSide::Long => (r.greater, r.less),
+                    PositionSide::Short => (r.less, r.greater),
+                };
+                take_profit == Some(trigger)
+                    && other.is_none()
+                    && r.lots == Some(lots)
+                    && !mine.contains(r)
+            }) {
+                mine.push(r);
+            }
+        }
+        mine
     }
 
     /// Legs for the levels not yet fired, nearest-first; a zero-lot chunk gets none.
@@ -367,7 +430,7 @@ impl Machine for ScaleOutMachine {
             }
         }
         if self.backstop_due.is_none() && !self.state.is_terminal() {
-            out.extend(self.follow_position(ctx));
+            out.extend(self.follow_position(ctx, tick.slot));
         }
         if let Some(due) = self.backstop_due
             && tick.slot >= due
@@ -443,6 +506,10 @@ impl Machine for ScaleOutMachine {
                     });
                 }
                 out
+            }
+            Tx::Cancel { .. } => {
+                self.cancelled |= sim.ok;
+                Vec::new()
             }
             Tx::PlaceStop { .. } | Tx::PlaceBracket { .. } => Vec::new(),
         }

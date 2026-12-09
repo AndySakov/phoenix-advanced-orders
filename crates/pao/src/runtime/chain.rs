@@ -109,7 +109,7 @@ impl ChainShadow {
     ) -> anyhow::Result<Vec<Instruction>> {
         let d = delegation(who);
         let mut ixs = match tx {
-            Tx::Close { .. } => Vec::new(),
+            Tx::Close { .. } | Tx::Cancel { .. } => Vec::new(),
             _ if who.conditional_orders => Vec::new(),
             _ => vec![self.executor.create_conditional_orders(d)?],
         };
@@ -197,6 +197,10 @@ impl ChainShadow {
                 }))
                 .collect::<anyhow::Result<Vec<_>>>()?,
             Tx::Close { .. } => self.close_ixs(who, tx).await?.0,
+            Tx::Cancel { symbol, orders, .. } => orders
+                .iter()
+                .map(|o| self.executor.cancel_stop(d, self.metadata, symbol, o.index))
+                .collect::<anyhow::Result<Vec<_>>>()?,
         });
         Ok(ixs)
     }
@@ -224,6 +228,7 @@ impl ChainShadow {
             Tx::PlaceTakeProfits { legs, .. } => {
                 legs.iter().map(|&(t, l)| units(l) * price(t)).sum::<f64>() * stop
             }
+            Tx::Cancel { .. } => 0.0,
         })
     }
 
@@ -234,7 +239,9 @@ impl ChainShadow {
             Tx::PlaceStop { .. } => self.place(who, tx).await,
             Tx::PlaceBracket { .. } => self.place_bracket(who, tx).await,
             Tx::Close { .. } => self.close(who, tx).await,
-            Tx::PlaceTakeProfits { .. } => self.place_take_profits(who, tx).await,
+            Tx::PlaceTakeProfits { .. } | Tx::Cancel { .. } => {
+                self.place_take_profits(who, &still_resting(tx, who)?).await
+            }
         }
     }
 
@@ -369,8 +376,19 @@ impl ChainShadow {
         }
         let mut stops = BTreeMap::new();
         let mut take_profits = BTreeMap::new();
+        let mut resting: super::RestingOrders = BTreeMap::new();
         if let Some(data) = co_data {
             let orders = ConditionalOrders::try_from_account_bytes(data)?;
+            for (asset_id, index, less, greater, lots) in crate::report::live_orders(&orders) {
+                if let Some(symbol) = self.symbol_of(u64::from(asset_id)) {
+                    resting.entry(symbol).or_default().push(super::Resting {
+                        index,
+                        less,
+                        greater,
+                        lots,
+                    });
+                }
+            }
             for (symbol, lots) in &positions {
                 let side = if *lots > 0 {
                     PositionSide::Long
@@ -404,6 +422,7 @@ impl ChainShadow {
             positions,
             stops,
             take_profits,
+            resting,
             entries,
             conditional_orders: co_data.is_some(),
         })
@@ -697,6 +716,15 @@ impl Shadow for ChainShadow {
                     Err(why) => return refused_sim(SimResult::default(), Outcome::refused(why)),
                 };
                 let tx = &cancel_only_live_stops(&tx, &fresh);
+                let tx = &match still_resting(tx, &fresh) {
+                    Ok(tx) => tx,
+                    Err(why) => {
+                        return refused_sim(
+                            SimResult::default(),
+                            Outcome::refused(format!("{why:#}")),
+                        );
+                    }
+                };
                 let shadow = match self.live_shadow(&fresh, tx).await {
                     Ok(shadow) => shadow,
                     Err(why) => {
@@ -907,6 +935,40 @@ fn cancel_only_live_stops(tx: &Tx, who: &TraderInfo) -> Tx {
         *replace = None;
     }
     tx
+}
+
+/// A [`Tx::Cancel`] of only the orders `who` still holds as the order read them: same index,
+/// legs and size. Any other order at that index took it since (the keeper fired ours, or the
+/// trader cancelled it), and cancelling it would take down an order this one didn't place.
+/// `Err` when none is left. Any other `tx` is unchanged.
+fn still_resting(tx: &Tx, who: &TraderInfo) -> anyhow::Result<Tx> {
+    let Tx::Cancel {
+        symbol,
+        side,
+        orders,
+    } = tx
+    else {
+        return Ok(tx.clone());
+    };
+    let held = who
+        .resting
+        .get(symbol)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let orders: Vec<_> = orders
+        .iter()
+        .filter(|o| held.contains(o))
+        .copied()
+        .collect();
+    anyhow::ensure!(
+        !orders.is_empty(),
+        "nothing to cancel: the {symbol} orders it placed are no longer on Phoenix as placed"
+    );
+    Ok(Tx::Cancel {
+        symbol: symbol.clone(),
+        side: *side,
+        orders,
+    })
 }
 
 fn couldnt_simulate(e: &anyhow::Error) -> SimResult {
@@ -1213,6 +1275,40 @@ mod tests {
     use phoenix_rise::math::quantities::{QuoteLots, SignedQuoteLots};
 
     use super::*;
+
+    #[test]
+    fn a_cancel_goes_only_for_orders_the_fresh_read_holds_as_placed() {
+        let order = |index, lots| super::super::Resting {
+            index,
+            less: Some(5893),
+            greater: None,
+            lots,
+        };
+        let mut who = crate::runtime::testing::Fake::new(true).info.into_inner();
+        who.positions.clear();
+        who.resting = BTreeMap::from([("SOL".to_string(), vec![order(1, Some(482))])]);
+        let cancel = |orders| Tx::Cancel {
+            symbol: "SOL".into(),
+            side: PositionSide::Long,
+            orders,
+        };
+        // #2 isn't on chain any more: only #1 is cancelled.
+        assert_eq!(
+            still_resting(
+                &cancel(vec![order(1, Some(482)), order(2, Some(482))]),
+                &who
+            )
+            .unwrap(),
+            cancel(vec![order(1, Some(482))])
+        );
+        // #1 holds another size: another order took the index since.
+        assert_eq!(
+            still_resting(&cancel(vec![order(1, Some(100))]), &who)
+                .unwrap_err()
+                .to_string(),
+            "nothing to cancel: the SOL orders it placed are no longer on Phoenix as placed"
+        );
+    }
 
     /// Each live market's mark, read from Phoenix's perp asset map as live mode reads it before
     /// signing a trigger: Phoenix keeps it within a few slots of now.
@@ -1920,6 +2016,7 @@ mod tests {
             positions: BTreeMap::from([("SOL".to_string(), lots)]),
             stops: BTreeMap::from([("SOL".to_string(), stops.to_vec())]),
             take_profits: BTreeMap::new(),
+            resting: BTreeMap::new(),
             entries: BTreeMap::new(),
             conditional_orders: true,
         }

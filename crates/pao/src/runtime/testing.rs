@@ -78,6 +78,7 @@ impl Fake {
                 positions: BTreeMap::from([("SOL".to_string(), 482)]),
                 stops: BTreeMap::from([("SOL".to_string(), vec![(1, 5893)])]),
                 take_profits: BTreeMap::new(),
+                resting: BTreeMap::new(),
                 entries: BTreeMap::new(),
                 conditional_orders: true,
             }),
@@ -228,6 +229,11 @@ impl Shadow for Fake {
             Tx::PlaceTakeProfits { legs, .. } if self.fills => SimResult {
                 ok: true,
                 units: Some(40_000 * legs.len() as u64),
+                ..SimResult::default()
+            },
+            Tx::Cancel { .. } => SimResult {
+                ok: true,
+                units: Some(20_000),
                 ..SimResult::default()
             },
             Tx::PlaceTakeProfits { .. } => SimResult {
