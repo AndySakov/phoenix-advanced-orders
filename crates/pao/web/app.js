@@ -86,7 +86,6 @@ const REFUSED = [
   [/an earlier send .* may still land/, () => "An earlier live send may still land. Ratchet sends nothing else on this account until it lands or expires."],
   [/has no status yet and may still land/, () => "The network hasn't confirmed it yet. Ratchet won't send it again. Check Solscan."],
   [/already in flight/, () => "Another live order on this account was still going through. Ratchet sends one at a time."],
-  [/rate limit: (\d+) sends/, (m) => `${m[1]} live sends in the last hour already. Ratchet waits before sending more.`],
   [/is not a live trader/, () => "Live mode is off for this account."],
   [/no \w+ position to reduce/, () => "There was no position left to close."],
   [/the order is for a \w+ position but the account holds/, () => "The position on the account no longer matches the order."],

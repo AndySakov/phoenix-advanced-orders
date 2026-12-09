@@ -391,12 +391,9 @@ fn a_corrupt_pending_file_leaves_pending_sends_unknown_after_import() {
 }
 
 #[test]
-fn the_rate_window_order_clients_fills_and_session_key_are_kept() {
+fn order_clients_fills_and_session_key_are_kept() {
     let dir = known("kept");
     let s = Store::open(&dir).unwrap();
-    s.add_live_send("T", 1_000, 0);
-    s.add_live_send("T", 5_000, 0);
-    s.add_live_send("U", 9_000, 2_000);
     s.save_order_clients(&BTreeMap::from([(
         "ord-1".to_string(),
         "1.2.3.4".to_string(),
@@ -425,14 +422,6 @@ fn the_rate_window_order_clients_fills_and_session_key_are_kept() {
     drop(s);
     std::fs::remove_file(dir.join("session.key")).unwrap();
     let s = Store::open(&dir).unwrap();
-    assert_eq!(
-        s.live_sends(0),
-        BTreeMap::from([
-            ("T".to_string(), vec![5_000]),
-            ("U".to_string(), vec![9_000])
-        ])
-    );
-    assert_eq!(s.live_sends(6_000).len(), 1);
     assert_eq!(s.order_clients()["ord-1"], "1.2.3.4");
     assert_eq!(s.fills(), vec![fill]);
     assert_eq!(s.session_key(|| [7; 32]).unwrap(), [0xab; 32]);

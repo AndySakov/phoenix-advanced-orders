@@ -31,7 +31,7 @@ Stops and take-profits are built 30% from the mark, so none could trigger. For e
 
 - `live checks`: `live::market_orders`, the check live mode runs on the bytes before signing. It is Ratchet's Privy allowlist, exactly one signer, and every market order reduce-only and IOC.
 - `simulation`: the bytes simulated as live mode simulates them (`runtime::simulate_live`).
-- `limits`: `live::check_limits` on that simulation: allowlist, market, reduce-only and the notional cap, as the gate checks them. Not checked here: the rate limit and the in-flight check, which depend on what the server has sent.
+- `limits`: `live::check_limits` on that simulation: allowlist, market, reduce-only and the notional cap, as the gate checks them. Not checked here: the in-flight check, which depends on what the server has sent.
 - `Privy`: ALLOWED (signed, nothing sent) or REFUSED with Privy's message.
 - `signature`: the signed bytes simulated with signature checks on. `verified by the RPC` means Privy signed exactly those bytes with the wallet's key.
 
@@ -115,7 +115,7 @@ For a listed trader, every transaction the runtime wants to send goes through th
 4. The instructions are rebuilt with the Privy wallet as signer and fee payer. A stop (or a bracket) is sized in lots at the position in this read, not as 100% of the position when it fires, so it never fills more than the lots the notional cap was checked against, however the position grows.
 5. `live::market_orders` and `live::conditional_orders` decode the bytes: Ratchet's Privy allowlist, one signer, every market order reduce-only and IOC, and every conditional order checked as below.
 6. The exact transaction is simulated, reading the position after, the fill and the trader's conditional-orders account after. Alongside it, for a transaction that places a stop or take-profit, the market's mark is read from Phoenix's perp asset map on chain (not the feed's last tick). A failed read counts as a network failure, like a failed simulate call. Both happen again for the final transaction, right before Privy signs it, so every trigger is held against the mark on chain at signing: when a stop is first placed and on every later move (ratchet, breakeven, re-protect).
-7. `live::check_limits`, then `Gate::send` checks everything again with the rate limit and the in-flight check. Only then does landing sign and send.
+7. `live::check_limits`, then `Gate::send` checks everything again with the in-flight check. Only then does landing sign and send.
 
 When the position changes under an armed order (each live re-read, every 2 s):
 
@@ -146,7 +146,6 @@ A refusal is logged (`live: not sent: …` in the Fly logs) and shows on the tra
 | A close sized from an older read | `the SOL position is N lots on chain, not the M this close was sized from: something else reduced it first; not closing from the older read` (a partial close), `the SOL position is flat on chain, not the M lots this close was sized from: something else closed it first; nothing left to close` |
 | Notional cap (`RATCHET_LIVE_MAX_USDC`, default 15) | `notional cap: could fill X USDC, the cap is 15.00`, `notional cap: filled in simulation X USDC, the cap is 15.00` |
 | One send in flight per trader (any kind) | `a send is already in flight for this trader` |
-| 30 sends per trader in a rolling hour | `rate limit: 30 sends in the last hour` |
 | An earlier send that may still land | `an earlier send <signature> may still land; nothing else is sent for this trader until it shows on chain or its blockhash expires` |
 
 What Phoenix does with a leg bigger than the position, checked by simulation on mainnet (9 Dec, 27M9Ac, 16-lot SOL short, `mainnet_an_oversized_take_profit_leg`): it accepts the placement (a 960-lot take-profit on a 16-lot position) and, when the leg fires, fills only the position: the account ends flat, never flipped. So an oversized leg can't open a position, but on a ladder whose position shrank, the first leg to fire can close all of it.
@@ -169,7 +168,7 @@ Every deploy restarts the server, and Fly can restart the machine on its own. Wh
 | `pending_sends` | Each live send that may still land: its signature, its blockhash's last valid block height and the order that sent it |
 | `events` | Each trader's events (`GET /api/events`); only the last 200 per trader are kept, trimmed on every insert |
 | `alerts` | Each trader's alert registration (webhook, Telegram chat, the token's SHA-256, never the token, and the owner wallet that registered it). Demo sessions' aren't kept. On startup, a registration saved before owner auth (no owner recorded) is dropped, and so is one whose trader's owner on chain is no longer the wallet that registered it; `/api/health` `persist_problems` says how many. The trader's owner can replace or remove its registration without the token; reading it or test-firing still needs the token |
-| `live_sends` | The live rate-limit window (sends in the last hour per trader) |
+| `live_sends` | Unused: the old hourly send cap's window, kept so no migration is needed |
 
 Before a live transaction goes to the RPC, the gate's ticket commits its signature to `pending_sends` together with the sending order's state, in one transaction; if that fails, nothing is sent. The live gate clears the record when landing ends with a known result, or when the chain later settles a send that may still land. Nothing else removes it: a restart in shadow mode (kill switch on) keeps it for the next live run.
 

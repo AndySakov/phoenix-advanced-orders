@@ -319,31 +319,18 @@ impl Wire for FakeWire {
     }
 }
 
+/// No cap on how many sends a trader gets: 100 in a minute all go.
 #[tokio::test]
-async fn the_rate_limit_allows_30_sends_an_hour_per_trader() {
+async fn the_gate_never_refuses_a_send_for_how_many_came_before() {
     let wire = FakeWire::ok(382);
     let mut gate = Gate::new(config());
     let build = |h: Hash| live_transaction(&[], wallet(), h);
     let t0 = 1_000_000;
-    for i in 0..30 {
-        let r = gate.send(&wire, &close_check(), &build, t0 + i).await;
+    for i in 0..100 {
+        let r = gate.send(&wire, &close_check(), &build, t0 + i * 600).await;
         assert!(r.is_ok_and(|l| l.is_ok()), "send {i}");
     }
-    let r = gate
-        .send(&wire, &close_check(), &build, t0 + HOUR_MS - 1)
-        .await;
-    assert_eq!(
-        r.err().as_deref(),
-        Some("rate limit: 30 sends in the last hour")
-    );
-    assert_eq!(wire.landed.borrow().len(), 30);
-    // An hour after the first, one slot is free again.
-    assert!(
-        gate.send(&wire, &close_check(), &build, t0 + HOUR_MS)
-            .await
-            .is_ok()
-    );
-    assert_eq!(wire.landed.borrow().len(), 31);
+    assert_eq!(wire.landed.borrow().len(), 100);
 }
 
 #[tokio::test]

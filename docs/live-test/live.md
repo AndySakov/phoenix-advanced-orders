@@ -34,7 +34,7 @@ After either one, every live send is refused with `the position authority … is
    - Failure case: `position authority is …, not its Privy wallet`: go back to step 2.
 5. Turn live mode on for this trader only (live-mode.md, "Turning it on"). Check that `/api/health` says `"mode":"live"` and lists this trader, and that the app shows the Live badge on this account. Any other account still shows Simulation.
 
-For each step: arm one order, watch it, then cancel it in the app. Before the next step, look in Phoenix's UI for a stop it left behind, and cancel that stop there if it's still there. One order at a time: live mode refuses a second send while one is in flight (`a send is already in flight for this trader`), and allows at most 30 sends an hour (`rate limit: 30 sends in the last hour`).
+For each step: arm one order, watch it, then cancel it in the app. Before the next step, look in Phoenix's UI for a stop it left behind, and cancel that stop there if it's still there. One order at a time: live mode refuses a second send while one is in flight (`a send is already in flight for this trader`).
 
 ## 1. Trailing stop
 

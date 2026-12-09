@@ -7,7 +7,7 @@
 //! wallet (also the fee payer) sign it, sends it and confirms it. [`PrivySigner`] checks the
 //! exact bytes once more before Privy signs.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use phoenix_rise::ix::types::Side;
@@ -28,9 +28,6 @@ use crate::trailing::PositionSide;
 pub const LIVE_SYMBOLS: [&str; 2] = ["SOL", "BTC"];
 /// Default for `RATCHET_LIVE_MAX_USDC`: the most a live fill may be worth.
 pub const DEFAULT_MAX_USDC: f64 = 15.0;
-/// Sends per trader in any rolling hour.
-pub const MAX_SENDS_PER_HOUR: usize = 30;
-const HOUR_MS: u64 = 3_600_000;
 
 /// Who is live, and the notional cap.
 #[derive(Clone, Debug, PartialEq)]
@@ -601,10 +598,9 @@ struct Unresolved {
     last_valid_block_height: u64,
 }
 
-/// The allowlist, the limits, the rate window and the sends in flight.
+/// The allowlist, the limits and the sends in flight.
 pub struct Gate {
     config: LiveConfig,
-    sent: BTreeMap<Pubkey, VecDeque<u64>>,
     in_flight: BTreeSet<Pubkey>,
     /// Sends landing couldn't settle, this run's and earlier runs': they may still land, so
     /// the trader gets nothing else until the chain shows a final status.
@@ -628,7 +624,6 @@ impl Gate {
     pub fn new(config: LiveConfig) -> Self {
         Self {
             config,
-            sent: BTreeMap::new(),
             in_flight: BTreeSet::new(),
             unresolved: BTreeMap::new(),
             store: None,
@@ -659,11 +654,6 @@ impl Gate {
                 }
             }
         }
-        for (t, sends) in store.live_sends(now_ms.saturating_sub(HOUR_MS)) {
-            if let Ok(trader) = t.parse() {
-                self.sent.insert(trader, sends.into_iter().collect());
-            }
-        }
         if unknown || store.pending_unreadable() {
             self.blind_until_ms = now_ms + BLIND_MS;
         }
@@ -675,10 +665,9 @@ impl Gate {
         &self.config
     }
 
-    /// The only way to get a [`Ticket`]. Checks the allowlist and every limit on `check`, the
-    /// rate limit, that nothing else is in flight for the trader and that no earlier send may
-    /// still land; then counts the send and holds the trader in flight until
-    /// [`Gate::settle`].
+    /// The only way to get a [`Ticket`]. Checks the allowlist and every limit on `check`, that
+    /// nothing else is in flight for the trader and that no earlier send may still land; then
+    /// holds the trader in flight until [`Gate::settle`].
     pub async fn reserve<W: Wire>(
         &mut self,
         wire: &W,
@@ -705,22 +694,6 @@ impl Gate {
                  until it shows on chain or its blockhash expires",
                 u.signature
             ));
-        }
-        let window = self.sent.entry(trader).or_default();
-        while window
-            .front()
-            .is_some_and(|&t| now_ms.saturating_sub(t) >= HOUR_MS)
-        {
-            window.pop_front();
-        }
-        if window.len() >= MAX_SENDS_PER_HOUR {
-            return Err(format!(
-                "rate limit: {MAX_SENDS_PER_HOUR} sends in the last hour"
-            ));
-        }
-        window.push_back(now_ms);
-        if let Some(store) = &self.store {
-            store.add_live_send(&trader.to_string(), now_ms, now_ms.saturating_sub(HOUR_MS));
         }
         self.in_flight.insert(trader);
         Ok(Ticket {
