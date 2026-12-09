@@ -219,6 +219,22 @@ impl ScaleOut {
         }
     }
 
+    /// `id`'s chunk per level, nearest-first, as [`ScaleOut::shrink_to`] left them.
+    pub fn chunks(&self, id: &str) -> Vec<u64> {
+        self.runs
+            .get(id)
+            .map_or_else(Vec::new, |r| r.chunks.clone())
+    }
+
+    /// Takes back the chunks of `id` an earlier run had, if they are one per level.
+    pub fn recall_chunks(&mut self, id: &str, chunks: &[u64]) {
+        if let Some(run) = self.runs.get_mut(id)
+            && run.chunks.len() == chunks.len()
+        {
+            run.chunks = chunks.to_vec();
+        }
+    }
+
     pub fn order(&self, id: &str) -> Option<&ScaleOutOrder> {
         self.runs.get(id).map(|r| &r.order)
     }

@@ -35,6 +35,10 @@ struct ScaleOutMemory {
     basis_lots: u64,
     /// Which levels fired, nearest-first.
     fired: Vec<bool>,
+    /// Each level's chunk, nearest-first, scaled down if the position shrank. Absent in what
+    /// an earlier version saved: the chunks come from the basis then.
+    #[serde(default)]
+    chunks: Option<Vec<u64>>,
     /// The levels with native legs on chain (or in a placement that was out).
     legs: Option<Vec<usize>>,
     /// The legs couldn't be placed: every level is taken with IOCs.
@@ -462,6 +466,7 @@ impl Machine for ScaleOutMachine {
         serde_json::to_value(ScaleOutMemory {
             basis_lots: order.basis_lots,
             fired: self.engine.fired(&self.id),
+            chunks: Some(self.engine.chunks(&self.id)),
             legs,
             off,
             attempts: self.attempts,
@@ -482,6 +487,9 @@ impl Machine for ScaleOutMachine {
             return;
         }
         engine.recall_fired(&self.id, &m.fired);
+        if let Some(chunks) = &m.chunks {
+            engine.recall_chunks(&self.id, chunks);
+        }
         self.engine = engine;
         self.native = match (m.legs, m.off) {
             (Some(k), _) => Native::Placed(k),

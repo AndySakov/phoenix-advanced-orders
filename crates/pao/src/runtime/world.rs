@@ -66,6 +66,13 @@ impl Publisher {
         }
     }
 
+    /// Saves an order's sends the network kept from going out, for the next run.
+    fn hold(&self, order_id: &str, held: Option<&crate::persist::HeldSends>) {
+        if let Some(store) = &self.store {
+            store.put_held(order_id, held);
+        }
+    }
+
     fn forget(&self, order_id: &str) {
         if let Some(views) = &self.views {
             views.lock().expect("views lock").remove(order_id);
@@ -94,6 +101,8 @@ struct Entry {
     memory: Option<serde_json::Value>,
     /// Its sends have failed on the network, the last one included.
     net: Option<NetFail>,
+    /// [`Entry::net`] as last saved (or recalled from an earlier run).
+    saved_net: Option<crate::persist::HeldSends>,
 }
 
 /// An order's sends the network kept from going out, in a row.
@@ -107,6 +116,69 @@ struct NetFail {
     /// Sends to try again, each with the lots open on its side when it was held; empty when
     /// the order tries again by itself.
     held: Vec<(Tx, u64)>,
+}
+
+impl NetFail {
+    /// What an earlier run saved of it. With `closes`, its held closes go again, at the
+    /// mark then.
+    fn resumed(h: &crate::persist::HeldSends, closes: bool, marks: &BTreeMap<String, u64>) -> Self {
+        let held = h
+            .closes
+            .iter()
+            .filter(|_| closes)
+            .map(|c| {
+                let tx = Tx::Close {
+                    symbol: c.symbol.clone(),
+                    side: if c.long {
+                        PositionSide::Long
+                    } else {
+                        PositionSide::Short
+                    },
+                    base_lots: c.base_lots,
+                    mark: marks.get(&c.symbol).copied().unwrap_or(0),
+                    client_order_id: c.client_order_id,
+                };
+                (tx, c.open_then)
+            })
+            .collect();
+        Self {
+            since_ms: h.since_ms,
+            failures: h.failures,
+            due_slot: h.due_slot,
+            why: h.why.clone(),
+            held,
+        }
+    }
+
+    /// What is kept of it for the next run.
+    fn saved(&self) -> crate::persist::HeldSends {
+        crate::persist::HeldSends {
+            since_ms: self.since_ms,
+            failures: self.failures,
+            due_slot: self.due_slot,
+            why: self.why.clone(),
+            closes: self
+                .held
+                .iter()
+                .filter_map(|(tx, open_then)| match tx {
+                    Tx::Close {
+                        symbol,
+                        side,
+                        base_lots,
+                        client_order_id,
+                        ..
+                    } => Some(crate::persist::HeldClose {
+                        symbol: symbol.clone(),
+                        long: *side == PositionSide::Long,
+                        base_lots: *base_lots,
+                        client_order_id: *client_order_id,
+                        open_then: *open_then,
+                    }),
+                    _ => None,
+                })
+                .collect(),
+        }
+    }
 }
 
 /// Slots before an unsent send goes again, doubled for each failure in a row (at most
@@ -133,6 +205,101 @@ impl Machine for Paused {
     fn state(&self) -> (OrderState, String) {
         (OrderState::Armed, "resuming after a restart".into())
     }
+}
+
+/// Closes a fired order sends after a restart before it ends.
+const RESUMED_CLOSE_TRIES: u32 = 3;
+
+/// The machine of a fired order taken back after a restart only to send the close the
+/// network kept from going out. It isn't armed again: it ends once the close is settled.
+struct HeldCloseMachine {
+    /// The close was for the whole side: if the position shrank, what is left is closed.
+    whole: bool,
+    tries: u32,
+    state: OrderState,
+    detail: String,
+}
+
+impl Machine for HeldCloseMachine {
+    fn on_mark(&mut self, _: &Ctx<'_>, _: &MarkTick, _: u64) -> Vec<Intent> {
+        Vec::new()
+    }
+
+    fn on_sim(&mut self, ctx: &Ctx<'_>, tx: &Tx, sim: &SimResult) -> Vec<Intent> {
+        let Tx::Close {
+            symbol,
+            side,
+            mark,
+            client_order_id,
+            ..
+        } = tx
+        else {
+            return Vec::new();
+        };
+        self.tries += 1;
+        let open = ctx.open(symbol, *side);
+        let sent = sim.live.as_ref();
+        let (state, detail) = if open == 0 {
+            (
+                OrderState::Done,
+                format!("done after a restart: the {symbol} position is closed"),
+            )
+        } else if let Some(out) = sent.filter(|o| !o.landed()) {
+            let why = out
+                .refused
+                .clone()
+                .or_else(|| out.error.clone())
+                .or_else(|| out.status.clone())
+                .unwrap_or_default();
+            (
+                OrderState::Error,
+                format!(
+                    "the close held before the restart wasn't confirmed: {why}. Check the {symbol} position"
+                ),
+            )
+        } else if sent.is_some() && !self.whole {
+            (
+                OrderState::Done,
+                format!(
+                    "done after a restart: the held close landed, {open} lots of the {symbol} position stay open"
+                ),
+            )
+        } else if !self.whole {
+            (
+                OrderState::Error,
+                format!(
+                    "not sent after the restart: the {symbol} position changed while the close was held. Check it and arm the order again"
+                ),
+            )
+        } else if self.tries >= RESUMED_CLOSE_TRIES {
+            (
+                OrderState::Error,
+                format!(
+                    "{RESUMED_CLOSE_TRIES} closes after the restart left {open} lots of the {symbol} position open"
+                ),
+            )
+        } else {
+            return vec![Intent::Tx(Tx::Close {
+                symbol: symbol.clone(),
+                side: *side,
+                base_lots: open,
+                mark: ctx.marks.get(symbol).copied().unwrap_or(*mark),
+                client_order_id: *client_order_id,
+            })];
+        };
+        self.state = state;
+        self.detail = detail;
+        Vec::new()
+    }
+
+    fn state(&self) -> (OrderState, String) {
+        (self.state, self.detail.clone())
+    }
+}
+
+/// The closes in `held`, if it has any.
+fn held_closes(held: Option<&crate::persist::HeldSends>) -> Option<&[crate::persist::HeldClose]> {
+    held.map(|h| h.closes.as_slice()).filter(|c| !c.is_empty())
 }
 
 /// A live placement the chain hasn't confirmed.
@@ -256,6 +423,7 @@ impl<S: Shadow> World<S> {
     /// gate holds them itself.
     pub fn restore(&mut self, saved: crate::persist::RuntimeState) {
         let mut memory = saved.memory;
+        let mut held = saved.held;
         let mut orders: Vec<OrderView> = saved.orders.into_values().collect();
         orders.sort_by_key(|o| (o.created_ms, o.order_id.clone()));
         let excess = orders.len().saturating_sub(MAX_ORDERS);
@@ -280,7 +448,8 @@ impl<S: Shadow> World<S> {
                 continue;
             };
             let waiting = !view.state.is_terminal();
-            if view.state == OrderState::Fired {
+            let saved_net = held.remove(&view.order_id);
+            if view.state == OrderState::Fired && held_closes(saved_net.as_ref()).is_none() {
                 view.state = OrderState::Error;
                 view.detail = "not resumed after the server restarted: it had already fired, and \
                                arming it again could act twice. Check the position and arm it again."
@@ -329,6 +498,7 @@ impl<S: Shadow> World<S> {
                 quiet: 0,
                 memory,
                 net: None,
+                saved_net,
             });
         }
     }
@@ -377,6 +547,7 @@ impl<S: Shadow> World<S> {
                 self.orders[i].waiting = false;
                 continue;
             }
+            let fired_close = e.view.state == OrderState::Fired;
             let (state, detail, machine) = match &read {
                 Err(why) => {
                     let detail = format!("resuming after a restart: {why}; trying again");
@@ -386,6 +557,21 @@ impl<S: Shadow> World<S> {
                         self.out.send(Some(&trader), Event::Order { order });
                     }
                     continue;
+                }
+                Ok(()) if fired_close => {
+                    let closes = held_closes(e.saved_net.as_ref()).unwrap_or_default();
+                    let lots: u64 = closes.iter().map(|c| c.base_lots).sum();
+                    let m = HeldCloseMachine {
+                        whole: closes.iter().all(|c| c.base_lots >= c.open_then),
+                        tries: 0,
+                        state: OrderState::Fired,
+                        detail: format!(
+                            "resumed after a restart only to send the close the network held: {lots} lots of the {} position",
+                            e.view.symbol
+                        ),
+                    };
+                    let (state, detail) = m.state();
+                    (state, detail, Some(Box::new(m) as Box<dyn Machine>))
                 }
                 Ok(()) => match self
                     .one_stop_driver(&trader, &e.view.spec, &e.view.symbol, false)
@@ -413,10 +599,17 @@ impl<S: Shadow> World<S> {
                     ),
                 },
             };
+            let marks = &self.marks;
             let e = &mut self.orders[i];
             e.waiting = false;
             if let Some(m) = machine {
                 e.machine = m;
+                // The backoff and the 30-minute limit go on. Only a fired order sends what it
+                // held; any other was built again from the read and asks again itself.
+                e.net = e
+                    .saved_net
+                    .as_ref()
+                    .map(|h| NetFail::resumed(h, fired_close, marks));
                 self.out.send(
                     Some(&trader),
                     Event::Step {
@@ -424,8 +617,11 @@ impl<S: Shadow> World<S> {
                         kind: e.view.spec.kind().to_string(),
                         step: "resumed".into(),
                         slot: 0,
-                        detail: "armed again after a restart, from a fresh read of the trader"
-                            .into(),
+                        detail: if fired_close {
+                            "taken back after a restart to send the close the network held".into()
+                        } else {
+                            "armed again after a restart, from a fresh read of the trader".into()
+                        },
                     },
                 );
             }
@@ -613,6 +809,7 @@ impl<S: Shadow> World<S> {
             quiet: 0,
             memory: None,
             net: None,
+            saved_net: None,
         });
         Ok(id)
     }
@@ -749,9 +946,22 @@ impl<S: Shadow> World<S> {
         self.remember_all();
     }
 
-    /// Saves each order's machine memory that changed since it was last saved.
+    /// Saves each order's machine memory and held sends that changed since they were last
+    /// saved.
     fn remember_all(&mut self) {
         for e in &mut self.orders {
+            // A waiting order hasn't taken back what it saved yet.
+            if !e.waiting {
+                let net = e
+                    .net
+                    .as_ref()
+                    .filter(|_| !e.view.state.is_terminal())
+                    .map(NetFail::saved);
+                if net != e.saved_net {
+                    self.out.hold(&e.view.order_id, net.as_ref());
+                    e.saved_net = net;
+                }
+            }
             let Some(m) = e.machine.memory() else {
                 continue;
             };
