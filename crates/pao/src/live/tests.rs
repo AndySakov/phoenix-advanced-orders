@@ -225,6 +225,7 @@ fn a_stop_move_leaving_the_position_alone_passes_and_a_short_closes_with_bids() 
         close_lots: None,
         market_orders: vec![],
         after: Some(482),
+        notional_bound_usdc: 0.0,
         simulated_fill_usdc: 0.0,
         ..close_check()
     };
@@ -1727,4 +1728,89 @@ async fn a_cancel_is_decoded_with_its_index() {
         Hash::new_from_array([3; 32]),
     ));
     assert_eq!(cancelled_orders(&close), Ok(Vec::new()));
+}
+
+/// A transaction that only cancels (no market order, no conditional order in its bytes) on a
+/// position of `before` lots, which the simulation leaves alone.
+fn cancel_check(before: i64) -> Check {
+    Check {
+        before,
+        after: Some(before),
+        close_lots: None,
+        market_orders: Vec::new(),
+        conditional_orders: Vec::new(),
+        mark: None,
+        notional_bound_usdc: 0.0,
+        simulated_fill_usdc: 0.0,
+        ..close_check()
+    }
+}
+
+#[test]
+fn a_cancel_only_transaction_passes_on_a_flat_flipped_or_over_the_cap_position() {
+    assert_eq!(check_limits(&config(), &cancel_check(0)), Ok(()));
+    assert_eq!(check_limits(&config(), &cancel_check(-5)), Ok(()));
+    // 48,200 lots of SOL at 61 is about 29,400 USDC, far over the 15 USDC cap.
+    assert_eq!(check_limits(&config(), &cancel_check(48_200)), Ok(()));
+}
+
+#[test]
+fn a_cancel_only_transaction_is_refused_if_its_simulation_moves_or_fills_anything() {
+    let refused = |c: Check| check_limits(&config(), &c).unwrap_err();
+    assert_eq!(
+        refused(Check {
+            after: Some(-3),
+            ..cancel_check(0)
+        }),
+        "a transaction that only cancels moved the position from 0 to -3 lots in simulation"
+    );
+    assert_eq!(
+        refused(Check {
+            simulated_fill_usdc: 0.5,
+            ..cancel_check(0)
+        }),
+        "a transaction that only cancels could fill 0.00 USDC (filled 0.50 in simulation), the \
+         cap is 15.00"
+    );
+    assert_eq!(
+        refused(Check {
+            notional_bound_usdc: 1.0,
+            ..cancel_check(0)
+        }),
+        "a transaction that only cancels could fill 1.00 USDC (filled 0.00 in simulation), the \
+         cap is 15.00"
+    );
+    assert_eq!(
+        refused(Check {
+            after: None,
+            ..cancel_check(0)
+        }),
+        "the simulation didn't return the position after"
+    );
+    assert_eq!(
+        refused(Check {
+            trader: wallet(),
+            ..cancel_check(0)
+        }),
+        format!("{} is not a live trader", wallet())
+    );
+}
+
+#[test]
+fn a_transaction_that_places_a_conditional_order_still_needs_the_position() {
+    let refused = |before: i64| {
+        check_limits(
+            &config(),
+            &Check {
+                conditional_orders: vec![stop_order(10)],
+                ..cancel_check(before)
+            },
+        )
+        .unwrap_err()
+    };
+    assert_eq!(refused(0), "no SOL position to reduce");
+    assert_eq!(
+        refused(-5),
+        "the order is for a Long position but the account holds -5 lots"
+    );
 }

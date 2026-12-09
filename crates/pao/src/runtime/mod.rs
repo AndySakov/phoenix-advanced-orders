@@ -371,6 +371,9 @@ pub struct TraderInfo {
     pub positions: BTreeMap<String, i64>,
     pub stops: BTreeMap<String, Vec<(u8, u64)>>,
     pub take_profits: TakeProfits,
+    /// Every active conditional order by symbol, read whether or not there is a position:
+    /// what a [`Tx::Cancel`] checks its orders against.
+    pub resting: RestingOrders,
     /// Base lots and Phoenix's `virtual_quote_lot_position` by symbol, both from the same
     /// account read: the entry cost the drawdown guard measures PnL from. `positions` moves
     /// with simulated fills; this doesn't. Empty if the source doesn't carry it.
@@ -387,6 +390,20 @@ pub struct TraderInfo {
 /// Live take-profit-only orders by symbol (index, trigger ticks, base lots; `None`: sized as a
 /// percent) on the side of the position.
 pub type TakeProfits = BTreeMap<String, Vec<(u8, u64, Option<u64>)>>;
+
+/// An active conditional order as read from the trader's conditional-orders account.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Resting {
+    pub index: u8,
+    /// The trigger of the leg that fires on a fall, if active.
+    pub less: Option<u64>,
+    /// The trigger of the leg that fires on a rise, if active.
+    pub greater: Option<u64>,
+    /// `None`: sized as a percent of the position.
+    pub lots: Option<u64>,
+}
+
+pub type RestingOrders = BTreeMap<String, Vec<Resting>>;
 
 /// A transaction an order needs.
 #[derive(Clone, Debug, PartialEq)]
@@ -425,6 +442,15 @@ pub enum Tx {
         legs: Vec<(u64, u64)>,
         cancel: Vec<u8>,
     },
+    /// Cancels conditional orders the order placed, each as it was read. Sent only for those
+    /// still active at their index with the same legs and size, so it never takes down an
+    /// order that took the index since. It can't fill, so the live gate lets it through on a
+    /// flat, flipped or over-the-cap position. `side`: the position the orders were for.
+    Cancel {
+        symbol: String,
+        side: PositionSide,
+        orders: Vec<Resting>,
+    },
 }
 
 impl Tx {
@@ -433,7 +459,8 @@ impl Tx {
             Tx::PlaceStop { symbol, .. }
             | Tx::PlaceBracket { symbol, .. }
             | Tx::Close { symbol, .. }
-            | Tx::PlaceTakeProfits { symbol, .. } => symbol,
+            | Tx::PlaceTakeProfits { symbol, .. }
+            | Tx::Cancel { symbol, .. } => symbol,
         }
     }
 }

@@ -27,7 +27,9 @@ fn step(step: &'static str, detail: String) -> Intent {
 
 fn tx_symbol(tx: &Tx) -> Option<&str> {
     match tx {
-        Tx::PlaceStop { symbol, .. } | Tx::Close { symbol, .. } => Some(symbol),
+        Tx::PlaceStop { symbol, .. } | Tx::Close { symbol, .. } | Tx::Cancel { symbol, .. } => {
+            Some(symbol)
+        }
         #[allow(unreachable_patterns)]
         _ => None,
     }
@@ -39,6 +41,9 @@ pub(crate) struct AutoProtectMachine {
     trader: TraderInfo,
     order_id: String,
     children: BTreeMap<String, Box<dyn Machine>>,
+    /// Trailing stops whose position closed or flipped, run until they finish: each cancels
+    /// the stop it landed first.
+    leaving: BTreeMap<String, Box<dyn Machine>>,
     detail: String,
     error: Option<String>,
 }
@@ -64,6 +69,7 @@ pub(crate) fn build_auto_protect(
         trader: trader.clone(),
         order_id: order_id.to_string(),
         children: BTreeMap::new(),
+        leaving: BTreeMap::new(),
         detail: format!(
             "{open} open position(s); arms a {}% trailing stop on each at its first mark",
             f64::from(trail_bps) / 100.0
@@ -78,7 +84,9 @@ impl AutoProtectMachine {
         for s in self.plan.on_positions(ctx.positions) {
             match s {
                 PlanStep::Drop { symbol, side } => {
-                    self.children.remove(&symbol);
+                    if let Some(child) = self.children.remove(&symbol) {
+                        self.leaving.insert(symbol.clone(), child);
+                    }
                     out.push(step(
                         "dropped",
                         format!("{symbol} {side:?} is flat or flipped: its trailing stop stops"),
@@ -131,16 +139,22 @@ impl AutoProtectMachine {
 impl Machine for AutoProtectMachine {
     fn on_mark(&mut self, ctx: &Ctx<'_>, tick: &MarkTick, mark: u64) -> Vec<Intent> {
         let mut out = self.sync(ctx);
-        for child in self.children.values_mut() {
+        for child in self.leaving.values_mut().chain(self.children.values_mut()) {
             out.extend(child.on_mark(ctx, tick, mark));
         }
+        self.leaving.retain(|_, m| !m.state().0.is_terminal());
         self.refresh();
         out
     }
 
     fn on_sim(&mut self, ctx: &Ctx<'_>, tx: &Tx, sim: &SimResult) -> Vec<Intent> {
         let mut out = Vec::new();
-        if let Some(child) = tx_symbol(tx).and_then(|s| self.children.get_mut(s)) {
+        let from = if matches!(tx, Tx::Cancel { .. }) {
+            &mut self.leaving
+        } else {
+            &mut self.children
+        };
+        if let Some(child) = tx_symbol(tx).and_then(|s| from.get_mut(s)) {
             out.extend(child.on_sim(ctx, tx, sim));
         }
         out.extend(self.sync(ctx));
@@ -171,8 +185,13 @@ impl Machine for AutoProtectMachine {
     }
 
     fn on_unsent(&mut self, tx: &Tx, why: &str) -> bool {
+        let from = if matches!(tx, Tx::Cancel { .. }) {
+            &mut self.leaving
+        } else {
+            &mut self.children
+        };
         let retries = tx_symbol(tx)
-            .and_then(|s| self.children.get_mut(s))
+            .and_then(|s| from.get_mut(s))
             .is_some_and(|child| child.on_unsent(tx, why));
         self.refresh();
         retries

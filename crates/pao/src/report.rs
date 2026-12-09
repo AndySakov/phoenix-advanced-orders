@@ -66,6 +66,34 @@ pub fn live_take_profits(
         .collect()
 }
 
+/// Every active order, as (asset id, index, less-than trigger, greater-than trigger, base
+/// lots), each leg `None` when inactive and the lots `None` when sized as a percent.
+#[allow(clippy::type_complexity)]
+pub fn live_orders(
+    orders: &phoenix_rise::accounts::conditional_orders::ConditionalOrders<'_>,
+) -> Vec<(u32, u8, Option<u64>, Option<u64>, Option<u64>)> {
+    orders
+        .iter()
+        .enumerate()
+        .filter_map(|(i, o)| {
+            let o = o.ok()?;
+            if !o.is_active() {
+                return None;
+            }
+            let leg = |l: phoenix_rise::accounts::conditional_orders::TriggerOrder| {
+                l.is_active().then(|| l.trigger_price().as_inner())
+            };
+            Some((
+                o.asset_id(),
+                u8::try_from(i).ok()?,
+                leg(o.less_trigger_order()),
+                leg(o.greater_trigger_order()),
+                (!o.flags().uses_percent()).then(|| o.fillable_size().as_inner()),
+            ))
+        })
+        .collect()
+}
+
 /// Active orders on `asset_id`, as (index, less-than trigger, greater-than trigger), each leg
 /// `None` when inactive.
 pub fn live_legs(
