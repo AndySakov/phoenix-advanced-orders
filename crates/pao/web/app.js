@@ -1031,6 +1031,8 @@ function ticket(V, { onArmed, isReplay }) {
   const fields = h("div.fields");
   const preview = h("p.preview", { "aria-live": "polite" });
   const err = h("p.bad.small", { hidden: true });
+  // Why the last arm wasn't accepted: stays until the inputs change or the next arm.
+  const refused = h("p.bad.small", { role: "alert", hidden: true });
   // Simulate: built and simulated exactly like a live order, never sent. Until live trading opens for an account
   // (outside RATCHET_LIVE_TRADERS, and RATCHET_LIVE_ALL off) it is on and locked.
   const forced = !isReplay && !isLive(t);
@@ -1050,7 +1052,7 @@ function ticket(V, { onArmed, isReplay }) {
     h("button.plate.plate-sm.plate-line", { type: "button", title: tp.description, onclick: () => { V.kind = tp.kind; V.preset = tp; rebuild(); } }, tp.name)))) : null;
   wrap.append(...[presetRow, seg,
     ACCOUNT_KINDS.has(V.kind) ? null : h("label.field", h("span", "Position"), positions.length ? symSel : h("span.muted", "no open positions")),
-    fields, preview, simRow, err, submit, ownerNote,
+    fields, preview, simRow, err, refused, submit, ownerNote,
     isReplay ? h("p.small.muted", "In the demo, your orders run against the recorded marks, simulated, and only you see them.") : null].filter(Boolean));
 
   const inputs = {};
@@ -1301,11 +1303,13 @@ function ticket(V, { onArmed, isReplay }) {
   }
 
   wrap.addEventListener("marks", update);
+  wrap.addEventListener("input", () => { refused.hidden = true; });
   wrap.addEventListener("submit", async (ev) => {
     ev.preventDefault();
     const b = build();
     if (b.error) return;
     submit.disabled = true;
+    refused.hidden = true;
     // A live order's first send goes out now; the order opens only once it lands.
     submit.textContent = isLive(t) && !(forced || simBox.checked) && !isReplay ? "Placing..." : "Arming...";
     try {
@@ -1320,8 +1324,8 @@ function ticket(V, { onArmed, isReplay }) {
     } catch (e) {
       // Not accepted: it never joins Open orders; the inputs stay, the attempt is in Transactions.
       const m = /^couldn't place it: ([\s\S]+)$/.exec(e.message);
-      err.textContent = m ? `Couldn't place it. ${refusedText(m[1])}` : `Not armed: ${e.message}`;
-      err.hidden = false;
+      refused.textContent = m ? `Couldn't place it. ${refusedText(m[1])}` : `Not armed: ${e.message}`;
+      refused.hidden = false;
     } finally {
       submit.textContent = armLabel;
       submit.disabled = false;

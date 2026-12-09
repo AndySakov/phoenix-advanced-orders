@@ -315,9 +315,11 @@ export function createMock() {
     o.view.state = "done"; o.view.detail = `${why}; closed ${pct}%`;
     emit({ type: "order", order: orderView(o) });
   }
-  // `?seed=1`: the live trader already has a trailing stop armed (with `?refuse=1`, a refused one).
+  // `?seed=1`: the live trader already has a trailing stop armed (with `?refuse=1`, an attempt refused and never opened).
   if (params.get("seed") === "1") {
-    routes.find(([m, re]) => m === "POST" && re.test("/api/orders"))[2]([], { trader: LIVE_TRADER, symbol: "SOL", kind: "trailing", params: { trail_bps: 80 } });
+    try {
+      routes.find(([m, re]) => m === "POST" && re.test("/api/orders"))[2]([], { trader: LIVE_TRADER, symbol: "SOL", kind: "trailing", params: { trail_bps: 80 } });
+    } catch { /* refused: only its transaction shows */ }
     step();
   }
   setInterval(step, 500);
