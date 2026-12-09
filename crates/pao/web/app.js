@@ -247,7 +247,10 @@ function route() {
 
 // ---------- start: your accounts, public traders, replay ----------
 const MARKETS = ["SOL", "BTC", "ETH", "SUI", "BNB", "ZEC", "LINK"];
+// Each market's list as last asked for, and when: shown at once, asked for again once SAMPLE_MS old. The server drops
+// traders whose position closed at most every 30 s.
 const sampleCache = new Map();
+const SAMPLE_MS = 30_000;
 function startView() {
   const mine = h("div.stack");
   const samples = h("div.stack");
@@ -261,9 +264,10 @@ function startView() {
   }
   function loadSamples(sym) {
     market = sym; markets.add(sym); renderChips();
-    if (!sampleCache.has(sym)) samples.replaceChildren(h("p.muted.loading", `Looking for traders with an open ${sym} position. This can take a minute.`));
-    const req = sampleCache.get(sym) || api.samples(sym);
-    sampleCache.set(sym, req);
+    const hit = sampleCache.get(sym);
+    if (!hit) samples.replaceChildren(h("p.muted.loading", `Looking for traders with an open ${sym} position. This can take a minute.`));
+    const req = hit && Date.now() - hit.at < SAMPLE_MS ? hit.req : api.samples(sym);
+    if (req !== hit?.req) sampleCache.set(sym, { at: Date.now(), req });
     req.then((list) => {
       if (market !== sym || !samples.isConnected) return;
       if (!list.length) { samples.replaceChildren(h("p.muted", `No traders with an open ${sym} position right now. Pick another market or paste an address.`)); return; }
@@ -276,7 +280,7 @@ function startView() {
         ))),
       ));
     }).catch((e) => {
-      sampleCache.delete(sym);
+      if (sampleCache.get(sym)?.req === req) sampleCache.delete(sym);
       if (market === sym) samples.replaceChildren(errorBox(`Couldn't load ${sym} traders: ${e.message}`, () => loadSamples(sym)));
     });
   }
@@ -336,6 +340,7 @@ function startView() {
   }
 
   loadSamples(market);
+  const refresh = setInterval(() => (samples.isConnected ? loadSamples(market) : clearInterval(refresh)), SAMPLE_MS);
 }
 
 async function startDemo(ev) {

@@ -42,6 +42,8 @@ const MAX_DEMOS_PER_CLIENT: usize = 1;
 const MAX_STREAMS: usize = 200;
 const MAX_STREAMS_PER_CLIENT: usize = 8;
 const MAX_LIVE_ORDERS_PER_CLIENT: usize = 20;
+/// Sample traders listed per market.
+const SAMPLES_SHOWN: usize = 10;
 
 pub struct Config {
     pub bind: std::net::IpAddr,
@@ -576,14 +578,15 @@ pub async fn serve(config: Config) -> anyhow::Result<()> {
         ))
         .with_prefs_dir(store.dir().to_path_buf())
         .with_store(store);
-    // The first sample scan takes about 30 s on public RPC: start it now so it's cached by the
-    // time someone opens the read-only demo.
-    tokio::spawn(async {
-        if let Ok(metadata) = crate::account::exchange_metadata() {
-            let rpc = crate::rpc::SolanaRpc::from_env();
-            let _ = crate::account::sample_traders(&rpc, metadata, "SOL", 10).await;
-        }
-    });
+    // A sample scan takes 10-45 s on public RPC: keep the common markets scanned so their lists
+    // never wait on one.
+    if let Ok(metadata) = crate::account::exchange_metadata() {
+        tokio::spawn(crate::account::warm_samples(
+            crate::rpc::SolanaRpc::from_env(),
+            metadata,
+            SAMPLES_SHOWN,
+        ));
+    }
     let app = router(state, &config.web_dir);
     let addr = SocketAddr::new(config.bind, config.port);
     let listener = tokio::net::TcpListener::bind(addr).await?;
@@ -791,7 +794,7 @@ async fn sample_traders(Query(q): Query<SymbolQuery>) -> Result<Json<Vec<SampleT
         return Err(bad(format!("unknown market {symbol}")));
     }
     let rpc = crate::rpc::SolanaRpc::from_env();
-    let samples = crate::account::sample_traders(&rpc, metadata, symbol, 10)
+    let samples = crate::account::sample_traders(&rpc, metadata, symbol, SAMPLES_SHOWN)
         .await
         .map_err(upstream)?;
     Ok(Json(samples.into_iter().map(Into::into).collect()))
