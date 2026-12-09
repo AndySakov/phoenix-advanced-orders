@@ -119,6 +119,54 @@ pub struct AppState {
     /// Where orders, events and alerts are kept across restarts. `None`: memory only.
     store: Option<Arc<crate::persist::Store>>,
     fee_wallet: FeeWallet,
+    /// Each trader owner's page settings: dismissed orders, price alerts, notification flags.
+    prefs: Arc<Prefs>,
+}
+
+/// Owners' page settings per trader, kept as one JSON document each: in `dir` (0600) when
+/// there is one, else in memory.
+#[derive(Default)]
+pub struct Prefs {
+    dir: Option<PathBuf>,
+    mem: Mutex<BTreeMap<String, serde_json::Value>>,
+}
+
+/// The most a trader's settings may take.
+const MAX_PREFS_BYTES: usize = 12 * 1024;
+
+impl Prefs {
+    fn path(&self, trader: &Pubkey) -> Option<PathBuf> {
+        self.dir
+            .as_ref()
+            .map(|d| d.join(format!("prefs-{trader}.json")))
+    }
+    fn get(&self, trader: &Pubkey) -> serde_json::Value {
+        if let Some(v) = self
+            .mem
+            .lock()
+            .expect("unpoisoned")
+            .get(&trader.to_string())
+        {
+            return v.clone();
+        }
+        self.path(trader)
+            .and_then(|p| std::fs::read(p).ok())
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_else(|| json!({}))
+    }
+    fn put(&self, trader: &Pubkey, v: serde_json::Value) -> std::io::Result<()> {
+        if let Some(p) = self.path(trader) {
+            if let Some(d) = p.parent() {
+                std::fs::create_dir_all(d)?;
+            }
+            auth::write_private(&p, &v.to_string())?;
+        }
+        self.mem
+            .lock()
+            .expect("unpoisoned")
+            .insert(trader.to_string(), v);
+        Ok(())
+    }
 }
 
 /// Who may call: the `Host` values this server answers to (anything else is DNS
@@ -232,7 +280,17 @@ impl AppState {
             live: None,
             store: None,
             fee_wallet: chain_fee_wallet(),
+            prefs: Arc::default(),
         }
+    }
+
+    /// Keeps owners' page settings in `dir`.
+    pub fn with_prefs_dir(mut self, dir: PathBuf) -> Self {
+        self.prefs = Arc::new(Prefs {
+            dir: Some(dir),
+            mem: Mutex::default(),
+        });
+        self
     }
 
     /// Reads live traders' trading wallets with `f` instead of from mainnet.
@@ -321,6 +379,7 @@ pub fn router(state: AppState, web_dir: &std::path::Path) -> Router {
         .route("/api/wallet/{owner}/traders", get(wallet_traders))
         .route("/api/trader/{trader}", get(trader))
         .route("/api/trader/{trader}/health", get(health::trader_health))
+        .route("/api/trader/{trader}/prefs", get(get_prefs).put(put_prefs))
         .route("/api/sample-traders", get(sample_traders))
         .route("/api/delegate", post(delegate))
         .route("/api/revoke", post(revoke))
@@ -340,6 +399,10 @@ pub fn router(state: AppState, web_dir: &std::path::Path) -> Router {
             state.store.clone(),
         ))
         .merge(auth::router(state.auth.clone()))
+        .layer(axum::middleware::from_fn_with_state(
+            state.auth.clone(),
+            auth::refresh,
+        ))
         .layer(RequestBodyLimitLayer::new(MAX_BODY))
         .layer(cors(state.access.clone()));
     let app = if web_dir.join("index.html").is_file() {
@@ -507,10 +570,11 @@ pub async fn serve(config: Config) -> anyhow::Result<()> {
         )?
         .with_shared_privy(privy)
         .with_live(live.clone())
-        // Challenges are signed with a key kept in the database: a restart voids no sign-in.
+        // Sessions are signed with a key kept in the database: a restart signs nobody out.
         .with_auth(Arc::new(
-            auth::Auth::mainnet().with_key(store.session_key(auth::random_bytes)?),
+            auth::Auth::mainnet().keep_in(store.dir(), store.session_key(auth::random_bytes)?)?,
         ))
+        .with_prefs_dir(store.dir().to_path_buf())
         .with_store(store);
     // The first sample scan takes about 30 s on public RPC: start it now so it's cached by the
     // time someone opens the read-only demo.
@@ -676,6 +740,42 @@ async fn trader(
             Err(e) => eprintln!("reading {trader}'s trading wallet: {e:#}"),
         }
     }
+    Ok(Json(v))
+}
+
+/// The trader owner's page settings; only the owner reads them.
+async fn get_prefs(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(trader): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    state.auth.require(&headers, &trader).await?;
+    Ok(Json(state.prefs.get(&pubkey(&trader, "trader")?)))
+}
+
+/// Replaces the trader owner's page settings; only the owner writes them.
+async fn put_prefs(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(trader): Path<String>,
+    Json(v): Json<serde_json::Value>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    state.auth.require(&headers, &trader).await?;
+    if !v.is_object() {
+        return Err(bad("settings must be a JSON object"));
+    }
+    if v.to_string().len() > MAX_PREFS_BYTES {
+        return Err(bad(format!(
+            "settings take at most {MAX_PREFS_BYTES} bytes"
+        )));
+    }
+    let trader = pubkey(&trader, "trader")?;
+    state.prefs.put(&trader, v.clone()).map_err(|e| {
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("couldn't keep the settings: {e}"),
+        )
+    })?;
     Ok(Json(v))
 }
 

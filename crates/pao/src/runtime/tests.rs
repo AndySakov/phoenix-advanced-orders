@@ -2961,3 +2961,34 @@ async fn a_simulated_order_on_a_live_trader_opens_at_once() {
     let lines = order_lines(&drain(&mut rx));
     assert!(lines[0].starts_with("o1 order Armed"), "{lines:#?}");
 }
+
+/// A simulation of a live trader's order that is sent for real is only the check before
+/// sending: no "simulated" transaction for it. An order armed with Simulate still has its own.
+#[tokio::test]
+async fn a_live_orders_pre_send_check_is_not_a_transaction() {
+    for simulate in [false, true] {
+        let fake = Rc::new(Fake {
+            live: true,
+            ..Fake::new(true)
+        });
+        let (mut world, mut rx) = live_world(fake);
+        world
+            .add(
+                NewOrder {
+                    simulate,
+                    ..trailing("SOL")
+                },
+                0,
+            )
+            .await
+            .unwrap();
+        for (slot, tick) in &tape()[..20] {
+            world.on_tick(tick, *slot).await;
+        }
+        let sims = drain(&mut rx)
+            .into_iter()
+            .filter(|l| l.starts_with("o1 sim"))
+            .count();
+        assert_eq!(sims > 0, simulate, "simulate={simulate}");
+    }
+}

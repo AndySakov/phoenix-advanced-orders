@@ -8,7 +8,9 @@
 //!    message must be for this host and unexpired, its nonce unused, and the signature the
 //!    owner's. Only then is the nonce recorded as used. The answer sets [`COOKIE`]: httpOnly,
 //!    Secure, SameSite=Strict, good for [`SESSION_TTL_MS`], bound to the owner wallet and to
-//!    the Origin that signed in.
+//!    the Origin that signed in. The cookie is a token this server signs (owner, origin,
+//!    expiry, traders) under a key kept on the volume, so a restart signs nobody out; each
+//!    request it authorises slides its expiry to [`SESSION_TTL_MS`] from then.
 //!    The wallet's trader accounts are read from chain at this point: a wallet that owns none
 //!    gets no session, and the session covers only those traders.
 //! 4. A request that needs the owner carries the cookie from that same Origin, the trader
@@ -29,11 +31,18 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use solana_pubkey::Pubkey;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+
 use super::{ApiError, bad, pubkey};
 
 pub const COOKIE: &str = "ratchet_session";
 pub const CHALLENGE_TTL_MS: u64 = 5 * 60_000;
-pub const SESSION_TTL_MS: u64 = 30 * 60_000;
+pub const SESSION_TTL_MS: u64 = 7 * 24 * 60 * 60_000;
+/// A session is signed again with a fresh expiry once it is this old.
+pub const REFRESH_AFTER_MS: u64 = 60 * 60_000;
+/// However much it slides, a session ends this long after its sign-in.
+pub const MAX_SESSION_MS: u64 = 30 * 24 * 60 * 60_000;
 /// How long a trader's on-chain owner, once read, is trusted.
 pub const OWNER_TTL_MS: u64 = 30_000;
 
@@ -54,44 +63,77 @@ pub struct Session {
     pub expires_ms: u64,
     /// The traders the wallet owned at sign-in: the only ones the session reaches.
     pub traders: BTreeSet<Pubkey>,
+    /// Drawn at sign-in and kept as the session slides: signing out revokes it.
+    pub id: String,
+    /// When the wallet signed in.
+    pub signed_in_ms: u64,
 }
 
 pub struct Auth {
     owner_of: OwnerOf,
     traders_of: TradersOf,
     clock: Clock,
-    /// Keys the challenges' HMACs: HMAC(the server key, a boot id drawn at start). Used
-    /// nonces are kept in memory only, so a challenge from an earlier run, which could have
-    /// been used already, must not check out, even under a key kept in the database.
+    /// Keys the sessions' HMACs. Kept on the volume in production, so sessions outlive a
+    /// restart.
     key: [u8; 32],
-    boot_id: [u8; 32],
+    /// Keys the challenges' HMACs; drawn at start, so a restart voids sign-ins in progress
+    /// (their used nonces are only in memory).
+    challenge_key: [u8; 32],
     /// Nonces signed in with, until they expire.
     used: Mutex<HashMap<String, u64>>,
-    sessions: Mutex<HashMap<String, Session>>,
+    /// Signed-out sessions' ids, until any token of theirs has expired; kept in
+    /// `revoked_file` when there is one.
+    revoked: Mutex<HashMap<String, u64>>,
+    revoked_file: Option<std::path::PathBuf>,
+    #[cfg(test)]
+    fixed: Mutex<HashMap<String, Session>>,
     /// Traders' owners as last read, and when.
     owners: Mutex<HashMap<Pubkey, (Option<Pubkey>, u64)>>,
 }
 
 impl Auth {
     pub fn new(owner_of: OwnerOf, traders_of: TradersOf, clock: Clock) -> Self {
-        let boot_id = random_bytes();
         Self {
             owner_of,
             traders_of,
             clock,
-            key: hmac(&random_bytes(), &boot_id),
-            boot_id,
+            key: random_bytes(),
+            challenge_key: random_bytes(),
             used: Mutex::default(),
-            sessions: Mutex::default(),
+            revoked: Mutex::default(),
+            revoked_file: None,
+            #[cfg(test)]
+            fixed: Mutex::default(),
             owners: Mutex::default(),
         }
     }
 
-    /// Derives this run's challenge key from `key` (kept in the database) instead of one
-    /// drawn at start. Challenges still don't outlive the run.
-    pub fn with_key(mut self, key: [u8; 32]) -> Self {
-        self.key = hmac(&key, &self.boot_id);
-        self
+    /// Signs sessions with `key` (the database's: see [`crate::persist::Store::session_key`])
+    /// and keeps sign-outs in `dir/signed-out`, so both outlive a restart.
+    pub fn keep_in(mut self, dir: &std::path::Path, key: [u8; 32]) -> anyhow::Result<Self> {
+        std::fs::create_dir_all(dir)?;
+        self.key = key;
+        let file = dir.join("signed-out");
+        let now = (self.clock)();
+        // Fails closed: a sign-out list that can't be read would revive signed-out sessions.
+        let text = match std::fs::read_to_string(&file) {
+            Ok(t) => Some(t),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => anyhow::bail!("reading signed-out sessions in {}: {e}", file.display()),
+        };
+        if let Some(text) = text {
+            let mut revoked = self.revoked.lock().expect("unpoisoned");
+            for l in text.lines() {
+                if let Some((id, e)) = l.split_once(' ')
+                    && let Ok(e) = e.parse::<u64>()
+                    && e > now
+                {
+                    revoked.insert(id.to_string(), e);
+                }
+            }
+        }
+        self.revoked_file = Some(file);
+        Ok(self)
     }
 
     /// Owners read from mainnet, the wall clock.
@@ -128,16 +170,7 @@ impl Auth {
                 "sign in with this trader's owner wallet to arm, cancel or change its orders and alerts",
             )
         })?;
-        let now = (self.clock)();
-        let mut sessions = self.sessions.lock().expect("unpoisoned");
-        let s = match sessions.get(token) {
-            Some(s) if s.expires_ms > now => s.clone(),
-            Some(_) => {
-                sessions.remove(token);
-                return Err(unauthorized("your sign-in expired: sign in again"));
-            }
-            None => return Err(unauthorized("your sign-in isn't valid: sign in again")),
-        };
+        let s = self.read_token(token)?;
         if !same_origin(headers, &s.origin) {
             return Err(ApiError(
                 StatusCode::FORBIDDEN,
@@ -148,6 +181,90 @@ impl Auth {
             ));
         }
         Ok(s)
+    }
+
+    /// Signs `s` as a cookie value: its fields, then their HMAC under [`Auth::key`].
+    fn token(&self, s: &Session) -> String {
+        let body = Claims {
+            o: s.owner.to_string(),
+            g: s.origin.clone(),
+            e: s.expires_ms,
+            t: s.traders.iter().map(Pubkey::to_string).collect(),
+            i: s.id.clone(),
+            a: s.signed_in_ms,
+        };
+        let body = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&body).expect("serializes"));
+        let mac = self.token_mac(&body);
+        format!("{body}.{mac}")
+    }
+
+    fn token_mac(&self, body: &str) -> String {
+        hex(&hmac(&self.key, format!("session:{body}").as_bytes()))
+    }
+
+    /// The unexpired, not signed-out session `token` holds, if this server signed it.
+    fn read_token(&self, token: &str) -> Result<Session, ApiError> {
+        let now = (self.clock)();
+        #[cfg(test)]
+        if let Some(s) = self.fixed.lock().expect("unpoisoned").get(token) {
+            return Ok(s.clone());
+        }
+        let invalid = || unauthorized("your sign-in isn't valid: sign in again");
+        let (body, mac) = token.split_once('.').ok_or_else(invalid)?;
+        if !same(self.token_mac(body).as_bytes(), mac.as_bytes()) {
+            return Err(invalid());
+        }
+        let c: Claims = URL_SAFE_NO_PAD
+            .decode(body)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .ok_or_else(invalid)?;
+        if self.revoked.lock().expect("unpoisoned").contains_key(&c.i) {
+            return Err(unauthorized("you signed out: sign in again"));
+        }
+        if c.e <= now || now.saturating_sub(c.a) >= MAX_SESSION_MS {
+            return Err(unauthorized("your sign-in expired: sign in again"));
+        }
+        Ok(Session {
+            owner: c.o.parse().map_err(|_| invalid())?,
+            origin: c.g,
+            expires_ms: c.e,
+            traders: c
+                .t
+                .iter()
+                .map(|t| t.parse())
+                .collect::<Result<_, _>>()
+                .map_err(|_| invalid())?,
+            id: c.i,
+            signed_in_ms: c.a,
+        })
+    }
+
+    /// A fresh cookie for the session in `headers` once it is over [`REFRESH_AFTER_MS`] old:
+    /// the same session, expiring [`SESSION_TTL_MS`] from now.
+    fn refreshed(&self, headers: &HeaderMap) -> Option<HeaderValue> {
+        let mut s = self.session_of(headers).ok()?;
+        let now = (self.clock)();
+        if s.expires_ms > now + SESSION_TTL_MS - REFRESH_AFTER_MS {
+            return None;
+        }
+        s.expires_ms = (now + SESSION_TTL_MS).min(s.signed_in_ms + MAX_SESSION_MS);
+        Some(set_cookie(&self.token(&s), SESSION_TTL_MS / 1000))
+    }
+
+    /// Signs out `s`: none of its tokens, slid or not, is good again. Errs if the sign-out
+    /// couldn't be kept for after a restart.
+    fn revoke(&self, s: &Session) -> std::io::Result<()> {
+        let now = (self.clock)();
+        let mut revoked = self.revoked.lock().expect("unpoisoned");
+        revoked.retain(|_, e| *e > now);
+        // A token slid just now could expire this late.
+        revoked.insert(s.id.clone(), now + SESSION_TTL_MS);
+        if let Some(file) = &self.revoked_file {
+            let lines: String = revoked.iter().map(|(i, e)| format!("{i} {e}\n")).collect();
+            write_private(file, &lines)?;
+        }
+        Ok(())
     }
 
     /// The session in `headers`, if its wallet owns `trader` on chain now.
@@ -208,7 +325,7 @@ impl Auth {
     }
 
     fn mac(&self, message: &str) -> String {
-        hex(&hmac(&self.key, message.as_bytes()))
+        hex(&hmac(&self.challenge_key, message.as_bytes()))
     }
 
     fn challenge(&self, domain: &str, owner: Pubkey) -> ChallengeView {
@@ -296,24 +413,74 @@ impl Auth {
                 ),
             ));
         }
-        let token = hex(&random_bytes());
         let s = Session {
             owner: fields.owner,
             origin: origin.to_string(),
             expires_ms: now + SESSION_TTL_MS,
             traders,
+            id: hex(&random_bytes()[..16]),
+            signed_in_ms: now,
         };
-        let mut sessions = self.sessions.lock().expect("unpoisoned");
-        sessions.retain(|_, s| s.expires_ms > now);
-        sessions.insert(token.clone(), s.clone());
-        Ok((token, s))
+        Ok((self.token(&s), s))
     }
 
-    fn sign_out(&self, headers: &HeaderMap) {
+    fn sign_out(&self, headers: &HeaderMap) -> std::io::Result<()> {
         if let Some(t) = cookie(headers) {
-            self.sessions.lock().expect("unpoisoned").remove(t);
+            #[cfg(test)]
+            self.fixed.lock().expect("unpoisoned").remove(t);
+            if let Ok(s) = self.read_token(t) {
+                self.revoke(&s)?;
+            }
         }
+        Ok(())
     }
+}
+
+/// A session token's signed fields.
+#[derive(Serialize, Deserialize)]
+struct Claims {
+    o: String,
+    g: String,
+    e: u64,
+    t: Vec<String>,
+    i: String,
+    a: u64,
+}
+
+/// Writes `text` to `path`, readable by this user only, by way of a temporary file.
+pub(crate) fn write_private(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let tmp = path.with_extension("tmp");
+    {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+        let mut f = opts.open(&tmp)?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()?;
+    }
+    std::fs::rename(tmp, path)
+}
+
+/// Slides a valid session: a response to a request carrying one over [`REFRESH_AFTER_MS`]
+/// old sets a fresh cookie.
+pub async fn refresh(
+    State(auth): State<Arc<Auth>>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    // A sign-out clears the cookie; nothing to slide.
+    let fresh = (req.method() != axum::http::Method::DELETE)
+        .then(|| auth.refreshed(req.headers()))
+        .flatten();
+    let mut r = next.run(req).await;
+    if let Some(c) = fresh
+        && !r.headers().contains_key(header::SET_COOKIE)
+    {
+        r.headers_mut().insert(header::SET_COOKIE, c);
+    }
+    r
 }
 
 /// What the server reads back from a message it issued (its HMAC already checked).
@@ -553,7 +720,13 @@ async fn whoami(
 }
 
 async fn sign_out(State(auth): State<Arc<Auth>>, headers: HeaderMap) -> Response {
-    auth.sign_out(&headers);
+    if let Err(e) = auth.sign_out(&headers) {
+        return ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("couldn't record the sign-out, so it wouldn't survive a restart: {e}"),
+        )
+        .into_response();
+    }
     let mut r = Json(serde_json::json!({ "signed_out": true })).into_response();
     r.headers_mut()
         .insert(header::SET_COOKIE, set_cookie("", 0));
@@ -564,13 +737,15 @@ async fn sign_out(State(auth): State<Arc<Auth>>, headers: HeaderMap) -> Response
 impl Auth {
     /// A live session of `owner` under `token`, signed in from `origin`, without signing.
     pub fn insert_session(&self, token: &str, owner: Pubkey, origin: &str, traders: &[&str]) {
-        self.sessions.lock().expect("unpoisoned").insert(
+        self.fixed.lock().expect("unpoisoned").insert(
             token.into(),
             Session {
                 owner,
                 origin: origin.into(),
                 expires_ms: u64::MAX,
                 traders: traders.iter().map(|t| t.parse().expect("pubkey")).collect(),
+                id: token.into(),
+                signed_in_ms: 0,
             },
         );
     }

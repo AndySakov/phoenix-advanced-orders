@@ -854,8 +854,16 @@ impl<S: Shadow> World<S> {
                     } else {
                         self.apply_fill(&trader, &tx, &sim);
                     }
-                    let event = self.sim_event(order_id, &tx, &sim);
-                    self.out.send(Some(&trader), event);
+                    // A simulation of an order that is sent for real is only the check before
+                    // sending: the send's own result is its transaction.
+                    let check_only = sim.live.is_none()
+                        && self.out.session.is_none()
+                        && !self.orders[i].view.simulate
+                        && self.shadow.is_live(&trader);
+                    if !check_only {
+                        let event = self.sim_event(order_id, &tx, &sim);
+                        self.out.send(Some(&trader), event);
+                    }
                     let more = {
                         let e = &mut self.orders[i];
                         let ctx = Ctx {
