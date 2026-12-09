@@ -9,7 +9,7 @@ use serde_json::Value;
 use crate::runtime::{Event, Published};
 
 /// Events kept per trader.
-pub const KEPT: usize = 200;
+pub const KEPT: usize = crate::persist::EVENTS_KEPT;
 /// Traders kept; the one with the oldest last event goes first.
 const TRADERS: usize = 1_000;
 
@@ -20,8 +20,17 @@ pub struct History {
     store: Option<Arc<crate::persist::Store>>,
 }
 
+/// An event [`History::push`] kept, for the store.
+pub struct Kept {
+    trader: String,
+    at_ms: u64,
+    event: Event,
+    /// The trader dropped to make room, if one was.
+    evicted: Option<String>,
+}
+
 impl History {
-    /// The events `store` kept, keeping every new one there.
+    /// The events `store` kept; [`keep`] appends every new one there.
     pub fn restored(store: Arc<crate::persist::Store>) -> Self {
         let by_trader = store
             .events()
@@ -37,14 +46,16 @@ impl History {
         }
     }
 
-    /// Keeps `p` if it is about a trader (not a demo session) and isn't a mark.
-    pub fn push(&mut self, p: Published, at_ms: u64) {
+    /// Keeps `p` if it is about a trader (not a demo session) and isn't a mark. Returns what
+    /// it kept, for the store.
+    pub fn push(&mut self, p: Published, at_ms: u64) -> Option<Kept> {
         let (Some(trader), None) = (p.trader, p.session) else {
-            return;
+            return None;
         };
         if matches!(p.event, Event::Mark { .. }) {
-            return;
+            return None;
         }
+        let mut evicted = None;
         if !self.by_trader.contains_key(&trader) && self.by_trader.len() >= TRADERS {
             let stalest = self
                 .by_trader
@@ -53,19 +64,20 @@ impl History {
                 .map(|(k, _)| k.clone());
             if let Some(k) = stalest {
                 self.by_trader.remove(&k);
-                if let Some(store) = &self.store {
-                    store.remove_events(&k);
-                }
+                evicted = Some(k);
             }
         }
         let q = self.by_trader.entry(trader.clone()).or_default();
         while q.len() >= KEPT {
             q.pop_front();
         }
-        q.push_back((at_ms, p.event));
-        if let Some(store) = &self.store {
-            store.save_events(&trader, q);
-        }
+        q.push_back((at_ms, p.event.clone()));
+        Some(Kept {
+            trader,
+            at_ms,
+            event: p.event,
+            evicted,
+        })
     }
 
     /// `trader`'s events, oldest first, each as the stream sends it plus `at_ms`.
@@ -83,6 +95,21 @@ impl History {
     }
 }
 
+/// Keeps `p` in `history`, then appends it to the history's store with the lock released.
+pub fn keep(history: &Mutex<History>, p: Published, at_ms: u64) {
+    let (kept, store) = {
+        let mut h = history.lock().expect("lock");
+        (h.push(p, at_ms), h.store.clone())
+    };
+    let (Some(k), Some(store)) = (kept, store) else {
+        return;
+    };
+    if let Some(gone) = k.evicted {
+        store.remove_events(&gone);
+    }
+    store.append_event(&k.trader, k.at_ms, &k.event);
+}
+
 /// Keeps every trader event the runtime publishes in `history`.
 pub async fn record(
     mut published: tokio::sync::broadcast::Receiver<Published>,
@@ -91,7 +118,7 @@ pub async fn record(
     use tokio::sync::broadcast::error::RecvError;
     loop {
         match published.recv().await {
-            Ok(p) => history.lock().expect("lock").push(p, now_ms()),
+            Ok(p) => keep(&history, p, now_ms()),
             Err(RecvError::Lagged(_)) => {}
             Err(RecvError::Closed) => return,
         }
@@ -175,9 +202,10 @@ mod restart {
     #[test]
     fn a_restart_keeps_each_traders_last_200_events() {
         let dir = crate::persist::test_dir("events");
-        let mut h = History::restored(Arc::new(Store::open(&dir).unwrap()));
+        let h = Mutex::new(History::restored(Arc::new(Store::open(&dir).unwrap())));
         for n in 0..230 {
-            h.push(
+            keep(
+                &h,
                 Published {
                     trader: Some("T".into()),
                     session: None,
@@ -192,7 +220,7 @@ mod restart {
                 1_000 + n,
             );
         }
-        let before = h.of("T");
+        let before = h.lock().unwrap().of("T");
         drop(h);
         let h = History::restored(Arc::new(Store::open(&dir).unwrap()));
         assert_eq!(h.of("T"), before);

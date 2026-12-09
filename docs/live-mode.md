@@ -127,24 +127,25 @@ If landing fails after the gate passed, the transaction shows `Live: <error>`. T
 
 ## Restarts
 
-Every deploy restarts the server, and Fly can restart the machine on its own. What the server knows is kept in `keys/state/` on the Fly volume (`/app/keys/state`), each file written whole to a temporary file, synced and renamed, on every change:
+Every deploy restarts the server, and Fly can restart the machine on its own. What the server knows is kept in `keys/state/` on the Fly volume (`/app/keys/state`). JSON files are written whole on every change: a temporary file, fsync, rename, then an fsync of the directory. Event files are append-only.
 
 | File | What |
 |---|---|
-| `runtime.json` | Every order (armed and finished), and each live send that may still land |
-| `events/<trader>.json` | The trader's last 200 events (`GET /api/events`) |
+| `pending.json` | Each live send that may still land: its signature and its blockhash's last valid block height. Written only around a send |
+| `runtime.json` | Every order, armed and finished |
+| `events/<trader>.jsonl` | The trader's events (`GET /api/events`), one a line, appended and fsynced; compacted to the last 200 once the file reaches 400 lines |
 | `alerts.json` | Each trader's alert registration (webhook, Telegram chat, token). Demo sessions' aren't kept |
 
-Before a live transaction goes to the RPC, its signature and its blockhash's last valid block height go to `runtime.json`; if that write fails, nothing is sent. The entry goes when landing ends with a known result, and stays while the send may still land.
+Before a live transaction goes to the RPC, the gate's ticket records its signature in `pending.json`; if that write fails, nothing is sent. The live gate clears the record when landing ends with a known result, or when the chain later settles a send that may still land. Nothing else removes it: a restart in shadow mode (kill switch on) keeps it for the next live run.
 
 On startup:
 
-1. Each send that may still land holds its trader: nothing is sent for it until the chain shows the signature or its blockhash expires (checked every 2 s). That send is never sent again.
+1. The live gate reads `pending.json`. Each send that may still land holds its trader: nothing is sent for it until the chain shows the signature or its blockhash expires (checked every 2 s, and before any send). That send is never sent again. If `pending.json` exists but can't be read (or, from a version before it existed, `runtime.json` can't), the gate sends nothing at all for 3 minutes after startup (`the record of live sends that may still land couldn't be read at startup; …`): longer than a blockhash stays valid, so whatever it held has landed or expired by then.
 2. Each armed order waits (`resuming after a restart: …`) until its trader has no send pending, then is armed again from a fresh read of the trader from chain, as if just placed, with its order id and creation time. A `resumed` step marks it. A trailing stop keeps Phoenix's stop if it is tighter than the trail. An order that can't be armed again (the position is gone) ends in error, `couldn't resume after a restart: …`.
 3. An order that had already fired when the server stopped isn't armed again: it could act twice (a 50% time exit would close half of what is left). It ends in error with that reason.
 4. A scale-out isn't armed again: its take-profits may already be on Phoenix, and placing them again could double them. It ends in error with that reason: check Phoenix and arm it again.
 
-A file that doesn't parse is moved aside as `<file>.corrupt-<unix ms>`, printed, and listed in `/api/health` under `persist_problems`; the server starts without it (a corrupt `runtime.json`: nothing armed).
+A file that doesn't parse is moved aside as `<file>.corrupt-<unix ms>`, printed, and listed in `/api/health` under `persist_problems`; the server starts without it (a corrupt `runtime.json`: nothing armed; the pending sends in `pending.json` still hold their traders). A line of an event file cut short by a crash is skipped and reported the same way.
 
 ## What to watch
 

@@ -4,3 +4,4 @@
 - A live signature is on disk before it reaches the RPC; on startup its trader is held until the chain settles it, then its orders re-arm from a fresh chain read.
 - Scale-outs are not re-armed (could double take-profits); they end in error with the reason.
 - Corrupt files: moved aside, printed, in `/api/health` `persist_problems`; server starts without them.
+- [live-persist2] Pending sends moved to `pending.json`, loaded by the live gate itself and cleared by it when a send settles (landing result or later chain check). The world never clears one, so a kill-switch restart keeps it. Unreadable record: no live sends for 3 minutes after startup. Events are append-only `.jsonl`, written outside the history lock, compacted at 400 lines to the last 200. Every write fsyncs the file and, for renames and new files, the directory.

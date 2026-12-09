@@ -198,7 +198,8 @@ impl<S: Shadow> World<S> {
     /// live one waits, doing nothing, until [`World::resume_ready`] arms it again from a fresh
     /// read of its trader. An order that had fired isn't resumed: it could act twice. Nor is
     /// a scale-out: its take-profits may already be on Phoenix, and placing them again could
-    /// double them. Call [`Shadow::hold`] for each pending send first.
+    /// double them. `saved.pending` says which traders wait for a send to settle; the live
+    /// gate holds them itself.
     pub fn restore(&mut self, saved: crate::persist::RuntimeState) {
         let mut orders: Vec<OrderView> = saved.orders.into_values().collect();
         orders.sort_by_key(|o| (o.created_ms, o.order_id.clone()));
@@ -293,11 +294,7 @@ impl<S: Shadow> World<S> {
             if !self.shadow.release(trader).await {
                 continue;
             }
-            if let Some(p) = self.held.remove(&trader)
-                && let Some(store) = &self.out.store
-            {
-                store.remove_pending_if(&trader.to_string(), &p.signature);
-            }
+            self.held.remove(&trader);
             self.resume(trader).await;
         }
         self.orders
@@ -1248,14 +1245,7 @@ pub(crate) async fn drive<S: Shadow + 'static, M: MarkSource>(
     let mut subscribed: BTreeSet<String> = BTreeSet::new();
     let mut resuming = false;
     if let Some(store) = &store {
-        let saved = store.runtime();
-        for (trader, pending) in &saved.pending {
-            match trader.parse() {
-                Ok(t) => shadow.hold(t, pending).await,
-                Err(_) => store.remove_pending(trader),
-            }
-        }
-        live.restore(saved);
+        live.restore(store.runtime());
         resuming = live.resume_ready().await;
         subscribe_new(live.symbols(), &mut marks, &mut subscribed, &tick_tx);
     }

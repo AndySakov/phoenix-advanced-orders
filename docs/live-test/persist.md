@@ -6,3 +6,8 @@
 4. `curl -s https://ratchet-app.teminife.com/api/health`: `persist_problems` is `[]`.
 
 Failure case: stop the server, write junk into `keys/state/runtime.json`, start it. `/api/health` lists the file under `persist_problems` (moved to `runtime.json.corrupt-<ms>`), the app shows no armed orders, and arming a new one works.
+
+## [live-persist2]
+
+- After a restart, `ls keys/state` (or `flyctl ssh console -C "ls /app/keys/state /app/keys/state/events"`) shows `pending.json`, `runtime.json`, `alerts.json` and `events/<trader>.jsonl`. Event files grow by one line per event and drop back to 200 lines once they reach 400.
+- Failure case: stop the server, write junk into `keys/state/pending.json`, and start it. `/api/health` lists the file under `persist_problems`. For 3 minutes, every live send for a live trader is refused with `the record of live sends that may still land couldn't be read at startup; …`. After that, sends go out again.

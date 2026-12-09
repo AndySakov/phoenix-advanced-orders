@@ -83,13 +83,15 @@ impl ChainShadow {
             let (done, landings) = mpsc::unbounded_channel();
             Live {
                 config: config.clone(),
-                gate: Arc::new(tokio::sync::Mutex::new(Gate::new(config))),
+                gate: Arc::new(tokio::sync::Mutex::new(match store {
+                    Some(store) => Gate::new(config).with_store(store, crate::live::unix_ms()),
+                    None => Gate::new(config),
+                })),
                 wire: ChainWire {
                     rpc: Arc::new(SolanaRpc::new(self.rpc.url())),
                     privy,
                     metadata: self.metadata,
                     builder_account: self.builder_account,
-                    store,
                 },
                 done,
                 landings: std::cell::RefCell::new(Some(landings)),
@@ -239,11 +241,6 @@ impl ChainShadow {
         tokio::task::spawn_local(async move {
             let landed = crate::live::land(&wire, ticket, &ixs, signer).await;
             gate.lock().await.settle(trader, &landed);
-            if let Some(store) = &wire.store
-                && !crate::live::may_still_land(&landed)
-            {
-                store.remove_pending(&trader.to_string());
-            }
             let out = crate::live::outcome(landed);
             let sim = if out.landed() {
                 SimResult {
@@ -627,16 +624,6 @@ impl Shadow for ChainShadow {
         self.live.as_ref().is_some_and(|l| l.config.is_live(trader))
     }
 
-    async fn hold(&self, trader: Pubkey, pending: &crate::persist::PendingSend) {
-        if let Some(live) = &self.live {
-            live.gate.lock().await.hold(
-                trader,
-                pending.signature.clone(),
-                pending.last_valid_block_height,
-            );
-        }
-    }
-
     async fn release(&self, trader: Pubkey) -> bool {
         match &self.live {
             Some(live) => live.gate.lock().await.release(&live.wire, trader).await,
@@ -729,7 +716,6 @@ struct ChainWire {
     privy: Arc<Privy>,
     metadata: &'static PhoenixMetadata,
     builder_account: Pubkey,
-    store: Option<Arc<crate::persist::Store>>,
 }
 
 impl crate::live::SimulateExact for ChainWire {
@@ -793,17 +779,8 @@ impl Wire for ChainWire {
             sim: self,
             signer: &privy,
         };
-        let record = |signature: &str, last_valid_block_height: u64| match &self.store {
-            Some(store) => store
-                .put_pending(
-                    &trader.to_string(),
-                    crate::persist::PendingSend {
-                        signature: signature.to_string(),
-                        last_valid_block_height,
-                    },
-                )
-                .map_err(|e| anyhow::anyhow!("couldn't record the send before sending: {e:#}")),
-            None => Ok(()),
+        let record = |signature: &str, last_valid_block_height: u64| {
+            ticket.record(signature, last_valid_block_height)
         };
         crate::landing::land_recorded(
             &crate::landing::Rpc::new(self.rpc.url()),
