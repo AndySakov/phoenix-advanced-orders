@@ -1,4 +1,4 @@
-import { api, stream, alertStream, MOCK, BASE, API_REFUSED, ownerSession, saveOwnerSession, dropOwnerSession, dropOwnerSessions } from "./api.js";
+import { api, stream, alertStream, MOCK, BASE, API_REFUSED } from "./api.js";
 import { check as checkTx } from "./txcheck.js";
 import * as W from "./wallet.js";
 import { chart } from "./chart.js";
@@ -156,7 +156,7 @@ function renderWallet() {
     const a = S.session.account.address;
     box.replaceChildren(
       addr(a),
-      h("button.plate.plate-sm.plate-line", { type: "button", onclick: async () => { await W.disconnect(S.session); S.session = null; dropOwnerSessions(); renderWallet(); route(); } }, "Disconnect"),
+      h("button.plate.plate-sm.plate-line", { type: "button", onclick: async () => { await W.disconnect(S.session); S.session = null; S.signedIn = null; api.signOut().catch(() => {}); renderWallet(); route(); } }, "Disconnect"),
     );
   } else if (S.walletList.length) {
     box.replaceChildren(...connectButtons("plate-sm"));
@@ -183,25 +183,28 @@ async function doConnect(w) {
   }
 }
 
-// Signs in as `t`'s owner unless this tab already has a live session: the connected wallet must own the trader, and
-// it signs the server's message (not a transaction). Every arm, cancel and alert change on the trader then carries it.
+// Signs in as `t`'s owner unless the browser already holds a live sign-in of that wallet (an httpOnly cookie the page
+// never sees). The connected wallet must own the trader; it signs the server's message, not a transaction. One sign-in
+// covers every trader the wallet owns.
 async function signInAsOwner(t) {
   if (MOCK) return;
   if (!t) throw new Error("the trader account hasn't loaded yet");
-  if (ownerSession(t.trader)) return;
+  const live = () => S.signedIn && S.signedIn.owner === t.owner && S.signedIn.expires_ms > Date.now() + 10_000;
+  if (S.signedIn === undefined) S.signedIn = await api.signedIn().catch(() => null);
+  if (live()) return;
   if (!S.session) throw new Error("connect the wallet that owns this account first");
   const me = S.session.account.address;
   if (me !== t.owner) throw new Error(`only this account's owner wallet (${fmt.short(t.owner)}) can do this; ${fmt.short(me)} is connected`);
-  const c = await api.challenge(me, t.trader);
+  const c = await api.challenge(me);
   toast("Sign the message in your wallet to prove you own this account. It isn't a transaction and costs nothing.");
-  saveOwnerSession(await api.signIn(me, t.trader, c.nonce, await W.signMessage(S.session, c.message)));
+  S.signedIn = await api.signIn(c.message, c.mac, await W.signMessage(S.session, c.message));
 }
-// `fn` as `t`'s owner; signs in again once if the server says the session ended.
+// `fn` as `t`'s owner; signs in again once if the server says the sign-in ended.
 async function withOwner(t, fn) {
   await signInAsOwner(t);
   try { return await fn(); } catch (e) {
     if (MOCK || !/sign in/i.test(e.message)) throw e;
-    dropOwnerSession(t.trader);
+    S.signedIn = null;
     await signInAsOwner(t);
     return fn();
   }
@@ -532,7 +535,7 @@ function traderView(traderAddr, sessionId) {
           td("", ".r", notPlaced(o) ? h("button.textbtn.always", { type: "button", onclick: () => dismiss(o.order_id) }, "Dismiss") : h("button.textbtn.always", { type: "button", onclick: async (ev) => {
             const b = ev.currentTarget;
             b.disabled = true;
-            try { await withOwner(V.trader, () => api.cancel(o.order_id, o.trader)); } catch (e) { toast(`Couldn't cancel: ${e.message}`); b.disabled = false; }
+            try { await withOwner(V.trader, () => api.cancel(o.order_id)); } catch (e) { toast(`Couldn't cancel: ${e.message}`); b.disabled = false; }
             await loadOrders();
           } }, "Cancel")),
         )),
@@ -850,7 +853,7 @@ function alertsPanel(where, live = {}) {
         h("td.r.acts", { "data-label": "" },
           h("button.textbtn", { type: "button", onclick: sendTest }, "Test"),
           h("button.textbtn", { type: "button", onclick: async () => {
-            try { await live.asOwner?.(); await api.alertRemove(topic()); localStorage.removeItem(tokenKey); hook = null; renderList(); } catch (e) { fail(e); }
+            try { await asOwner?.(); await api.alertRemove(topic()); localStorage.removeItem(tokenKey); hook = null; renderList(); } catch (e) { fail(e); }
           } }, "Delete"))));
     } else if (hookNote) rows.push(h("tr", h("td.what.muted", { "data-label": "", colspan: "5" }, hookNote)));
     for (const p of prices) rows.push(h("tr",
@@ -907,7 +910,7 @@ function alertsPanel(where, live = {}) {
         } else if (channel.value === "webhook") {
           const v = url.value.trim();
           if (!/^https:\/\//.test(v)) throw new Error("The webhook must be an https:// address.");
-          await live.asOwner?.(); const r = await api.alertRegister(topic(), v);
+          await asOwner?.(); const r = await api.alertRegister(topic(), v);
           if (r.token) localStorage.setItem(tokenKey, r.token);
           hook = r;
         } else {
@@ -928,7 +931,7 @@ function alertsPanel(where, live = {}) {
   async function sendTest() {
     err.hidden = true;
     try {
-      await live.asOwner?.(); const o = (await api.alertTest(topic())).webhook;
+      await asOwner?.(); const o = (await api.alertTest(topic())).webhook;
       toast(o ? (o.ok ? `Test alert delivered: HTTP ${o.status}.` : `Test alert didn't arrive: ${o.error || `HTTP ${o.status}`}.`) : "Test alert sent.");
       await loadHook();
     } catch (e) { fail(e); }
@@ -956,15 +959,19 @@ function alertsPanel(where, live = {}) {
     if (changed) { savePrices(); renderList(); }
   };
 
+  // A trader's alert feed is its owner's: it opens once the owner is signed in, and again after each sign-in here.
   let refresh = 0;
-  alertStream(where, (a) => {
+  const openFeed = () => alertStream(where, (a) => {
     const stop = a.event === "ratcheted";
     if (a.event !== "test" && flag(stop ? RATCHET_KEY : NOTIFY_KEY) === "1") { notify(plain(a.title), plain(a.detail), a.order_id || a.event); fired(stop ? "ratchet" : "orders"); renderList(); }
     clearTimeout(refresh); refresh = setTimeout(loadHook, 1500);
   }).then((close) => {
     if (!root.isConnected) return close();
+    if (S.closeAlerts) S.closeAlerts();
     S.closeAlerts = () => { clearTimeout(refresh); close(); };
   }).catch(() => {});
+  const asOwner = live.asOwner && (async () => { await live.asOwner(); openFeed(); });
+  openFeed();
 
   renderList(); loadHook();
   root.append(list, sheet, err);
@@ -1029,7 +1036,7 @@ function ticket(V, { onArmed, isReplay }) {
   const armLabel = "Arm order";
   const submit = h("button.plate.plate-primary", { type: "submit" }, armLabel);
   // Only the owner's wallet arms orders (it signs a message once a session). Viewing stays open.
-  const owns = MOCK || (S.session && S.session.account.address === t.owner);
+  const owns = MOCK || isReplay || (S.session && S.session.account.address === t.owner);
   const ownerNote = owns ? null : h("p.small.muted", S.session
     ? `Only this account's owner wallet (${fmt.short(t.owner)}) can arm orders here. You're connected as ${fmt.short(S.session.account.address)}.`
     : "Only this account's owner can arm orders here. Connect its wallet; you'll sign a message once to prove it's yours.");
@@ -1039,7 +1046,7 @@ function ticket(V, { onArmed, isReplay }) {
   wrap.append(...[presetRow, seg,
     ACCOUNT_KINDS.has(V.kind) ? null : h("label.field", h("span", "Position"), positions.length ? symSel : h("span.muted", "no open positions")),
     fields, preview, simRow, err, submit, ownerNote,
-    isReplay ? h("p.small.muted", "In the demo, orders run against the recorded marks.") : null].filter(Boolean));
+    isReplay ? h("p.small.muted", "In the demo, your orders run against the recorded marks, simulated, and only you see them.") : null].filter(Boolean));
 
   const inputs = {};
   function num(name, label, value, attrs = {}) {
@@ -1296,7 +1303,10 @@ function ticket(V, { onArmed, isReplay }) {
     submit.disabled = true;
     submit.textContent = "Arming...";
     try {
-      const r = await withOwner(t, () => api.arm(t.trader, b.symbol, V.kind, b.params, forced || simBox.checked));
+      // In the demo the order is the visitor's own, simulated in their session and seen by nobody else.
+      const r = isReplay
+        ? await api.demoArm(V.sessionId, b.symbol, V.kind, b.params)
+        : await withOwner(t, () => api.arm(t.trader, b.symbol, V.kind, b.params, forced || simBox.checked));
       toast(`Armed ${KIND_LABEL[V.kind].toLowerCase()} ${r.order_id}${r.simulate ? ", simulated" : ""}.`);
       onArmed();
     } catch (e) {

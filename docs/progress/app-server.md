@@ -14,7 +14,7 @@ with `tower::ServiceExt::oneshot`). Dispatch in `bin/pao.rs` is one line.
   arrival over `speed` (default 8). No engine steps yet.
 - Access (`Access` in `app/mod.rs`): Host must be `127.0.0.1:<port>`, `localhost:<port>`, the
   `--bind` address, or a `--public-host` (exactly one Host header). POST/DELETE with an
-  `Origin` must come from `https://ratchet.teminife.com`, `https://andysakov.github.io`,
+  `Origin` must come from `https://ratchet.teminife.com`,
   `https://<public-host>` or `http://127.0.0.1|localhost:<port>`. CORS allows the same.
 - Public traffic: rate limits per client (`app/limit.rs`): `CF-Connecting-IP` when the TCP
   peer is loopback (cloudflared), else the peer's own address: light 120 burst /

@@ -190,6 +190,8 @@ export function createMock() {
       setTimeout(() => emit({ type: "step", order_id: sid, kind: "demo", step: "source", slot, detail: "mock: the demo marks are invented" }), 600);
       return { session_id: sid, trader: t.trader };
     }],
+    ["POST", /^\/api\/demo\/([^/]+)\/orders$/, (_, b) =>
+      routes.find((r) => r[0] === "POST" && String(r[1]).includes("orders"))[2]([], { ...b, trader: samples[1].trader, simulate: true })],
     ["GET", /^\/api\/fees$/, (_, __, q) => {
       const out = { builder: BUILDER, onboarded: true, status: { registered: true, fee_bps: 5, can_deposit: true }, simulated_builder_fees_usdc: fees, fills };
       const v = Number(q.get("volume"));

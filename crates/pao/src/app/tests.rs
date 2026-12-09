@@ -29,28 +29,37 @@ fn owner() -> solana_keypair::Keypair {
     solana_keypair::Keypair::new_from_array([7; 32])
 }
 
-/// A session of [`TRADER`]'s owner that [`call_with`] sends unless told otherwise.
+/// A session of the owner's that [`call_with`] sends unless told otherwise.
 const SESSION: &str = "owner-session";
+/// The page the test requests come from, and where [`SESSION`] signed in.
+const ORIGIN: &str = "http://127.0.0.1:8400";
+/// Another trader of the owner's that the fake runtime can't read.
+const UNREAD: &str = "EqnDH7VgPmY4bbtgUkCirb4cy3DzfuX41W5r3dBdTurU";
 
-/// [`TRADER`] is owned by [`owner`]; the clock reads `clock` (Unix ms).
-fn auth_at(clock: Arc<std::sync::atomic::AtomicU64>) -> Arc<auth::Auth> {
-    let owner = owner().pubkey();
+/// [`TRADER`] and [`UNREAD`] are owned by `owner_now`; the clock reads `clock` (Unix ms).
+fn auth_with(
+    clock: Arc<std::sync::atomic::AtomicU64>,
+    owner_now: Arc<Mutex<solana_pubkey::Pubkey>>,
+) -> Arc<auth::Auth> {
     Arc::new(auth::Auth::new(
-        Arc::new(move |t| Box::pin(async move { Ok((t.to_string() == TRADER).then_some(owner)) })),
+        Arc::new(move |t| {
+            let o = *owner_now.lock().unwrap();
+            Box::pin(async move {
+                Ok([TRADER, UNREAD]
+                    .contains(&t.to_string().as_str())
+                    .then_some(o))
+            })
+        }),
         Arc::new(move || clock.load(std::sync::atomic::Ordering::SeqCst)),
     ))
 }
 
 fn test_auth() -> Arc<auth::Auth> {
-    let auth = auth_at(Arc::new(1_800_000_000_000u64.into()));
-    auth.insert_session(SESSION, owner().pubkey(), TRADER.parse().unwrap());
-    auth.insert_session(
-        "unread-session",
-        owner().pubkey(),
-        "EqnDH7VgPmY4bbtgUkCirb4cy3DzfuX41W5r3dBdTurU"
-            .parse()
-            .unwrap(),
+    let auth = auth_with(
+        Arc::new(1_800_000_000_000u64.into()),
+        Arc::new(Mutex::new(owner().pubkey())),
     );
+    auth.insert_session(SESSION, owner().pubkey(), ORIGIN);
     auth
 }
 
@@ -65,16 +74,34 @@ async fn call_with(
     body: Option<Value>,
     headers: &[(&str, &str)],
 ) -> (StatusCode, Value) {
+    let (status, _, body) = call_full(app, method, uri, body, headers).await;
+    (status, body)
+}
+
+/// A request from [`ORIGIN`] carrying [`SESSION`]'s cookie unless `headers` say otherwise; an
+/// empty header value means none.
+async fn call_full(
+    app: &Router,
+    method: &str,
+    uri: &str,
+    body: Option<Value>,
+    headers: &[(&str, &str)],
+) -> (StatusCode, axum::http::HeaderMap, Value) {
     let mut req = Request::builder().method(method).uri(uri);
-    if !headers.iter().any(|(k, _)| *k == "host") {
-        req = req.header("host", "127.0.0.1:8400");
-    }
-    // An empty session header means none.
-    if !headers.iter().any(|(k, _)| *k == auth::SESSION_HEADER) {
-        req = req.header(auth::SESSION_HEADER, SESSION);
+    let session = format!("{}={SESSION}", auth::COOKIE);
+    for (k, v) in [
+        ("host", "127.0.0.1:8400"),
+        ("cookie", session.as_str()),
+        ("origin", ORIGIN),
+    ] {
+        if !headers.iter().any(|(h, _)| *h == k) {
+            req = req.header(k, v);
+        }
     }
     for (k, v) in headers {
-        req = req.header(*k, *v);
+        if !v.is_empty() {
+            req = req.header(*k, *v);
+        }
     }
     let body = match body {
         Some(b) => {
@@ -85,11 +112,13 @@ async fn call_with(
     };
     let res = app.clone().oneshot(req.body(body).unwrap()).await.unwrap();
     let status = res.status();
+    let headers = res.headers().clone();
     let bytes = axum::body::to_bytes(res.into_body(), 1 << 20)
         .await
         .unwrap();
     (
         status,
+        headers,
         serde_json::from_slice(&bytes).unwrap_or(Value::Null),
     )
 }
@@ -223,7 +252,7 @@ async fn an_order_the_runtime_cant_run_is_a_422_with_the_reason() {
         "POST",
         "/api/orders",
         Some(json!({ "trader": "EqnDH7VgPmY4bbtgUkCirb4cy3DzfuX41W5r3dBdTurU", "symbol": "SOL", "kind": "trailing", "params": { "trail_bps": 80 } })),
-        &[(auth::SESSION_HEADER, "unread-session")],
+        &[],
     )
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
@@ -295,7 +324,7 @@ async fn every_order_kind_parses_with_its_defaults() {
         .await;
         assert_eq!(status, StatusCode::OK, "{kind}: {body}");
         let id = body["order_id"].as_str().unwrap().to_string();
-        let (_, list) = call(&app, "GET", "/api/orders", None).await;
+        let (_, list) = call(&app, "GET", &format!("/api/orders?trader={TRADER}"), None).await;
         let o = list
             .as_array()
             .unwrap()
@@ -392,7 +421,7 @@ async fn an_oversized_body_is_refused() {
 #[tokio::test]
 async fn cors_allows_the_sites_and_localhost_only() {
     let a = Access::new([127, 0, 0, 1].into(), 8400, &[PUBLIC.into()]);
-    assert!(a.origin_ok("https://andysakov.github.io"));
+    assert!(!a.origin_ok("https://andysakov.github.io"));
     assert!(a.origin_ok("https://ratchet.teminife.com"));
     assert!(a.origin_ok("https://ratchet-app.teminife.com"));
     assert!(a.origin_ok("http://127.0.0.1:8400"));
@@ -409,7 +438,7 @@ async fn cors_allows_the_sites_and_localhost_only() {
             Request::builder()
                 .uri("/api/health")
                 .header("host", "127.0.0.1:8400")
-                .header("origin", "https://andysakov.github.io")
+                .header("origin", "https://ratchet.teminife.com")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -417,7 +446,7 @@ async fn cors_allows_the_sites_and_localhost_only() {
         .unwrap();
     assert_eq!(
         res.headers()["access-control-allow-origin"],
-        "https://andysakov.github.io"
+        "https://ratchet.teminife.com"
     );
 }
 
@@ -509,9 +538,9 @@ async fn a_foreign_page_cant_change_anything() {
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert_eq!(body["error"], "forbidden origin");
-    let (_, list) = call(&app, "GET", "/api/orders", None).await;
+    let (_, list) = call(&app, "GET", &format!("/api/orders?trader={TRADER}"), None).await;
     assert_eq!(list, json!([]));
-    for origin in ["https://andysakov.github.io", "http://127.0.0.1:8400"] {
+    for origin in ["http://127.0.0.1:8400"] {
         let (status, _) = call_with(
             &app,
             "POST",
@@ -540,7 +569,7 @@ async fn a_demo_needs_a_json_body_and_runs_one_per_client_four_in_all() {
         )
         .await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(body["session_id"], format!("demo-{i}"));
+        assert!(body["session_id"].as_str().unwrap().starts_with("demo-"));
     }
     let (status, body) = call_with(
         &app,
@@ -997,153 +1026,326 @@ async fn a_traders_events_are_kept_for_a_page_that_loads_later() {
     assert_eq!(body["error"], "trader is not a Solana address: nope");
 }
 
-/// An app whose clock the test moves, and no sessions.
-fn signed_app() -> (Router, Arc<std::sync::atomic::AtomicU64>) {
+/// An app whose clock and whose trader's owner the test moves, and no sessions.
+fn signed_app() -> (
+    Router,
+    Arc<std::sync::atomic::AtomicU64>,
+    Arc<Mutex<solana_pubkey::Pubkey>>,
+) {
     let clock = Arc::new(std::sync::atomic::AtomicU64::new(1_800_000_000_000));
+    let owner_now = Arc::new(Mutex::new(owner().pubkey()));
     let app = router(
         AppState::new(
             APP_KEY.parse().unwrap(),
             Access::new([127, 0, 0, 1].into(), 8400, &[PUBLIC.into()]),
             crate::runtime::testing::spawn_runtime().0,
         )
-        .with_auth(auth_at(clock.clone())),
+        .with_auth(auth_with(clock.clone(), owner_now.clone())),
         std::path::Path::new("/nonexistent"),
     );
-    (app, clock)
+    (app, clock, owner_now)
 }
 
-const NO_SESSION: (&str, &str) = (auth::SESSION_HEADER, "");
+const NO_SESSION: (&str, &str) = ("cookie", "");
+
+fn with_cookie(token: &str) -> String {
+    format!("{}={token}", auth::COOKIE)
+}
 
 async fn challenge(app: &Router, owner: &str) -> (StatusCode, Value) {
     call_with(
         app,
         "POST",
         "/api/auth/challenge",
-        Some(json!({ "owner": owner, "trader": TRADER })),
+        Some(json!({ "owner": owner })),
         &[NO_SESSION],
     )
     .await
 }
 
-async fn sign_in(app: &Router, signer: &solana_keypair::Keypair, c: &Value) -> (StatusCode, Value) {
+/// Signs `c`'s message with `signer` from [`ORIGIN`]; the session token from the cookie set.
+async fn sign_in(
+    app: &Router,
+    signer: &solana_keypair::Keypair,
+    c: &Value,
+) -> (StatusCode, Value, Option<String>) {
+    sign_in_from(app, signer, c, ORIGIN).await
+}
+
+async fn sign_in_from(
+    app: &Router,
+    signer: &solana_keypair::Keypair,
+    c: &Value,
+    origin: &str,
+) -> (StatusCode, Value, Option<String>) {
     let sig = signer.sign_message(c["message"].as_str().unwrap().as_bytes());
-    call_with(
+    let (status, headers, body) = call_full(
         app,
         "POST",
         "/api/auth/session",
-        Some(json!({ "owner": c["owner"], "trader": c["trader"], "nonce": c["nonce"], "signature": sig.to_string() })),
-        &[NO_SESSION],
+        Some(json!({ "message": c["message"], "mac": c["mac"], "signature": sig.to_string() })),
+        &[NO_SESSION, ("origin", origin)],
     )
-    .await
+    .await;
+    let token = headers
+        .get("set-cookie")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix(&format!("{}=", auth::COOKIE)))
+        .and_then(|v| v.split(';').next())
+        .map(str::to_string);
+    (status, body, token)
+}
+
+async fn signed_in(app: &Router) -> String {
+    let (_, c) = challenge(app, &owner().pubkey().to_string()).await;
+    let (status, body, token) = sign_in(app, &owner(), &c).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    token.unwrap()
 }
 
 fn order_json() -> Value {
     json!({ "trader": TRADER, "symbol": "SOL", "kind": "trailing", "params": { "trail_bps": 80 } })
 }
 
-#[tokio::test]
-async fn an_unsigned_arm_or_cancel_is_refused() {
-    let (app, _) = signed_app();
-    let (status, body) = call_with(
-        &app,
+async fn arm_as(app: &Router, cookie: &str) -> (StatusCode, Value) {
+    call_with(
+        app,
         "POST",
         "/api/orders",
         Some(order_json()),
-        &[NO_SESSION],
+        &[("cookie", cookie)],
     )
-    .await;
+    .await
+}
+
+#[tokio::test]
+async fn an_unsigned_arm_or_cancel_is_refused() {
+    let (app, _, _) = signed_app();
+    let (status, body) = arm_as(&app, "").await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert_eq!(
         body["error"],
         "sign in with this trader's owner wallet to arm, cancel or change its orders and alerts"
     );
+    let (status, _) = arm_as(&app, &with_cookie("made-up")).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let token = signed_in(&app).await;
+    let (status, _) = arm_as(&app, &with_cookie(&token)).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = call_with(&app, "DELETE", "/api/orders/ord-1", None, &[NO_SESSION]).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+/// (1) The token lives only in an httpOnly, Secure, SameSite=Strict cookie: the page never
+/// sees it, and the old header doesn't carry a session.
+#[tokio::test]
+async fn the_session_is_an_http_only_cookie_the_page_never_sees() {
+    let (app, _, _) = signed_app();
+    let (_, c) = challenge(&app, &owner().pubkey().to_string()).await;
+    let sig = owner().sign_message(c["message"].as_str().unwrap().as_bytes());
+    let (status, headers, body) = call_full(
+        &app,
+        "POST",
+        "/api/auth/session",
+        Some(json!({ "message": c["message"], "mac": c["mac"], "signature": sig.to_string() })),
+        &[NO_SESSION, ("origin", ORIGIN)],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body.as_object().unwrap().keys().collect::<Vec<_>>(),
+        ["expires_ms", "owner"]
+    );
+    let set = headers["set-cookie"].to_str().unwrap();
+    let token = set
+        .strip_prefix("ratchet_session=")
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap();
+    assert_eq!(token.len(), 64);
+    assert_eq!(
+        set,
+        format!("ratchet_session={token}; Path=/; Max-Age=1800; HttpOnly; Secure; SameSite=Strict")
+    );
     let (status, _) = call_with(
         &app,
         "POST",
         "/api/orders",
         Some(order_json()),
-        &[(auth::SESSION_HEADER, "made-up")],
+        &[NO_SESSION, ("x-ratchet-session", token)],
     )
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
-    let (_, list) = call(&app, "GET", "/api/orders", None).await;
-    assert_eq!(list, json!([]));
-}
-
-#[tokio::test]
-async fn the_owner_signs_in_and_arms() {
-    let (app, _) = signed_app();
-    let (status, c) = challenge(&app, &owner().pubkey().to_string()).await;
-    assert_eq!(status, StatusCode::OK);
-    let msg = c["message"].as_str().unwrap();
-    assert!(
-        msg.starts_with(&format!(
-            "127.0.0.1:8400 wants you to sign in with your Solana account:\n{}\n",
-            owner().pubkey()
-        )),
-        "{msg}"
-    );
-    assert!(msg.contains(&format!("\nTrader: {TRADER}\n")), "{msg}");
-    assert!(
-        msg.contains(&format!("\nNonce: {}\n", c["nonce"].as_str().unwrap())),
-        "{msg}"
-    );
-    assert!(
-        msg.ends_with("Expiration Time: 2027-01-15T08:05:00.000Z"),
-        "{msg}"
-    );
-    let (status, s) = sign_in(&app, &owner(), &c).await;
-    assert_eq!(status, StatusCode::OK, "{s}");
-    assert_eq!(s["trader"], TRADER);
-    assert_eq!(s["expires_ms"], 1_800_000_000_000u64 + 30 * 60_000);
-    let token = s["token"].as_str().unwrap();
-    let (status, body) = call_with(
+    let (status, who) = call_with(
         &app,
-        "POST",
-        "/api/orders",
-        Some(order_json()),
-        &[(auth::SESSION_HEADER, token)],
+        "GET",
+        "/api/auth/session",
+        None,
+        &[("cookie", &with_cookie(token))],
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    // Signed out, the token no longer works.
-    call_with(
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(who["owner"], owner().pubkey().to_string());
+    let (_, headers, _) = call_full(
         &app,
         "DELETE",
         "/api/auth/session",
         None,
-        &[(auth::SESSION_HEADER, token)],
+        &[("cookie", &with_cookie(token))],
     )
     .await;
-    let (status, _) = call_with(
-        &app,
-        "DELETE",
-        "/api/orders/ord-1",
-        None,
-        &[(auth::SESSION_HEADER, token)],
-    )
-    .await;
+    assert!(
+        headers["set-cookie"]
+            .to_str()
+            .unwrap()
+            .contains("Max-Age=0")
+    );
+    assert_eq!(
+        arm_as(&app, &with_cookie(token)).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+/// (1) Credentialed CORS for the app, the landing page and local pages only.
+#[tokio::test]
+async fn cookies_cross_origin_only_from_the_app_and_landing_origins() {
+    for (origin, allowed) in [
+        ("https://ratchet-app.teminife.com", true),
+        ("https://ratchet.teminife.com", true),
+        ("http://127.0.0.1:5173", true),
+        ("https://andysakov.github.io", false),
+        ("https://evil.example", false),
+    ] {
+        let res = app()
+            .oneshot(
+                Request::builder()
+                    .method("OPTIONS")
+                    .uri("/api/orders")
+                    .header("host", "127.0.0.1:8400")
+                    .header("origin", origin)
+                    .header("access-control-request-method", "POST")
+                    .header("access-control-request-headers", "content-type")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let h = res.headers();
+        assert_eq!(
+            h.get("access-control-allow-origin")
+                .map(|v| v.to_str().unwrap()),
+            allowed.then_some(origin),
+            "{origin}"
+        );
+        // Credentials count only alongside a matching allow-origin.
+        if allowed {
+            assert_eq!(h["access-control-allow-credentials"], "true");
+        }
+    }
+}
+
+/// (3) A challenge is stateless: an HMAC over the message. A forged or edited one, a used
+/// nonce, or a message for another host is refused; nothing caps how often the owner signs.
+#[tokio::test]
+async fn challenges_are_hmac_checked_single_use_and_uncapped() {
+    let (app, _, _) = signed_app();
+    let (status, c) = challenge(&app, &owner().pubkey().to_string()).await;
+    assert_eq!(status, StatusCode::OK);
+    let message = c["message"].as_str().unwrap();
+    assert!(message.starts_with(&format!(
+        "127.0.0.1:8400 wants you to sign in with your Solana account:\n{}\n\nSign in to Ratchet to arm, cancel and change orders and alerts on the Phoenix trader accounts this wallet owns.",
+        owner().pubkey()
+    )), "{message}");
+    assert!(
+        message.ends_with("Expiration Time: 2027-01-15T08:05:00.000Z"),
+        "{message}"
+    );
+    let mut forged = c.clone();
+    forged["mac"] = json!("00".repeat(32));
+    let (status, body, _) = sign_in(&app, &owner(), &forged).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        body["error"],
+        "this sign-in request isn't one this server issued: start again"
+    );
+    let mut edited = c.clone();
+    edited["message"] = json!(message.replace(
+        "Expiration Time: 2027-01-15T08:05",
+        "Expiration Time: 2099-01-15T08:05"
+    ));
+    assert_eq!(
+        sign_in(&app, &owner(), &edited).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    let (status, _, _) = sign_in(&app, &owner(), &c).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, body, _) = sign_in(&app, &owner(), &c).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        body["error"],
+        "this sign-in request was already used: start again"
+    );
+    let (_, other_host) = call_with(
+        &app,
+        "POST",
+        "/api/auth/challenge",
+        Some(json!({ "owner": owner().pubkey().to_string() })),
+        &[NO_SESSION, ("host", "localhost:8400")],
+    )
+    .await;
+    let (status, body, _) = sign_in(&app, &owner(), &other_host).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        body["error"],
+        "this sign-in request was for localhost:8400, not 127.0.0.1:8400: start again"
+    );
+    // Strangers asking for challenges change nothing, and the owner signs in as often as they like.
+    let (_, pending) = challenge(&app, &owner().pubkey().to_string()).await;
+    for i in 0..50 {
+        let ip = format!("203.0.113.{i}");
+        call_with(
+            &app,
+            "POST",
+            "/api/auth/challenge",
+            Some(json!({ "owner": owner().pubkey().to_string() })),
+            &[("cf-connecting-ip", &ip), NO_SESSION],
+        )
+        .await;
+    }
+    assert_eq!(sign_in(&app, &owner(), &pending).await.0, StatusCode::OK);
+    // More sign-ins than the old per-trader cap (16), each from its own client so the general
+    // rate limit doesn't apply.
+    for i in 0..20 {
+        let ip = format!("198.51.100.{i}");
+        let (_, c) = call_with(
+            &app,
+            "POST",
+            "/api/auth/challenge",
+            Some(json!({ "owner": owner().pubkey().to_string() })),
+            &[("cf-connecting-ip", &ip), NO_SESSION],
+        )
+        .await;
+        let sig = owner().sign_message(c["message"].as_str().unwrap().as_bytes());
+        let (status, body) = call_with(
+            &app,
+            "POST",
+            "/api/auth/session",
+            Some(json!({ "message": c["message"], "mac": c["mac"], "signature": sig.to_string() })),
+            &[("cf-connecting-ip", &ip), NO_SESSION],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{i}: {body}");
+    }
 }
 
 #[tokio::test]
 async fn a_wallet_that_isnt_the_owner_is_refused() {
-    let (app, _) = signed_app();
-    let mallory = solana_keypair::Keypair::new_from_array([9; 32]);
-    // It can't ask to sign in for the trader...
-    let (status, body) = challenge(&app, &mallory.pubkey().to_string()).await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    assert_eq!(
-        body["error"],
-        format!(
-            "{} doesn't own trader {TRADER}; its owner {} must sign",
-            mallory.pubkey(),
-            owner().pubkey()
-        )
-    );
-    // ...nor sign the owner's challenge.
+    let (app, _, _) = signed_app();
+    let stranger = solana_keypair::Keypair::new_from_array([9; 32]);
+    // Signing the owner's message with another key fails.
     let (_, c) = challenge(&app, &owner().pubkey().to_string()).await;
-    let (status, body) = sign_in(&app, &mallory, &c).await;
+    let (status, body, _) = sign_in(&app, &stranger, &c).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert_eq!(
         body["error"],
@@ -1152,131 +1354,431 @@ async fn a_wallet_that_isnt_the_owner_is_refused() {
             owner().pubkey()
         )
     );
-}
-
-#[tokio::test]
-async fn a_used_nonce_is_refused() {
-    let (app, _) = signed_app();
-    let (_, c) = challenge(&app, &owner().pubkey().to_string()).await;
-    let (status, _) = sign_in(&app, &owner(), &c).await;
+    // Signing in as yourself works, and reaches none of the owner's traders.
+    let (_, c) = challenge(&app, &stranger.pubkey().to_string()).await;
+    let (status, _, token) = sign_in(&app, &stranger, &c).await;
     assert_eq!(status, StatusCode::OK);
-    let (status, body) = sign_in(&app, &owner(), &c).await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, body) = arm_as(&app, &with_cookie(&token.unwrap())).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
     assert_eq!(
         body["error"],
-        "this sign-in request was already used: start again"
-    );
-    // A nonce this server didn't issue, or one moved to another trader, is refused.
-    let mut forged = c.clone();
-    forged["nonce"] = json!(format!("00{}", &c["nonce"].as_str().unwrap()[2..]));
-    let (status, body) = sign_in(&app, &owner(), &forged).await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
-    assert_eq!(
-        body["error"],
-        "this sign-in request isn't one this server issued: start again"
-    );
-    let mut moved = c.clone();
-    moved["trader"] = json!("EqnDH7VgPmY4bbtgUkCirb4cy3DzfuX41W5r3dBdTurU");
-    assert_eq!(
-        sign_in(&app, &owner(), &moved).await.0,
-        StatusCode::UNAUTHORIZED
+        format!(
+            "{} doesn't own trader {TRADER}; its owner {} must sign in",
+            stranger.pubkey(),
+            owner().pubkey()
+        )
     );
 }
 
 #[tokio::test]
 async fn an_expired_challenge_or_session_is_refused() {
-    let (app, clock) = signed_app();
+    let (app, clock, _) = signed_app();
     let (_, c) = challenge(&app, &owner().pubkey().to_string()).await;
     clock.fetch_add(auth::CHALLENGE_TTL_MS, std::sync::atomic::Ordering::SeqCst);
-    let (status, body) = sign_in(&app, &owner(), &c).await;
+    let (status, body, _) = sign_in(&app, &owner(), &c).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert_eq!(body["error"], "this sign-in request expired: start again");
-
-    let (_, c) = challenge(&app, &owner().pubkey().to_string()).await;
-    let (_, s) = sign_in(&app, &owner(), &c).await;
-    let token = s["token"].as_str().unwrap().to_string();
+    let token = signed_in(&app).await;
     clock.fetch_add(auth::SESSION_TTL_MS, std::sync::atomic::Ordering::SeqCst);
-    let (status, body) = call_with(
-        &app,
-        "POST",
-        "/api/orders",
-        Some(order_json()),
-        &[(auth::SESSION_HEADER, token.as_str())],
-    )
-    .await;
+    let (status, body) = arm_as(&app, &with_cookie(&token)).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert_eq!(body["error"], "your sign-in expired: sign in again");
 }
 
+/// (2) The owner is read again (at most 30 s old) on every request: a new owner on chain
+/// ends the old one's access.
 #[tokio::test]
-async fn the_owner_cancels_from_a_second_client_and_nobody_else_can() {
-    let (app, _) = signed_app();
-    let phone = [("cf-connecting-ip", "198.51.100.1")];
-    let laptop = [("cf-connecting-ip", "198.51.100.2")];
-    let mut tokens = Vec::new();
-    for client in [phone, laptop] {
-        let (_, c) = call_with(
-            &app,
-            "POST",
-            "/api/auth/challenge",
-            Some(json!({ "owner": owner().pubkey().to_string(), "trader": TRADER })),
-            &[client[0], NO_SESSION],
-        )
-        .await;
-        let (status, s) = sign_in(&app, &owner(), &c).await;
-        assert_eq!(status, StatusCode::OK);
-        tokens.push(s["token"].as_str().unwrap().to_string());
-    }
-    let (status, _) = call_with(
-        &app,
-        "POST",
-        "/api/orders",
-        Some(order_json()),
-        &[phone[0], (auth::SESSION_HEADER, tokens[0].as_str())],
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    // Someone else, with no session, can't.
-    let (status, _) = call_with(
-        &app,
-        "DELETE",
-        "/api/orders/ord-1",
-        None,
-        &[("cf-connecting-ip", "198.51.100.66"), NO_SESSION],
-    )
-    .await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
+async fn an_owner_change_on_chain_ends_access_within_30_s() {
+    let (app, clock, owner_now) = signed_app();
+    let token = signed_in(&app).await;
+    assert_eq!(arm_as(&app, &with_cookie(&token)).await.0, StatusCode::OK);
+    let buyer = solana_keypair::Keypair::new_from_array([11; 32]).pubkey();
+    *owner_now.lock().unwrap() = buyer;
+    clock.fetch_add(auth::OWNER_TTL_MS, std::sync::atomic::Ordering::SeqCst);
     let (status, body) = call_with(
         &app,
         "DELETE",
         "/api/orders/ord-1",
         None,
-        &[laptop[0], (auth::SESSION_HEADER, tokens[1].as_str())],
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["state"], "cancelled");
-}
-
-#[tokio::test]
-async fn a_session_for_one_trader_doesnt_reach_another() {
-    let (app, _) = signed_app();
-    let (_, c) = challenge(&app, &owner().pubkey().to_string()).await;
-    let (_, s) = sign_in(&app, &owner(), &c).await;
-    let other = "EqnDH7VgPmY4bbtgUkCirb4cy3DzfuX41W5r3dBdTurU";
-    let (status, body) = call_with(
-        &app,
-        "POST",
-        "/api/orders",
-        Some(json!({ "trader": other, "symbol": "SOL", "kind": "trailing", "params": { "trail_bps": 80 } })),
-        &[(auth::SESSION_HEADER, s["token"].as_str().unwrap())],
+        &[("cookie", &with_cookie(&token))],
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert_eq!(
         body["error"],
-        format!("you signed in for trader {TRADER}, not {other}: sign in for this one")
+        format!(
+            "{} doesn't own trader {TRADER}; its owner {buyer} must sign in",
+            owner().pubkey()
+        )
     );
+}
+
+/// (4) A session works only from the page origin that signed in.
+#[tokio::test]
+async fn a_session_works_only_from_the_origin_that_signed_in() {
+    let (app, _, _) = signed_app();
+    let (_, c) = challenge(&app, &owner().pubkey().to_string()).await;
+    let (status, _, token) = sign_in_from(&app, &owner(), &c, "https://ratchet.teminife.com").await;
+    assert_eq!(status, StatusCode::OK);
+    let cookie = with_cookie(&token.unwrap());
+    let (status, body) = call_with(
+        &app,
+        "POST",
+        "/api/orders",
+        Some(order_json()),
+        &[("cookie", &cookie), ("origin", ORIGIN)],
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        body["error"],
+        "this sign-in was made on https://ratchet.teminife.com, not on this page: sign in again here"
+    );
+    let (status, _) = call_with(
+        &app,
+        "POST",
+        "/api/orders",
+        Some(order_json()),
+        &[
+            ("cookie", &cookie),
+            ("origin", "https://ratchet.teminife.com"),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    // A same-origin GET carries no Origin: Sec-Fetch-Site and the host stand in for it.
+    let token = signed_in(&app).await;
+    let mine = format!("/api/orders?trader={TRADER}");
+    let get = |extra: &'static [(&'static str, &'static str)]| {
+        let app = app.clone();
+        let cookie = with_cookie(&token);
+        let mine = mine.clone();
+        async move {
+            let mut h: Vec<(&str, &str)> = vec![("cookie", &cookie), ("origin", "")];
+            h.extend_from_slice(extra);
+            call_with(&app, "GET", &mine, None, &h).await.1
+        }
+    };
+    assert_eq!(
+        get(&[("sec-fetch-site", "same-origin")])
+            .await
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(get(&[("sec-fetch-site", "cross-site")]).await, json!([]));
+    assert_eq!(get(&[]).await, json!([]));
+    // Signing in needs an Origin.
+    let (_, c) = challenge(&app, &owner().pubkey().to_string()).await;
+    let sig = owner().sign_message(c["message"].as_str().unwrap().as_bytes());
+    let (status, body) = call_with(
+        &app,
+        "POST",
+        "/api/auth/session",
+        Some(json!({ "message": c["message"], "mac": c["mac"], "signature": sig.to_string() })),
+        &[NO_SESSION, ("origin", "")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        body["error"],
+        "sign in from the Ratchet app: this request has no Origin"
+    );
+}
+
+/// (7) One sign-in covers every trader the wallet owns.
+#[tokio::test]
+async fn one_sign_in_covers_every_trader_the_wallet_owns() {
+    let (app, _, _) = signed_app();
+    let cookie = with_cookie(&signed_in(&app).await);
+    assert_eq!(arm_as(&app, &cookie).await.0, StatusCode::OK);
+    let (status, body) = call_with(
+        &app,
+        "POST",
+        "/api/orders",
+        Some(json!({ "trader": UNREAD, "symbol": "SOL", "kind": "trailing", "params": { "trail_bps": 80 } })),
+        &[("cookie", &cookie)],
+    )
+    .await;
+    // Past sign-in: the runtime's own refusal for a trader it can't read.
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+}
+
+#[tokio::test]
+async fn the_owner_cancels_from_a_second_client_and_nobody_else_can() {
+    let (app, _, _) = signed_app();
+    let phone = signed_in(&app).await;
+    let (status, _) = call_with(
+        &app,
+        "POST",
+        "/api/orders",
+        Some(order_json()),
+        &[
+            ("cf-connecting-ip", "198.51.100.1"),
+            ("cookie", &with_cookie(&phone)),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let stranger = solana_keypair::Keypair::new_from_array([9; 32]);
+    let (_, c) = challenge(&app, &stranger.pubkey().to_string()).await;
+    let theirs = sign_in(&app, &stranger, &c).await.2.unwrap();
+    let (status, _) = call_with(
+        &app,
+        "DELETE",
+        "/api/orders/ord-1",
+        None,
+        &[
+            ("cf-connecting-ip", "203.0.113.7"),
+            ("cookie", &with_cookie(&theirs)),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let laptop = signed_in(&app).await;
+    let (status, o) = call_with(
+        &app,
+        "DELETE",
+        "/api/orders/ord-1",
+        None,
+        &[
+            ("cf-connecting-ip", "198.51.100.2"),
+            ("cookie", &with_cookie(&laptop)),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(o["state"], "cancelled");
+}
+
+/// (5) A trader's alert stream is its owner's alone.
+#[tokio::test]
+async fn a_traders_alert_stream_needs_its_owners_session() {
+    let (app, _, _) = signed_app();
+    let uri = format!("/api/alerts/stream?trader={TRADER}");
+    let (status, _, _) = call_full(&app, "GET", &uri, None, &[NO_SESSION]).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let cookie = with_cookie(&signed_in(&app).await);
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(&uri)
+                .header("host", "127.0.0.1:8400")
+                .header("origin", ORIGIN)
+                .header("cookie", &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+}
+
+/// Everything `uri`'s event stream sends within `ms`.
+async fn stream_text(app: &Router, uri: &str, cookie: &str, ms: u64) -> String {
+    use futures::StreamExt as _;
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(uri)
+                .header("host", "127.0.0.1:8400")
+                .header("origin", ORIGIN)
+                .header("cookie", cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let mut body = res.into_body().into_data_stream();
+    let mut text = String::new();
+    let end = tokio::time::Instant::now() + std::time::Duration::from_millis(ms);
+    while let Ok(Some(Ok(chunk))) = tokio::time::timeout_at(end, body.next()).await {
+        text.push_str(&String::from_utf8_lossy(&chunk));
+    }
+    text
+}
+
+/// (5) Non-owners see a trader's marks and bare transactions: no order ids, orders or
+/// trigger prices, on the stream, in the history or in the order list.
+#[tokio::test]
+async fn non_owners_see_no_order_ids_or_trigger_prices() {
+    let (app, _, _) = signed_app();
+    let cookie = with_cookie(&signed_in(&app).await);
+    let uri = format!("/api/stream?trader={TRADER}");
+    let owner_view = tokio::spawn({
+        let (app, uri, cookie) = (app.clone(), uri.clone(), cookie.clone());
+        async move { stream_text(&app, &uri, &cookie, 600).await }
+    });
+    let public_view = tokio::spawn({
+        let (app, uri) = (app.clone(), uri.clone());
+        async move { stream_text(&app, &uri, "", 600).await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(arm_as(&app, &cookie).await.0, StatusCode::OK);
+    let (owner_view, public_view) = (owner_view.await.unwrap(), public_view.await.unwrap());
+    assert!(
+        owner_view.contains("\"order_id\":\"ord-1\""),
+        "{owner_view}"
+    );
+    assert!(!public_view.contains("ord-1"), "{public_view}");
+    assert!(!public_view.contains("\"type\":\"order\""), "{public_view}");
+
+    let events = format!("/api/events?trader={TRADER}");
+    let (_, mine) = call_with(&app, "GET", &events, None, &[("cookie", &cookie)]).await;
+    assert_eq!(mine[0]["order"]["order_id"], "ord-1");
+    let (_, theirs) = call_with(&app, "GET", &events, None, &[NO_SESSION]).await;
+    assert!(!theirs.to_string().contains("ord-1"), "{theirs}");
+    let orders = format!("/api/orders?trader={TRADER}");
+    let (_, mine) = call_with(&app, "GET", &orders, None, &[("cookie", &cookie)]).await;
+    assert_eq!(mine[0]["order_id"], "ord-1");
+    let (_, theirs) = call_with(&app, "GET", &orders, None, &[NO_SESSION]).await;
+    assert_eq!(theirs, json!([]));
+    let (status, _) = call_with(&app, "GET", "/api/orders", None, &[NO_SESSION]).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+/// (5) An open stream stops showing orders once its viewer signs out.
+#[tokio::test]
+async fn an_open_stream_shows_orders_only_while_signed_in() {
+    let (app, _, _) = signed_app();
+    let viewer = with_cookie(&signed_in(&app).await);
+    let other = with_cookie(&signed_in(&app).await);
+    let uri = format!("/api/stream?trader={TRADER}");
+    let seen = tokio::spawn({
+        let (app, uri, viewer) = (app.clone(), uri.clone(), viewer.clone());
+        async move { stream_text(&app, &uri, &viewer, 800).await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(arm_as(&app, &other).await.0, StatusCode::OK);
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    call_with(
+        &app,
+        "DELETE",
+        "/api/auth/session",
+        None,
+        &[("cookie", &viewer)],
+    )
+    .await;
+    assert_eq!(
+        call_with(
+            &app,
+            "DELETE",
+            "/api/orders/ord-1",
+            None,
+            &[("cookie", &other)]
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let seen = seen.await.unwrap();
+    assert!(seen.contains("\"state\":\"armed\""), "{seen}");
+    assert!(!seen.contains("\"state\":\"cancelled\""), "{seen}");
+}
+
+#[test]
+fn the_public_view_of_a_transaction_has_no_order_id_trigger_or_error() {
+    let sim = json!({ "type": "sim", "order_id": "ord-1", "ok": false, "units": 5, "error": "stop at 150.5", "fill": null, "stop_after": 150.5, "signature": "5ig" });
+    assert_eq!(
+        public_view(sim),
+        Some(
+            json!({ "type": "sim", "order_id": "", "ok": false, "units": 5, "error": null, "fill": null, "stop_after": null, "signature": "5ig" })
+        )
+    );
+    let mark = json!({ "type": "mark", "symbol": "SOL", "price": 150.0, "slot": 1, "ts": 2 });
+    assert_eq!(public_view(mark.clone()), Some(mark));
+    assert_eq!(public_view(json!({ "type": "order", "order": {} })), None);
+    assert_eq!(
+        public_view(json!({ "type": "step", "order_id": "ord-1" })),
+        None
+    );
+}
+
+/// The order ids a subscription receives within 200 ms.
+async fn orders_seen(sub: &mut crate::runtime::Subscription) -> Vec<String> {
+    let mut ids = vec![];
+    let end = tokio::time::Instant::now() + std::time::Duration::from_millis(200);
+    while let Ok(Some(e)) = tokio::time::timeout_at(end, sub.recv()).await {
+        if let Event::Order { order } = e {
+            ids.push(order.order_id);
+        }
+    }
+    ids
+}
+
+/// (6) A demo visitor arms their own simulated orders in their session; its id is
+/// unguessable and no other subscriber sees them.
+#[tokio::test]
+async fn a_visitor_arms_in_their_own_demo_and_nobody_else_sees_it() {
+    let rt = crate::runtime::testing::spawn_runtime().0;
+    let app = router(
+        AppState::new(
+            APP_KEY.parse().unwrap(),
+            Access::new([127, 0, 0, 1].into(), 8400, &[PUBLIC.into()]),
+            rt.clone(),
+        )
+        .with_auth(test_auth()),
+        std::path::Path::new("/nonexistent"),
+    );
+    let (_, a) = call_with(
+        &app,
+        "POST",
+        "/api/demo",
+        Some(json!({})),
+        &[("cf-connecting-ip", "203.0.113.1"), NO_SESSION],
+    )
+    .await;
+    let (_, b) = call_with(
+        &app,
+        "POST",
+        "/api/demo",
+        Some(json!({})),
+        &[("cf-connecting-ip", "203.0.113.2"), NO_SESSION],
+    )
+    .await;
+    let (a, b) = (
+        a["session_id"].as_str().unwrap().to_string(),
+        b["session_id"].as_str().unwrap().to_string(),
+    );
+    for s in [&a, &b] {
+        let id = s.strip_prefix("demo-").unwrap();
+        assert!(
+            id.len() == 32 && id.chars().all(|c| c.is_ascii_hexdigit()),
+            "{s}"
+        );
+    }
+    assert_ne!(a, b);
+    let mut mine = rt.subscribe(crate::runtime::Filter::Session(a.clone()));
+    let mut other = rt.subscribe(crate::runtime::Filter::Session(b.clone()));
+    let mut trader = rt.subscribe(crate::runtime::Filter::Trader(TRADER.into()));
+    let (status, body) = call_with(
+        &app,
+        "POST",
+        &format!("/api/demo/{a}/orders"),
+        Some(json!({ "symbol": "SOL", "kind": "time_exit", "params": { "at_unix_ms": 4_102_444_800_000u64 } })),
+        &[NO_SESSION],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["simulate"], true);
+    let id = body["order_id"].as_str().unwrap().to_string();
+    assert!(id.starts_with(&format!("{a}-ord-")), "{id}");
+    assert!(orders_seen(&mut mine).await.contains(&id));
+    assert!(!orders_seen(&mut other).await.contains(&id));
+    assert!(!orders_seen(&mut trader).await.contains(&id));
+    let (status, body) = call_with(
+        &app,
+        "POST",
+        "/api/demo/demo-1/orders",
+        Some(json!({ "symbol": "SOL", "kind": "time_exit", "params": { "at_unix_ms": 4_102_444_800_000u64 } })),
+        &[NO_SESSION],
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(body["error"], "no such demo running: play it again");
 }
 
 fn app_with_live(live: Option<crate::live::LiveConfig>) -> Router {
@@ -1312,7 +1814,7 @@ async fn a_trader_outside_live_mode_is_always_simulated() {
         (&body["live"], &body["simulate"]),
         (&json!(false), &json!(true))
     );
-    let (_, list) = call(&app, "GET", "/api/orders", None).await;
+    let (_, list) = call(&app, "GET", &format!("/api/orders?trader={TRADER}"), None).await;
     assert_eq!(list[0]["simulate"], true);
     // Listed traders aren't enough when this one isn't on the list.
     let other = crate::live::LiveConfig::from_vars(
@@ -1356,28 +1858,4 @@ async fn live_all_makes_owners_live_and_the_kill_switch_overrides_it() {
         (&json!("shadow"), &json!(false))
     );
     assert_eq!(arm(&app, false).await["simulate"], true);
-}
-
-#[tokio::test]
-async fn nobody_elses_challenges_void_or_crowd_out_the_owners() {
-    let (app, _) = signed_app();
-    let (_, owners) = challenge(&app, &owner().pubkey().to_string()).await;
-    for i in 0..50 {
-        let ip: &'static str = Box::leak(format!("203.0.113.{i}").into_boxed_str());
-        call_with(
-            &app,
-            "POST",
-            "/api/auth/challenge",
-            Some(json!({ "owner": owner().pubkey().to_string(), "trader": TRADER })),
-            &[("cf-connecting-ip", ip), NO_SESSION],
-        )
-        .await;
-    }
-    let (status, body) = sign_in(&app, &owner(), &owners).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    // Two challenges from one client are both good, once each.
-    let (_, a) = challenge(&app, &owner().pubkey().to_string()).await;
-    let (_, b) = challenge(&app, &owner().pubkey().to_string()).await;
-    assert_eq!(sign_in(&app, &owner(), &a).await.0, StatusCode::OK);
-    assert_eq!(sign_in(&app, &owner(), &b).await.0, StatusCode::OK);
 }

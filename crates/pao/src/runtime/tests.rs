@@ -447,14 +447,21 @@ async fn a_demo_session_streams_the_replay_to_its_subscribers_only() {
         .unwrap_err();
     assert!(err.starts_with("couldn't read trader"), "{err}");
     let started = rt.start_demo(None, 1e5).await.unwrap();
-    assert_eq!(started.session_id, "demo-2");
+    assert!(
+        started.session_id.starts_with("demo-"),
+        "{}",
+        started.session_id
+    );
+    let sid = started.session_id.clone();
     let mut events = rt.subscribe(Filter::Session(started.session_id));
     let mut steps = Vec::new();
     let mut marks = 0;
     while let Some(e) = events.recv().await {
         match e {
             Event::Mark { .. } => marks += 1,
-            Event::Step { order_id, step, .. } => steps.push(format!("{order_id} {step}")),
+            Event::Step { order_id, step, .. } => {
+                steps.push(format!("{order_id} {step}").replace(&sid, "demo"))
+            }
             _ => {}
         }
     }
@@ -462,15 +469,15 @@ async fn a_demo_session_streams_the_replay_to_its_subscribers_only() {
     assert_eq!(
         steps,
         [
-            "demo-2 source",
-            "demo-2-ord-1 armed",
-            "demo-2-ord-2 fired",
-            "demo-2-ord-2 close",
-            "demo-2-ord-2 done",
-            "demo-2-ord-1 crossed",
-            "demo-2-ord-1 backstop",
-            "demo-2-ord-1 closed",
-            "demo-2 end",
+            "demo source",
+            "demo-ord-1 armed",
+            "demo-ord-2 fired",
+            "demo-ord-2 close",
+            "demo-ord-2 done",
+            "demo-ord-1 crossed",
+            "demo-ord-1 backstop",
+            "demo-ord-1 closed",
+            "demo end",
         ]
     );
     started.ended.await.unwrap();
