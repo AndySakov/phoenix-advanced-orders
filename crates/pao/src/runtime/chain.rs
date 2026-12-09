@@ -671,6 +671,13 @@ impl Shadow for ChainShadow {
                 };
                 let tx = &cancel_only_live_stops(&tx, &fresh);
                 let shadow = self.simulate(&fresh, tx).await;
+                let (fresh, shadow) = match keeping_stops_on_a_short_fill(tx, &fresh, &shadow) {
+                    Some(kept) => {
+                        let shadow = self.simulate(&kept, tx).await;
+                        (kept, shadow)
+                    }
+                    None => (fresh, shadow),
+                };
                 self.send_live(live, &fresh, tx, shadow, mark, order).await
             }
             _ => self.simulate(who, tx).await,
@@ -823,6 +830,27 @@ fn crossed_stops(tx: &Tx, who: &TraderInfo) -> Vec<u8> {
         })
         .map(|&(index, _)| index)
         .collect()
+}
+
+/// `who` without the stops [`crossed_stops`] would cancel, when `sim` filled less than all of
+/// the close `tx`: cancelling them would leave the lots it doesn't fill without a native stop.
+/// The close then goes without the cancel, as a partial close does. `None`: nothing to keep.
+fn keeping_stops_on_a_short_fill(tx: &Tx, who: &TraderInfo, sim: &SimResult) -> Option<TraderInfo> {
+    let Tx::Close {
+        symbol, base_lots, ..
+    } = tx
+    else {
+        return None;
+    };
+    let cancels = crossed_stops(tx, who);
+    if cancels.is_empty() || sim.fill.is_some_and(|f| f.base_lots >= *base_lots) {
+        return None;
+    }
+    let mut kept = who.clone();
+    if let Some(stops) = kept.stops.get_mut(symbol) {
+        stops.retain(|(i, _)| !cancels.contains(i));
+    }
+    Some(kept)
 }
 
 /// `tx` without its cancel when the index it replaces isn't one of the position's stops in
@@ -1702,12 +1730,93 @@ mod tests {
         assert_eq!(crossed_stops(&short, &who), vec![2]);
     }
 
+    #[test]
+    fn a_close_that_wont_fill_in_full_keeps_the_stops_it_would_cancel() {
+        let who = holding(20, &[(1, 5_000), (3, 4_000)]);
+        let filled = |base_lots| SimResult {
+            ok: true,
+            fill: Some(FillLots {
+                base_lots,
+                ..FillLots::default()
+            }),
+            ..SimResult::default()
+        };
+        let close = close_of(20, 4_500);
+        assert_eq!(
+            keeping_stops_on_a_short_fill(&close, &who, &filled(20)),
+            None
+        );
+        let kept = keeping_stops_on_a_short_fill(&close, &who, &filled(19)).unwrap();
+        assert_eq!(kept.stops["SOL"], vec![(3, 4_000)]);
+        assert_eq!(crossed_stops(&close, &kept), Vec::<u8>::new());
+        assert!(keeping_stops_on_a_short_fill(&close, &who, &SimResult::default()).is_some());
+        // Nothing to cancel: nothing to keep.
+        assert_eq!(
+            keeping_stops_on_a_short_fill(&close_of(19, 4_500), &who, &filled(0)),
+            None
+        );
+    }
+
+    /// 4jFc9m's whole close at its stop's trigger, live, where the shadow simulation fills
+    /// nothing (the fake chain reports no fill): it is simulated again without the cancel, and
+    /// that is what goes on to be sent.
+    #[tokio::test]
+    async fn a_live_close_that_wont_fill_in_full_doesnt_cancel_the_stop() {
+        use crate::register::PHOENIX;
+        let trader: Pubkey = "4jFc9mvciEyVPYmtRMkvt9x935i7K75uj55GwngHvMAF"
+            .parse()
+            .unwrap();
+        let co = get_conditional_orders_address(&trader).unwrap().to_string();
+        let chain: Chain = Arc::new(std::sync::Mutex::new(FakeChain {
+            accounts: [
+                (trader.to_string(), recorded("trader-4jFc9m")),
+                (co.clone(), recorded("co-4jFc9m")),
+            ]
+            .into(),
+            co,
+            ..FakeChain::default()
+        }));
+        let privy = crate::privy::Privy::new(
+            crate::privy::Config::new("app".into(), "secret".into(), "http://127.0.0.1:9".into()),
+            &std::env::temp_dir().join("pao-no-privy-store"),
+        )
+        .unwrap();
+        let config = LiveConfig::from_vars(None, Some(&trader.to_string()), None)
+            .unwrap()
+            .unwrap();
+        let shadow = recorded_shadow()
+            .with_rpc(fake_chain(chain.clone()).await)
+            .with_live(Some((config, Arc::new(privy))), None);
+        let cached = shadow.trader(trader).await.unwrap();
+        let lots = cached.positions["SOL"];
+        let (_, trigger) = cached.stops["SOL"][0];
+        let close = close_of(lots.unsigned_abs(), trigger);
+        let r = shadow.execute(&cached, &close, Some(trigger)).await;
+        assert_eq!(
+            r.live.and_then(|o| o.refused).as_deref(),
+            Some("no Privy wallet for 4jFc9mvciEyVPYmtRMkvt9x935i7K75uj55GwngHvMAF")
+        );
+        let cancels = |tx: &Vec<u8>| {
+            crate::register::decode(tx)
+                .unwrap()
+                .instructions
+                .iter()
+                .filter(|(p, _)| *p == PHOENIX)
+                .count()
+        };
+        let simulated = chain.lock().unwrap().simulated.clone();
+        assert_eq!(
+            simulated.iter().map(cancels).collect::<Vec<_>>(),
+            vec![1, 0]
+        );
+    }
+
     /// Phoenix as the keeper race sees it: a long, the trader's native stop on it (sized at the
     /// whole position), Phoenix's keeper firing that stop, and Ratchet's close transaction
     /// landing. Reduce-only as simulated on mainnet: a fill takes at most what is open, and a
     /// close on a flat position is refused (`OrderReduceOnlyIncreaseExposure`). A cancel of a
-    /// stop that is gone does nothing here; if Phoenix refuses it instead, the close's whole
-    /// transaction fails and nothing closes, which is safer still.
+    /// stop that is gone does nothing, as simulated on mainnet
+    /// (`mainnet_a_backstop_close_cancels_its_crossed_stop_and_closes`).
     struct Phoenix {
         lots: i64,
         stop: Option<(u8, u64)>,
@@ -2087,6 +2196,84 @@ mod tests {
             slot.is_active()
         );
         assert!(!slot.is_active());
+    }
+
+    /// A backstop's close of the whole position at its crossed stop, as built: the cancel and
+    /// the IOC land together and leave the stop inactive. A cancel of a stop already gone, as
+    /// when the keeper fired it first, does nothing. Simulation only. On 9 Dec, 46SPub (SOL
+    /// short, 12,969 lots, stop #1 at 6312): both passed and the position was flat after.
+    #[tokio::test]
+    #[ignore = "network: reads and simulates against mainnet"]
+    async fn mainnet_a_backstop_close_cancels_its_crossed_stop_and_closes() {
+        crate::init_tls();
+        let shadow = recorded_shadow();
+        let trader: Pubkey = std::env::var("PAO_STOP_TRADER")
+            .unwrap_or_else(|_| "4jFc9mvciEyVPYmtRMkvt9x935i7K75uj55GwngHvMAF".into())
+            .parse()
+            .unwrap();
+        let who = shadow.trader(trader).await.unwrap();
+        let (symbol, stops) = who.stops.iter().next().expect("the trader has a stop");
+        let (index, trigger) = stops[0];
+        let lots = who.positions[symbol];
+        let side = if lots > 0 {
+            PositionSide::Long
+        } else {
+            PositionSide::Short
+        };
+        let close = Tx::Close {
+            symbol: symbol.clone(),
+            side,
+            base_lots: lots.unsigned_abs(),
+            mark: trigger,
+            client_order_id: 1,
+        };
+        let ixs = shadow.instructions(&who, &close).await.unwrap();
+        assert_eq!(ixs.len(), 2, "the cancel and the IOC");
+        let co = get_conditional_orders_address(&trader).unwrap();
+        let sim = simulate_reading(
+            &shadow.rpc,
+            &unsigned_transaction(&ixs, who.fee_payer),
+            &[co, trader],
+        )
+        .await
+        .unwrap();
+        println!(
+            "{trader} {symbol} {lots} lots, stop #{index} at {trigger}: err {:?}",
+            sim.err
+        );
+        for l in sim
+            .logs
+            .iter()
+            .filter(|l| l.contains("rror") || l.contains("failed"))
+        {
+            println!("    {l}");
+        }
+        assert_eq!(sim.err, None, "{:?}", sim.logs);
+        let orders_after = sim.accounts[0].clone().unwrap();
+        let orders = ConditionalOrders::try_from_account_bytes(&orders_after).unwrap();
+        assert!(
+            !orders
+                .iter()
+                .nth(usize::from(index))
+                .unwrap()
+                .unwrap()
+                .is_active()
+        );
+        let after = shadow
+            .trader_info(trader, &sim.accounts[1].clone().unwrap(), None)
+            .unwrap();
+        println!("position after: {:?}", after.positions.get(symbol));
+
+        let cancel = ixs[0].clone();
+        let twice = simulate_reading(
+            &shadow.rpc,
+            &unsigned_transaction(&[cancel.clone(), cancel], who.fee_payer),
+            &[co],
+        )
+        .await
+        .unwrap();
+        println!("a cancel of a stop already cancelled: err {:?}", twice.err);
+        assert_eq!(twice.err, None, "{:?}", twice.logs);
     }
 
     #[test]
