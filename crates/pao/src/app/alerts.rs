@@ -129,11 +129,13 @@ impl Deriver {
                     return None;
                 }
                 let ev = match order.state {
+                    // Not open yet: it alerts once it lands (armed) or is refused (failed).
+                    OrderState::Placing => return None,
                     OrderState::Armed => AlertEvent::Armed,
                     OrderState::Fired => AlertEvent::Fired,
                     OrderState::Done => AlertEvent::Closed,
                     OrderState::Cancelled => AlertEvent::Cancelled,
-                    OrderState::Error => AlertEvent::Error,
+                    OrderState::Error | OrderState::NotPlaced => AlertEvent::Error,
                 };
                 let verb = match ev {
                     AlertEvent::Armed => "armed",

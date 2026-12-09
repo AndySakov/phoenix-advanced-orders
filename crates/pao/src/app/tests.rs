@@ -1939,3 +1939,109 @@ async fn live_all_makes_owners_live_and_the_kill_switch_overrides_it() {
     );
     assert_eq!(arm(&app, false).await["simulate"], true);
 }
+
+fn live_app_on(rt: crate::runtime::Runtime) -> Router {
+    router(
+        AppState::new(
+            APP_KEY.parse().unwrap(),
+            Access::new([127, 0, 0, 1].into(), 8400, &[PUBLIC.into()]),
+            rt,
+        )
+        .with_auth(test_auth())
+        .with_live(Some(crate::live::LiveConfig {
+            traders: [TRADER.parse().unwrap()].into(),
+            max_usdc: 15.0,
+            all: false,
+        })),
+        std::path::Path::new("/nonexistent"),
+    )
+}
+
+/// Arming a live order waits for its first send: refused, it is a 422 saying it couldn't be
+/// placed and why, and it never shows among the trader's orders.
+#[tokio::test]
+async fn a_refused_first_send_fails_the_arm_and_never_lists_the_order() {
+    let (rt, feeds) = crate::runtime::testing::spawn_live_runtime(crate::live::Outcome {
+        signature: None,
+        status: None,
+        refused: Some("the shadow simulation failed: the fee payer has no SOL account".into()),
+        error: None,
+    });
+    let app = live_app_on(rt);
+    // Plays the tape once the runtime subscribes to the order's market.
+    tokio::task::spawn_blocking(move || {
+        if let Ok((_, ticks)) = feeds.recv_timeout(std::time::Duration::from_secs(5)) {
+            for (_, tick) in crate::runtime::testing::tape().into_iter().take(50) {
+                if ticks.blocking_send(tick).is_err() {
+                    return;
+                }
+            }
+        }
+    });
+    let (status, body) = call(
+        &app,
+        "POST",
+        "/api/orders",
+        Some(json!({ "trader": TRADER, "symbol": "SOL", "kind": "trailing", "params": { "trail_bps": 80 } })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(
+        body["error"],
+        "couldn't place it: the shadow simulation failed: the fee payer has no SOL account"
+    );
+    let (_, list) = call(&app, "GET", &format!("/api/orders?trader={TRADER}"), None).await;
+    assert_eq!(list, json!([]));
+    // The attempt stays in the trader's transactions (the history is kept as events arrive).
+    let mut events = Value::Null;
+    for _ in 0..50 {
+        events = call(&app, "GET", &format!("/api/events?trader={TRADER}"), None)
+            .await
+            .1;
+        if events
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["type"] == "sim")
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(
+        events
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["type"] == "sim" && e["refused"].is_string()),
+        "{events}"
+    );
+}
+
+/// Orders still placing count against the per-client cap, and so do arms in flight: arms
+/// waiting on their first send can't stack past it.
+#[tokio::test]
+async fn orders_still_placing_count_against_the_cap() {
+    // No marks arrive: every order stays placing, its arm waiting.
+    let (rt, _feeds) = crate::runtime::testing::spawn_live_runtime(crate::live::Outcome {
+        signature: None,
+        status: Some("sending".into()),
+        refused: None,
+        error: None,
+    });
+    let app = live_app_on(rt);
+    let order = json!({ "trader": TRADER, "symbol": "SOL", "kind": "time_exit", "params": { "at_unix_ms": 1_765_000_000_000u64 } });
+    let me = [("cf-connecting-ip", "198.51.100.1")];
+    for _ in 0..20 {
+        let (app, order) = (app.clone(), order.clone());
+        tokio::spawn(async move { call_with(&app, "POST", "/api/orders", Some(order), &me).await });
+    }
+    // The rate limit's burst is spent too: wait for a token so the cap is what refuses.
+    tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
+    let (status, body) = call_with(&app, "POST", "/api/orders", Some(order), &me).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    assert_eq!(
+        body["error"],
+        "you have 20 live orders: cancel one to arm another"
+    );
+}

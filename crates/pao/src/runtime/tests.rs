@@ -1818,6 +1818,7 @@ async fn a_refused_live_placement_says_not_placed_and_ends_the_order() {
             refused: Some("the shadow simulation failed: custom program error: 0x1".into()),
             error: None,
         }),
+        live: true,
         ..Fake::new(true)
     });
     let (mut world, mut rx) = live_world(fake.clone());
@@ -1833,7 +1834,7 @@ async fn a_refused_live_placement_says_not_placed_and_ends_the_order() {
     let orders: Vec<&String> = lines.iter().filter(|l| l.starts_with("o1 order")).collect();
     assert_eq!(
         orders.last().unwrap().as_str(),
-        "o1 order Error: not placed: the shadow simulation failed: custom program error: 0x1",
+        "o1 order NotPlaced: not placed: the shadow simulation failed: custom program error: 0x1",
         "{lines:#?}"
     );
     assert!(
@@ -1906,6 +1907,7 @@ async fn a_live_placement_that_fails_to_land_says_not_placed() {
             refused: None,
             error: None,
         }),
+        live: true,
         ..Fake::new(true)
     });
     let (mut world, mut rx) = live_world(fake);
@@ -1936,7 +1938,7 @@ async fn a_live_placement_that_fails_to_land_says_not_placed() {
             .rfind(|l| l.starts_with("o1 order"))
             .unwrap()
             .as_str(),
-        "o1 order Error: not placed: the RPC refused it: BlockhashNotFound",
+        "o1 order NotPlaced: not placed: the RPC refused it: BlockhashNotFound",
         "{lines:#?}"
     );
 }
@@ -2747,4 +2749,215 @@ mod restart {
             o.detail
         );
     }
+}
+
+fn sending() -> Option<crate::live::Outcome> {
+    Some(crate::live::Outcome {
+        signature: None,
+        status: Some(super::chain::SENDING.into()),
+        refused: None,
+        error: None,
+    })
+}
+
+fn landing(status: &str, error: Option<&str>) -> Landing {
+    Landing {
+        trader: DEMO_TRADER.parse().unwrap(),
+        sim: SimResult {
+            ok: error.is_none(),
+            stop_after: error.is_none().then_some(6168),
+            error: error.map(|e| format!("Live: {e}")),
+            live: Some(crate::live::Outcome {
+                signature: Some("5ig".into()),
+                status: Some(status.into()),
+                refused: None,
+                error: error.map(str::to_string),
+            }),
+            ..SimResult::default()
+        },
+    }
+}
+
+fn order_lines(lines: &[String]) -> Vec<String> {
+    lines
+        .iter()
+        .filter(|l| l.starts_with("o1 order"))
+        .cloned()
+        .collect()
+}
+
+/// A live order whose first send is refused never opens: it is placing, then not placed, and
+/// leaves the order list; the attempt is its transaction.
+#[tokio::test]
+async fn a_refused_first_send_never_opens_the_order() {
+    let fake = Rc::new(Fake {
+        placed: Some(crate::live::Outcome {
+            signature: None,
+            status: None,
+            refused: Some("the shadow simulation failed: the fee payer has no SOL account".into()),
+            error: None,
+        }),
+        live: true,
+        ..Fake::new(true)
+    });
+    let (tx, mut rx) = broadcast::channel(1 << 16);
+    let views: Views = Arc::default();
+    let mut world = World::new(
+        fake,
+        metadata(),
+        Publisher {
+            tx,
+            session: None,
+            views: Some(views.clone()),
+            store: None,
+        },
+        "o",
+    );
+    world.add(trailing("SOL"), 0).await.unwrap();
+    assert_eq!(views.lock().unwrap()["o1"].state, OrderState::Placing);
+    let tape = tape();
+    world.on_tick(&tape[0].1, tape[0].0).await;
+    let lines = drain(&mut rx);
+    assert_eq!(
+        order_lines(&lines),
+        [
+            "o1 order Placing: placing on Phoenix",
+            "o1 order NotPlaced: not placed: the shadow simulation failed: the fee payer has no SOL account"
+        ],
+        "{lines:#?}"
+    );
+    assert!(
+        lines.iter().any(|l| l.starts_with("o1 sim ok=false")),
+        "{lines:#?}"
+    );
+    assert!(views.lock().unwrap().is_empty());
+}
+
+/// The order opens once its first send lands; a later send that fails stops it with a state
+/// that says so, not "armed" and not "not placed".
+#[tokio::test]
+async fn a_landed_first_send_opens_the_order_and_a_later_failure_stops_it() {
+    let mut fake = Fake {
+        placed: sending(),
+        live: true,
+        ..Fake::new(true)
+    };
+    fake.info.get_mut().stops.clear();
+    fake.info.get_mut().positions = BTreeMap::from([("SOL".to_string(), -482)]);
+    let fake = Rc::new(fake);
+    let (mut world, mut rx) = live_world(fake.clone());
+    world.add(trailing("SOL"), 0).await.unwrap();
+    let placements = || {
+        fake.sims
+            .borrow()
+            .iter()
+            .filter_map(|tx| match tx {
+                Tx::PlaceStop { trigger, .. } => Some(*trigger),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut lines = Vec::new();
+    for (slot, tick) in &tape() {
+        world.on_tick(tick, *slot).await;
+        lines.extend(order_lines(&drain(&mut rx)));
+        let p = placements();
+        if p.len() == 1 && lines.iter().all(|l| !l.contains("Armed")) {
+            assert_eq!(
+                lines,
+                [
+                    "o1 order Placing: placing on Phoenix",
+                    "o1 order Placing: sending to Phoenix, waiting for the chain to confirm"
+                ]
+            );
+            fake.info.borrow_mut().stops = BTreeMap::from([("SOL".to_string(), vec![(3, p[0])])]);
+            world.on_landed(landing("confirmed", None)).await;
+            lines.extend(order_lines(&drain(&mut rx)));
+            assert!(
+                lines
+                    .last()
+                    .is_some_and(|l| l.starts_with("o1 order Armed: native stop at ")),
+                "{lines:#?}"
+            );
+        } else if p.len() == 2 {
+            world
+                .on_landed(landing(
+                    "failed",
+                    Some("the RPC refused it: BlockhashNotFound"),
+                ))
+                .await;
+            lines.extend(order_lines(&drain(&mut rx)));
+            break;
+        }
+    }
+    assert_eq!(
+        lines.last().map(String::as_str),
+        Some(
+            "o1 order Error: stopped: a later send wasn't placed: the RPC refused it: BlockhashNotFound. What it placed before stays on Phoenix"
+        ),
+        "{lines:#?}"
+    );
+}
+
+/// A live order with nothing to send yet (a time exit) opens after a few quiet ticks.
+#[tokio::test]
+async fn a_live_order_with_nothing_to_send_opens_after_a_few_ticks() {
+    let fake = Rc::new(Fake {
+        live: true,
+        ..Fake::new(true)
+    });
+    let (mut world, mut rx) = live_world(fake);
+    world
+        .add(
+            NewOrder {
+                simulate: false,
+                trader: DEMO_TRADER.into(),
+                symbol: "SOL".into(),
+                spec: OrderSpec::TimeExit {
+                    at_unix_ms: i64::MAX / 2,
+                    close_pct: 100.0,
+                },
+            },
+            0,
+        )
+        .await
+        .unwrap();
+    let tape = tape();
+    for (arrived, tick) in &tape[..40] {
+        world.on_tick(tick, *arrived).await;
+    }
+    let lines = order_lines(&drain(&mut rx));
+    assert_eq!(
+        lines.first().map(String::as_str),
+        Some("o1 order Placing: placing on Phoenix")
+    );
+    assert!(
+        lines
+            .last()
+            .is_some_and(|l| l.starts_with("o1 order Armed")),
+        "{lines:#?}"
+    );
+}
+
+/// A simulated order on a live trader opens at once: nothing will be sent.
+#[tokio::test]
+async fn a_simulated_order_on_a_live_trader_opens_at_once() {
+    let fake = Rc::new(Fake {
+        placed: sending(),
+        live: true,
+        ..Fake::new(true)
+    });
+    let (mut world, mut rx) = live_world(fake);
+    world
+        .add(
+            NewOrder {
+                simulate: true,
+                ..trailing("SOL")
+            },
+            0,
+        )
+        .await
+        .unwrap();
+    let lines = order_lines(&drain(&mut rx));
+    assert!(lines[0].starts_with("o1 order Armed"), "{lines:#?}");
 }

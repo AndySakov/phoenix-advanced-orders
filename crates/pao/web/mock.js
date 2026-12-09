@@ -30,7 +30,9 @@ export function createMock() {
   const lastState = new Map();
   const history = new Map(); // trader -> last 200 events, as GET /api/events keeps them
   // `?refuse=1`: every live placement is refused, as when Phoenix rejects the shadow simulation.
+  // refuse=1: a live order's first send is refused, so arming fails; refuse=later: its later sends are.
   const refuse = params.get("refuse") === "1";
+  const refuseLater = params.get("refuse") === "later";
   let seq = 0;
   let fees = 0, fills = 0;
 
@@ -148,6 +150,12 @@ export function createMock() {
         throw new Error(`${shared ? `This ${shared} position` : "This account"} already has ${from} (${x.view.order_id}). Cancel it first: two orders moving one stop on Phoenix would undo each other.`);
       }
       const id = `ord-${++seq}`;
+      // As the server does: a live order opens only once its first send lands; refused, it never opens.
+      if (t.live && refuse && !b.simulate && ["trailing", "bracket"].includes(b.kind)) {
+        const why = "the shadow simulation failed: Ratchet's fee payer account has no SOL on chain";
+        emit({ type: "sim", order_id: id, ok: false, units: null, fill: null, stop_after: null, error: `Live: not sent: ${why}`, live: true, refused: why });
+        throw new Error(`couldn't place it: ${why}`);
+      }
       const o = { view: { order_id: id, trader: b.trader, symbol: b.symbol, kind: b.kind, params: b.params, state: "armed", detail: "armed", created_ms: Date.now(), simulate: !t.live || !!b.simulate }, high: null, stop: null, last: 0 };
       orders.set(id, o);
       emit({ type: "order", order: orderView(o) });
@@ -248,10 +256,10 @@ export function createMock() {
           o.stop = round(want); o.last = slot;
           emit({ type: "step", order_id: o.view.order_id, kind: o.view.kind, step: first ? "armed" : "ratchet", slot, detail: `stop ${first ? "placed" : "moved"} to ${o.stop.toFixed(2)}, ${(bps / 100).toFixed(2)}% behind the best mark ${o.high.toFixed(2)}` });
           const sim = { type: "sim", order_id: o.view.order_id, ok: true, units: 41230 + Math.floor(Math.random() * 900), error: null, fill: null, stop_after: o.stop };
-          if (t.live && refuse && !o.view.simulate) {
-            const why = "the shadow simulation failed: FAILED at instruction 1: custom program error: 0x1f";
+          if (t.live && refuseLater && !first && !o.view.simulate) {
+            const why = "the shadow simulation failed: Phoenix rejected it: custom program error: 0x1f";
             emit({ ...sim, ok: false, stop_after: null, error: `Live: not sent: ${why}`, live: true, refused: why });
-            o.view.state = "error"; o.view.detail = `not placed: ${why}`;
+            o.view.state = "error"; o.view.detail = `stopped: a later send wasn't placed: ${why}. What it placed before stays on Phoenix`;
             emit({ type: "order", order: orderView(o) });
             continue;
           }
@@ -307,9 +315,11 @@ export function createMock() {
     o.view.state = "done"; o.view.detail = `${why}; closed ${pct}%`;
     emit({ type: "order", order: orderView(o) });
   }
-  // `?seed=1`: the live trader already has a trailing stop armed (with `?refuse=1`, a refused one).
+  // `?seed=1`: the live trader already has a trailing stop armed (with `?refuse=1`, an attempt refused and never opened).
   if (params.get("seed") === "1") {
-    routes.find(([m, re]) => m === "POST" && re.test("/api/orders"))[2]([], { trader: LIVE_TRADER, symbol: "SOL", kind: "trailing", params: { trail_bps: 80 } });
+    try {
+      routes.find(([m, re]) => m === "POST" && re.test("/api/orders"))[2]([], { trader: LIVE_TRADER, symbol: "SOL", kind: "trailing", params: { trail_bps: 80 } });
+    } catch { /* refused: only its transaction shows */ }
     step();
   }
   setInterval(step, 500);

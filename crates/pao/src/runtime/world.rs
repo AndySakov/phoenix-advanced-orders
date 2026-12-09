@@ -78,7 +78,17 @@ struct Entry {
     live: Option<Unplaced>,
     /// Kept from an earlier run and not armed again yet: its machine does nothing.
     waiting: bool,
+    /// A send of this order has come back (landed, refused or failed).
+    sent: bool,
+    /// Ticks run while placing without sending anything: past [`QUIET_TICKS`] the order has
+    /// nothing to place yet, and opens.
+    quiet: u32,
 }
+
+/// Ticks a placing order may run without sending before it counts as placed with nothing to
+/// send (a time exit, a cross waiting for its level).
+const QUIET_TICKS: u32 = 5;
+const PLACING: &str = "placing on Phoenix";
 
 /// The machine of an order that waits to be armed again after a restart.
 struct Paused;
@@ -278,6 +288,8 @@ impl<S: Shadow> World<S> {
                 machine: Box::new(Paused),
                 live: None,
                 waiting,
+                sent: false,
+                quiet: 0,
             });
         }
     }
@@ -528,7 +540,11 @@ impl<S: Shadow> World<S> {
             self.backstop_tries,
         )?;
         self.next_id += 1;
-        let (state, detail) = machine.state();
+        let (mut state, mut detail) = machine.state();
+        // An order Ratchet will send for real opens only once its first send lands.
+        if self.out.session.is_none() && !order.simulate && self.shadow.is_live(&trader) {
+            (state, detail) = (OrderState::Placing, PLACING.into());
+        }
         let view = OrderView {
             order_id: id.clone(),
             trader: trader.to_string(),
@@ -551,6 +567,8 @@ impl<S: Shadow> World<S> {
             machine,
             live: None,
             waiting: false,
+            sent: false,
+            quiet: 0,
         });
         Ok(id)
     }
@@ -758,6 +776,7 @@ impl<S: Shadow> World<S> {
                     };
                     self.sims.0 += 1;
                     self.sims.1 += u64::from(!sim.ok);
+                    self.orders[i].sent = true;
                     if !matches!(tx, Tx::Close { .. }) && sim.live.is_some() {
                         self.orders[i].live = Unplaced::of(&tx, &sim);
                     }
@@ -820,12 +839,30 @@ impl<S: Shadow> World<S> {
         }
         let e = &mut self.orders[i];
         let (mut state, mut detail) = e.machine.state();
+        let placing = e.view.state == OrderState::Placing;
         match &e.live {
-            Some(Unplaced::Not(why)) => {
-                state = OrderState::Error;
+            Some(Unplaced::Not(why)) if placing => {
+                state = OrderState::NotPlaced;
                 detail = format!("not placed: {why}");
             }
-            Some(Unplaced::Waiting(why)) if !state.is_terminal() => detail = why.clone(),
+            Some(Unplaced::Not(why)) => {
+                state = OrderState::Error;
+                detail = format!(
+                    "stopped: a later send wasn't placed: {why}. What it placed before stays on Phoenix"
+                );
+            }
+            Some(Unplaced::Waiting(why)) if !state.is_terminal() => {
+                detail = why.clone();
+                if placing {
+                    state = OrderState::Placing;
+                }
+            }
+            _ if placing && !state.is_terminal() && !e.sent => {
+                e.quiet += 1;
+                if e.quiet < QUIET_TICKS {
+                    (state, detail) = (OrderState::Placing, PLACING.into());
+                }
+            }
             _ => {}
         }
         if e.view.state != OrderState::Cancelled
@@ -839,6 +876,10 @@ impl<S: Shadow> World<S> {
                     order: e.view.clone(),
                 },
             );
+            // Never opened: it leaves the order list; its attempt stays in the transactions.
+            if state == OrderState::NotPlaced {
+                self.out.forget(&e.view.order_id);
+            }
         }
     }
 
@@ -869,6 +910,7 @@ impl<S: Shadow> World<S> {
         if !matches!(tx, Tx::Close { .. }) {
             self.orders[i].live = Unplaced::of(&tx, &l.sim);
         }
+        self.orders[i].sent = true;
         let placed = match &tx {
             Tx::PlaceStop {
                 symbol, trigger, ..
